@@ -19,6 +19,7 @@ export interface Candidate {
   promptOption: string | null;
   lastPublishResult: string | null;
   correlationId: string | null;
+  sourceTypes?: string | null;
 }
 
 export interface SanitizationResult {
@@ -80,7 +81,8 @@ export function canTransition(current: CandidateStatus, target: CandidateStatus)
     (current === "Draft" && target === "Pending") ||
     (current === "Pending" && (target === "Approved" || target === "Rejected")) ||
     (current === "Failed" && target === "Approved") ||
-    (current === "Approved" && target === "Pending")
+    (current === "Approved" && target === "Pending") ||
+    (current === "Rejected" && target === "Pending")
   );
 }
 

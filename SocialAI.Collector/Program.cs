@@ -30,7 +30,7 @@ internal sealed record CollectorSettings(
             Environment.GetEnvironmentVariable("SOCIALAI_CHATGPT_EXPORT_PATH") ?? string.Empty,
             Environment.GetEnvironmentVariable("SOCIALAI_STATE_PATH") ?? Path.Combine(localData, "SocialAI", "collector-state.json"),
             !IsUploadMode(Environment.GetEnvironmentVariable("SOCIALAI_COLLECTOR_MODE")),
-            int.TryParse(Environment.GetEnvironmentVariable("SOCIALAI_RECENT_DAYS"), out var recentDays) ? recentDays : 2);
+            int.TryParse(Environment.GetEnvironmentVariable("SOCIALAI_RECENT_DAYS"), out var recentDays) && recentDays >= 0 ? recentDays : 30);
     }
 
     private static bool IsUploadMode(string? mode) =>
@@ -61,7 +61,8 @@ internal sealed class CodexIncrementalCollector(CollectorSettings settings)
             client.DefaultRequestHeaders.Add("X-SocialAI-Key", settings.CollectorKey);
         }
 
-        var cutoff = DateTime.UtcNow.AddDays(-settings.RecentDays);
+        // 0 = deliberate full backfill. Default = 30 days to survive an offline PC without importing years of sessions.
+        var cutoff = settings.RecentDays == 0 ? DateTime.MinValue : DateTime.UtcNow.AddDays(-settings.RecentDays);
         var files = Directory.Exists(settings.CodexSessionsPath)
             ? Directory.EnumerateFiles(settings.CodexSessionsPath, "*.jsonl", SearchOption.AllDirectories)
             .Select(path => new FileInfo(path))

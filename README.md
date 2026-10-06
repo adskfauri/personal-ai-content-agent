@@ -1,5 +1,7 @@
 # SocialAI
 
+> Cloudflare management v2 development/deployment checklist: [docs/OPERATIONS_V2.md](docs/OPERATIONS_V2.md). Apply D1 migration 0002 before deploying code that uses soft-delete fields. Keep LIVE disabled until old approved reservations and actual Threads behavior are verified.
+
 ChatGPT/Codex 대화 기록과 개발 활동에서 공유할 만한 근거를 찾고, 모바일에서 승인한 글만 Threads에 예약 게시하는 개인용 AI 콘텐츠 에이전트입니다. 기존 .NET Worker는 그대로 유지하고, PC가 꺼져 있어도 동작하는 Cloud API/Jobs, 설치형 PWA, 로컬 증분 수집기를 추가했습니다. 다중 사용자 SaaS, 결제, 조직 권한은 범위에 포함하지 않습니다.
 
 기본 설정은 Threads 게시 `DRY_RUN`이므로 실행만으로 외부 게시가 발생하지 않습니다. Cloud에서는 `APPROVED`이고 예약 시각이 지난 후보만 게시 경로에 들어가며, `PENDING`과 `REJECTED`는 절대 게시하지 않습니다. 로컬 수집기의 `UPLOAD`는 게시가 아니라 마스킹된 활동을 D1으로 전송하는 모드입니다.
