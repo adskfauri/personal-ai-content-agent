@@ -1,0 +1,14 @@
+.git
+.github
+.vs
+**/bin
+**/obj
+**/TestResults
+output
+docs
+*.user
+*.suo
+.env*
+secrets.json
+appsettings.Local.json
+appsettings.Production.json

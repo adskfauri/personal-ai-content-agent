@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "namePrefix": { "value": "socialai" },
+    "image": { "value": "ghcr.io/adskfauri/personal-ai-content-agent:COMMIT_SHA" },
+    "registryUsername": { "value": "adskfauri" },
+    "registryPassword": { "value": "SET_WITH_A_SECURE_DEPLOYMENT_INPUT" },
+    "adminKey": { "value": "GENERATE_A_RANDOM_VALUE" },
+    "collectorKey": { "value": "GENERATE_A_DIFFERENT_RANDOM_VALUE" },
+    "publishMode": { "value": "DRY_RUN" }
+  }
+}

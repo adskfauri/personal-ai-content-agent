@@ -1,8 +1,26 @@
 # SocialAI
 
-ChatGPT/Codex 대화 기록과 GitHub 개발 활동을 수집하고, 실제 개발 경험만 골라 Threads와 X에 예약 게시하는 개인용 .NET Worker입니다. 웹 화면, 회원, 권한, 결제, 멀티테넌시는 포함하지 않습니다.
+ChatGPT/Codex 대화 기록과 개발 활동에서 공유할 만한 근거를 찾고, 모바일에서 승인한 글만 Threads에 예약 게시하는 개인용 AI 콘텐츠 에이전트입니다. 기존 .NET Worker는 그대로 유지하고, PC가 꺼져 있어도 동작하는 Cloud API/Jobs, 설치형 PWA, 로컬 증분 수집기를 추가했습니다. 다중 사용자 SaaS, 결제, 조직 권한은 범위에 포함하지 않습니다.
 
-기본 설정은 `SocialPosting:Enabled=false`, `SocialPosting:DryRun=true`이므로 실행만으로 외부 게시가 발생하지 않습니다. DryRun은 예약 결과를 `output/YYYY-MM-DD/HHmm-순번.md`에 남깁니다. 실제 게시를 켜기 전에 이 파일의 원본 근거와 개인정보 점수를 확인합니다.
+기본 설정은 로컬 Worker와 Cloud 모두 `DRY_RUN`이므로 실행만으로 외부 게시가 발생하지 않습니다. Cloud에서는 `APPROVED`이고 예약 시각이 지난 후보만 게시 경로에 들어가며, `PENDING`과 `REJECTED`는 절대 게시하지 않습니다.
+
+## 현재 권장 운영 경로
+
+```mermaid
+flowchart LR
+    CG[ChatGPT 공식 export] --> LC[Local Collector]
+    CX[Codex JSONL] --> LC
+    LC -->|마스킹 후 증분 sync| API[Cloud API]
+    API --> TAB[(Azure Table)]
+    TAB --> CURATE[17:30 KST Curation Job]
+    CURATE --> PWA[모바일 PWA<br/>후보·합치기·수정]
+    PWA -->|OK / Edit / NO| TAB
+    TAB --> PUB[18/19/20/21 KST Publish Job]
+    PUB -->|APPROVED only| TH[Threads 공식 API]
+    API --> PUSH[Web Push<br/>Telegram fallback]
+```
+
+서버 구성과 계정 연결은 [배포 가이드](docs/DEPLOYMENT.md), 비용 경계는 [비용 가이드](docs/COST.md)를 따릅니다.
 
 ## 아키텍처
 
@@ -29,6 +47,9 @@ flowchart TD
 
 ```text
 SocialAI.sln
+├─ SocialAI.Cloud         Cloud API + PWA + scheduled job entry points
+├─ SocialAI.Cloud.Tests   상태 전이와 개인정보 fail-closed 테스트
+├─ SocialAI.Collector     Codex/ChatGPT 로컬 증분 동기화
 ├─ SocialAI.Worker
 │  ├─ Activities       GitHub 및 ChatGPT/Codex 파일 수집기와 저장 서비스
 │  ├─ AI               전처리, Cloud LLM, LocalHybrid BETA placeholder
@@ -40,6 +61,22 @@ SocialAI.sln
 │  └─ Workers          BackgroundService 스케줄러
 └─ SocialAI.Worker.Tests
    └─ 중복, 전처리, 길이, Secret, 시간대, Retry, API 실패 테스트
+```
+
+Cloud의 동일 컨테이너 이미지는 평상시 API/PWA로 실행되며 `--job curate` 또는 `--job publish` 인수를 받으면 일회성 Job으로 실행되고 종료됩니다. Azure에는 비밀번호 연결 문자열을 두지 않고 Container Apps managed identity가 Storage에 접근합니다.
+
+## Cloud/PWA 빠른 로컬 실행
+
+```powershell
+dotnet run --project .\SocialAI.Cloud
+```
+
+브라우저에서 출력된 localhost 주소를 열면 후보함 PWA를 볼 수 있습니다. 로컬 기본 저장소는 메모리이며 API key 검사는 꺼져 있습니다. 운영 Bicep은 Azure Table Storage와 API key 검사를 강제로 켭니다.
+
+```powershell
+# 샘플 활동 동기화 전 점검: cursor를 소비하지 않음
+$env:SOCIALAI_COLLECTOR_MODE = 'DRY_RUN'
+dotnet run --project .\SocialAI.Collector
 ```
 
 ## 구현 범위와 보류 범위

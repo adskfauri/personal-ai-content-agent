@@ -1,0 +1,191 @@
+using System.Globalization;
+using System.Net.Http.Json;
+using Microsoft.Extensions.Options;
+using SocialAI.Cloud.Domain;
+using SocialAI.Cloud.Options;
+using SocialAI.Cloud.Storage;
+
+namespace SocialAI.Cloud.Services;
+
+public sealed class CurationJobService(
+    ICloudStore store,
+    ActivitySanitizer sanitizer,
+    IContentComposer composer,
+    NotificationService notifications,
+    IOptions<ContentAgentOptions> options,
+    TimeProvider timeProvider,
+    ILogger<CurationJobService> logger)
+{
+    public async Task<int> RunAsync(CancellationToken cancellationToken)
+    {
+        var activities = await store.GetUnprocessedActivitiesAsync(cancellationToken);
+        if (activities.Count == 0)
+        {
+            return 0;
+        }
+
+        var groups = activities
+            .GroupBy(x => string.IsNullOrWhiteSpace(x.Category) ? "Learning" : x.Category)
+            .OrderByDescending(x => x.Count())
+            .Take(options.Value.MaxDailyPosts)
+            .ToArray();
+        var slots = options.Value.PostSlots;
+        var created = 0;
+        for (var index = 0; index < groups.Length && index < slots.Length; index++)
+        {
+            var group = groups[index];
+            var sanitized = group.Select(x => sanitizer.Sanitize($"{x.Title}\n{x.SanitizedContent}")).ToArray();
+            if (sanitized.Any(x => x.Risk is RiskLevel.Sensitive or RiskLevel.Blocked))
+            {
+                logger.LogInformation("Sensitive activity group excluded. Category={Category}", group.Key);
+                continue;
+            }
+
+            var content = await composer.ComposeAsync(
+                sanitized.Select(x => x.SanitizedContent).ToArray(),
+                "POST_GENERATION",
+                null,
+                cancellationToken);
+            var now = timeProvider.GetUtcNow();
+            var candidate = new ContentCandidate(
+                Guid.NewGuid().ToString("N"),
+                group.Key,
+                content,
+                ResolveSlotUtc(now, slots[index], options.Value.TimeZone),
+                CandidateStatus.Pending,
+                sanitized.Max(x => x.Risk),
+                70,
+                sanitized.Max(x => x.PrivacyScore),
+                group.Select(x => x.Id).ToArray(),
+                GenerationType.Original,
+                [],
+                now,
+                now,
+                CorrelationId: group.First().CorrelationId ?? Guid.NewGuid().ToString("N"));
+            await store.UpsertCandidateAsync(candidate, cancellationToken);
+            created++;
+        }
+
+        await store.MarkActivitiesProcessedAsync(activities.Select(x => x.Id), cancellationToken);
+        if (created > 0)
+        {
+            await notifications.NotifyAsync(
+                $"candidate-{DateOnly.FromDateTime(timeProvider.GetUtcNow().UtcDateTime):yyyyMMdd}",
+                "게시 후보가 준비됐습니다",
+                $"오늘 확인할 글 {created}개가 있습니다.",
+                "/#today",
+                cancellationToken);
+        }
+
+        return created;
+    }
+
+    private static DateTimeOffset ResolveSlotUtc(DateTimeOffset nowUtc, string slot, string timeZoneId)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        var localNow = TimeZoneInfo.ConvertTime(nowUtc, zone);
+        if (!TimeOnly.TryParseExact(slot, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
+        {
+            throw new InvalidOperationException($"Invalid post slot '{slot}'.");
+        }
+
+        var localDateTime = localNow.Date.Add(time.ToTimeSpan());
+        return new DateTimeOffset(localDateTime, zone.GetUtcOffset(localDateTime)).ToUniversalTime();
+    }
+}
+
+public sealed class PublishJobService(
+    ICloudStore store,
+    IHttpClientFactory httpClientFactory,
+    NotificationService notifications,
+    IOptions<ContentAgentOptions> agentOptions,
+    IOptions<ThreadsCloudOptions> threadsOptions,
+    TimeProvider timeProvider,
+    ILogger<PublishJobService> logger)
+{
+    public async Task<int> RunAsync(CancellationToken cancellationToken)
+    {
+        var now = timeProvider.GetUtcNow();
+        var approved = await store.GetCandidatesAsync(CandidateStatus.Approved, cancellationToken);
+        var published = 0;
+        foreach (var candidate in approved.Where(x => CandidateWorkflow.IsPublishEligible(x, now)))
+        {
+            if (!await store.TryAcquirePublishAsync(candidate.Id, "Threads", cancellationToken))
+            {
+                continue;
+            }
+
+            try
+            {
+                var result = agentOptions.Value.PublishMode.Equals("LIVE", StringComparison.OrdinalIgnoreCase)
+                    ? await PublishThreadsAsync(candidate.Content, cancellationToken)
+                    : "DRY_RUN";
+                var updated = candidate with
+                {
+                    Status = CandidateStatus.Published,
+                    LastPublishResult = result,
+                    UpdatedAtUtc = now
+                };
+                await store.UpsertCandidateAsync(updated, cancellationToken);
+                await notifications.NotifyAsync(
+                    $"published-{candidate.Id}",
+                    "Threads 게시 완료",
+                    candidate.Topic,
+                    "/#published",
+                    cancellationToken);
+                published++;
+            }
+            catch (Exception exception) when (exception is HttpRequestException or InvalidOperationException)
+            {
+                await store.ReleasePublishAsync(candidate.Id, "Threads", cancellationToken);
+                await store.UpsertCandidateAsync(candidate with
+                {
+                    Status = CandidateStatus.Failed,
+                    LastPublishResult = exception.Message,
+                    UpdatedAtUtc = now
+                }, cancellationToken);
+                await notifications.NotifyAsync(
+                    $"publish-failed-{candidate.Id}-{now:yyyyMMddHHmm}",
+                    "Threads 게시 실패",
+                    candidate.Topic,
+                    "/#failed",
+                    cancellationToken);
+                logger.LogError(exception, "Threads publication failed. CandidateId={CandidateId}", candidate.Id);
+            }
+        }
+
+        return published;
+    }
+
+    private async Task<string> PublishThreadsAsync(string text, CancellationToken cancellationToken)
+    {
+        var options = threadsOptions.Value;
+        if (!options.Enabled || string.IsNullOrWhiteSpace(options.AccessToken))
+        {
+            throw new InvalidOperationException("Threads live publishing is not configured.");
+        }
+
+        var client = httpClientFactory.CreateClient("Threads");
+        client.BaseAddress = new Uri(options.BaseUrl);
+        var containerResponse = await client.PostAsync(
+            $"me/threads?media_type=TEXT&text={Uri.EscapeDataString(text)}&access_token={Uri.EscapeDataString(options.AccessToken)}",
+            null,
+            cancellationToken);
+        containerResponse.EnsureSuccessStatusCode();
+        var container = await containerResponse.Content.ReadFromJsonAsync<ThreadsIdResponse>(cancellationToken);
+        if (string.IsNullOrWhiteSpace(container?.Id))
+        {
+            throw new InvalidOperationException("Threads did not return a container id.");
+        }
+
+        var publishResponse = await client.PostAsync(
+            $"me/threads_publish?creation_id={Uri.EscapeDataString(container.Id)}&access_token={Uri.EscapeDataString(options.AccessToken)}",
+            null,
+            cancellationToken);
+        publishResponse.EnsureSuccessStatusCode();
+        var published = await publishResponse.Content.ReadFromJsonAsync<ThreadsIdResponse>(cancellationToken);
+        return published?.Id ?? "PUBLISHED";
+    }
+
+    private sealed record ThreadsIdResponse(string Id);
+}

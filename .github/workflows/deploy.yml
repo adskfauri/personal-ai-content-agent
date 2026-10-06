@@ -1,0 +1,96 @@
+name: deploy-azure
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_mode:
+        description: Keep DRY_RUN until an owner explicitly enables live publication
+        required: true
+        default: DRY_RUN
+        type: choice
+        options:
+          - DRY_RUN
+          - LIVE
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: socialai-production
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: rg-personal-ai-content-agent
+  AZURE_LOCATION: koreacentral
+  IMAGE: ghcr.io/adskfauri/personal-ai-content-agent:${{ github.sha }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet test SocialAI.sln --configuration Release
+
+      - name: Sign in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push immutable image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy serverless infrastructure and application
+        shell: bash
+        env:
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          APP_ADMIN_KEY: ${{ secrets.APP_ADMIN_KEY }}
+          COLLECTOR_KEY: ${{ secrets.COLLECTOR_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          PUSH_PUBLIC_KEY: ${{ vars.PUSH_PUBLIC_KEY }}
+          PUSH_PRIVATE_KEY: ${{ secrets.PUSH_PRIVATE_KEY }}
+          PUSH_SUBJECT: ${{ vars.PUSH_SUBJECT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+        run: |
+          az group create --name "$RESOURCE_GROUP" --location "$AZURE_LOCATION" --output none
+          az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters \
+              image="$IMAGE" \
+              registryUsername="adskfauri" \
+              registryPassword="$GHCR_PULL_TOKEN" \
+              adminKey="$APP_ADMIN_KEY" \
+              collectorKey="$COLLECTOR_KEY" \
+              openAiApiKey="$OPENAI_API_KEY" \
+              openAiModel="$OPENAI_MODEL" \
+              threadsAccessToken="$THREADS_ACCESS_TOKEN" \
+              pushPublicKey="$PUSH_PUBLIC_KEY" \
+              pushPrivateKey="$PUSH_PRIVATE_KEY" \
+              pushSubject="$PUSH_SUBJECT" \
+              telegramBotToken="$TELEGRAM_BOT_TOKEN" \
+              telegramChatId="$TELEGRAM_CHAT_ID" \
+              publishMode="${{ inputs.publish_mode }}" \
+            --query properties.outputs \
+            --output json
