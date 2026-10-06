@@ -61,6 +61,9 @@ describe("publication gate", () => {
     expect(canTransition("Pending", "Approved")).toBe(true);
     expect(canTransition("Pending", "Rejected")).toBe(true);
     expect(canTransition("Rejected", "Approved")).toBe(false);
+    expect(canTransition("Rejected", "Pending")).toBe(true);
+    expect(canTransition("Approved", "Pending")).toBe(true);
+    expect(canTransition("Failed", "Approved")).toBe(true);
     expect(canTransition("Published", "Pending")).toBe(false);
   });
 });
