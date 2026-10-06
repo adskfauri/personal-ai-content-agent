@@ -118,7 +118,7 @@ public sealed class PublishJobService(
             try
             {
                 var result = agentOptions.Value.PublishMode.Equals("LIVE", StringComparison.OrdinalIgnoreCase)
-                    ? await PublishThreadsAsync(candidate.Content, cancellationToken)
+                    ? await PublishThreadsWithRetryAsync(candidate.Content, cancellationToken)
                     : "DRY_RUN";
                 var updated = candidate with
                 {
@@ -135,7 +135,12 @@ public sealed class PublishJobService(
                     cancellationToken);
                 published++;
             }
-            catch (Exception exception) when (exception is HttpRequestException or InvalidOperationException)
+            catch (OperationCanceledException)
+            {
+                await store.ReleasePublishAsync(candidate.Id, "Threads", CancellationToken.None);
+                throw;
+            }
+            catch (Exception exception)
             {
                 await store.ReleasePublishAsync(candidate.Id, "Threads", cancellationToken);
                 await store.UpsertCandidateAsync(candidate with
@@ -156,6 +161,35 @@ public sealed class PublishJobService(
 
         return published;
     }
+
+    private async Task<string> PublishThreadsWithRetryAsync(string text, CancellationToken cancellationToken)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await PublishThreadsAsync(text, cancellationToken);
+            }
+            catch (HttpRequestException exception) when (attempt < maxAttempts && IsTransient(exception))
+            {
+                var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt - 1));
+                logger.LogWarning(
+                    "Transient Threads error. Attempt={Attempt}, NextDelaySeconds={Delay}",
+                    attempt,
+                    delay.TotalSeconds);
+                await Task.Delay(delay, cancellationToken);
+            }
+        }
+    }
+
+    private static bool IsTransient(HttpRequestException exception) =>
+        exception.StatusCode is null or System.Net.HttpStatusCode.RequestTimeout or
+            System.Net.HttpStatusCode.TooManyRequests or
+            System.Net.HttpStatusCode.InternalServerError or
+            System.Net.HttpStatusCode.BadGateway or
+            System.Net.HttpStatusCode.ServiceUnavailable or
+            System.Net.HttpStatusCode.GatewayTimeout;
 
     private async Task<string> PublishThreadsAsync(string text, CancellationToken cancellationToken)
     {
