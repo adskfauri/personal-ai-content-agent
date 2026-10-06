@@ -5,6 +5,9 @@ TestResults/
 publish/
 artifacts/
 output/
+node_modules/
+.wrangler/
+.wrangler-dry-run/
 
 # Local secrets and machine-specific settings
 .env
@@ -13,6 +16,7 @@ output/
 appsettings.Local.json
 appsettings.Production.json
 secrets.json
+.dev.vars
 
 # User-specific IDE files
 *.user

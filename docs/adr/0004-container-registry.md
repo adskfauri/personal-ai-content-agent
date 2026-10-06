@@ -1,17 +1,16 @@
-# ADR 0004: 초기 컨테이너 레지스트리는 GHCR
+# ADR 0004: 운영 컨테이너 레지스트리 미사용
 
-상태: Accepted
+상태: Superseded
 
 ## 결정
 
-초기에는 별도 Azure Container Registry를 만들지 않고 GitHub Container Registry의 비공개 패키지를 사용한다. GitHub Actions push는 ephemeral `GITHUB_TOKEN`, Azure pull은 packages read-only token을 사용한다.
+운영 경로를 Cloudflare Workers로 변경하면서 GHCR/ACR 컨테이너 이미지 배포를 사용하지 않는다. GitHub Actions는 Wrangler로 Worker bundle과 정적 asset을 직접 배포한다.
 
 ## 이유
 
-- 개인용 프로젝트의 고정 레지스트리 비용을 줄인다.
-- 소스와 이미지 권한을 같은 GitHub 계정에서 관리한다.
+- 컨테이너 레지스트리 credential과 고정 비용 가능성을 제거한다.
+- 개인용 workload에 필요한 API/Cron/DB/AI를 Workers Free 안에서 해결한다.
 
 ## 결과
 
-- `GHCR_PULL_TOKEN`을 GitHub production Environment에서 회전해야 한다.
-- 운영 규모가 커지거나 Azure-native identity pull이 중요해지면 ACR로 이관한다.
+기존 Dockerfile은 .NET Cloud 구현의 이식성·로컬 검증용으로만 남고 운영 배포에는 사용되지 않는다.

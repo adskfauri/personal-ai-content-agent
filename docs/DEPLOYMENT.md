@@ -1,98 +1,112 @@
-# 배포 및 계정 준비
+# Cloudflare 무료 배포 가이드
 
-이 문서는 `adskfauri/personal-ai-content-agent` 비공개 저장소와 Azure Container Apps Consumption을 기준으로 한다. 기본 배포 모드는 반드시 `DRY_RUN`이다.
+운영 대상은 `adskfauri/personal-ai-content-agent`의 `cloudflare/` 프로젝트다. 기본 모드는 `DRY_RUN`이고 Cloudflare Workers Free, D1 Free, Workers AI Free만 사용한다.
 
 ## 필요한 계정
 
-1. GitHub `adskfauri`: 비공개 저장소, Actions, GHCR 사용
-2. Azure 계정과 활성 구독: 종량제 구독도 무방하지만 예산 알림을 먼저 설정
-3. Meta Developer/Threads: 기존 앱과 `not_only.burger_dev` 테스트 계정 사용
-4. 선택: OpenAI API, Telegram Bot
+1. GitHub `adskfauri` — 이미 비공개 저장소 연결 완료
+2. Cloudflare 무료 계정 — Workers Free 선택, 유료 Workers 구독 불필요
+3. Meta Developer/Threads — 기존 앱과 테스트 계정
+4. 선택: Telegram 무료 Bot
 
-ChatGPT 계정 대화를 서버가 직접 읽는 공식 범용 API가 있다고 가정하지 않는다. ChatGPT의 `설정 → 데이터 제어 → 데이터 내보내기`로 받은 ZIP/JSON을 로컬 수집기에 지정한다. Codex는 로컬 세션 JSONL을 증분 수집한다.
+ChatGPT 로그인 세션을 서버에서 크롤링하지 않는다. 공식 데이터 내보내기 파일과 로컬 Codex JSONL만 `SocialAI.Collector`가 마스킹 후 Worker API로 보낸다.
 
-## 1. GitHub 계정과 저장소
-
-현재 PC에서 다음 명령으로 반드시 `adskfauri` 계정에 로그인한다.
+## 1. 로컬 검증
 
 ```powershell
-gh auth login --hostname github.com --web
-gh auth status
-gh repo create adskfauri/personal-ai-content-agent --private --source . --remote origin --push
+cd cloudflare
+npm ci
+npm run check
+npm test
+npx wrangler deploy --dry-run
 ```
 
-다른 계정이 활성화되어 있으면 `gh auth switch --hostname github.com --user adskfauri`를 먼저 실행한다. 이 프로젝트 이외의 저장소는 수정하지 않는다.
-
-## 2. 로컬 검증
+## 2. Cloudflare 로그인과 리소스 생성
 
 ```powershell
-dotnet restore SocialAI.sln
-dotnet build SocialAI.sln --configuration Release --no-restore
-dotnet test SocialAI.sln --configuration Release --no-build
-docker build -t socialai:local .
+npx wrangler login
+npx wrangler whoami
+npx wrangler d1 create personal-ai-content-agent
 ```
 
-Docker Desktop의 Linux 엔진이 실행 중이어야 마지막 명령이 동작한다.
+이 저장소에는 현재 무료 D1의 `database_id`가 이미 연결돼 있다. 다른 Cloudflare 계정에서 새로 설치할 때만 마지막 명령이 출력한 ID로 `cloudflare/wrangler.jsonc`의 `database_id`를 바꾼다. 그 뒤 다음을 실행한다.
 
-## 3. GitHub Environment
+```powershell
+npx wrangler d1 migrations apply DB --remote
+```
 
-저장소의 `Settings → Environments`에서 `production`을 만들고 Required reviewer를 본인으로 설정한다. `scripts/New-DeploymentSecrets.ps1`를 로컬에서 실행한 뒤 출력값을 파일에 저장하지 말고 Environment secret으로 등록한다.
+## 3. Secret 등록
 
-Secrets:
+먼저 `scripts/New-DeploymentSecrets.ps1`로 서로 다른 관리자/수집기 키를 만든다. 값은 저장소나 Markdown에 넣지 않는다.
 
-- `APP_ADMIN_KEY`, `COLLECTOR_KEY`
-- `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
-- `GHCR_PULL_TOKEN`: `adskfauri`의 packages read-only classic PAT
-- 선택: `OPENAI_API_KEY`, `THREADS_ACCESS_TOKEN`, `PUSH_PRIVATE_KEY`, `TELEGRAM_BOT_TOKEN`
+Web Push 키는 `cloudflare` 폴더에서 `npm run vapid`로 한 번 생성한다. 출력된 공개키만 `wrangler.jsonc`의 `VAPID_PUBLIC_KEY`에 넣고, 개인키는 아래 secret 입력 창에만 붙여넣는다.
 
-Variables:
+```powershell
+npx wrangler secret put ADMIN_KEY
+npx wrangler secret put COLLECTOR_KEY
+npx wrangler secret put PUBLISH_MODE
+npx wrangler secret put THREADS_ACCESS_TOKEN
+npx wrangler secret put VAPID_PRIVATE_KEY
+```
 
-- 선택: `OPENAI_MODEL`, `PUSH_PUBLIC_KEY`, `PUSH_SUBJECT`, `TELEGRAM_CHAT_ID`
+`PUBLISH_MODE`에는 첫 배포 시 `DRY_RUN`을 입력한다. 이 값은 저장소 파일이 아니라 Cloudflare secret이므로 나중에 `npx wrangler secret put PUBLISH_MODE`를 다시 실행해 `LIVE` 또는 `DRY_RUN`으로 바꿀 수 있다. 코드 수정이나 Git commit은 필요 없다. 값이 없거나 오타가 나면 항상 `DRY_RUN`으로 동작한다.
 
-GitHub Actions는 Azure 비밀번호를 저장하지 않고 OIDC를 사용한다. Microsoft 공식 절차대로 Entra 앱 또는 user-assigned identity에 `repo:adskfauri/personal-ai-content-agent:environment:production` subject의 federated credential을 만든다. 배포 identity에는 처음에는 대상 resource group 수준의 Contributor와 User Access Administrator가 필요하다. 첫 배포 후 역할을 더 좁히는 것이 권장된다.
-
-- [Azure Login OIDC 공식 가이드](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect)
-- [GitHub Azure OIDC 공식 가이드](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-azure)
+Telegram을 쓸 때만 `TELEGRAM_BOT_TOKEN`을 추가한다. VAPID 공개키/subject와 Telegram chat ID는 secret이 아니며 `wrangler.jsonc`의 vars로 관리할 수 있다.
 
 ## 4. 첫 배포
 
-GitHub의 `Actions → deploy-azure → Run workflow`에서 `DRY_RUN`을 선택한다. 워크플로는 다음을 수행한다.
-
-1. 전체 테스트
-2. commit SHA 태그로 GHCR 이미지 빌드/푸시
-3. OIDC로 Azure 로그인
-4. `infra/main.bicep` 배포
-5. API/PWA, Azure Table Storage, 17:30 KST 큐레이션 Job, 18~21시 KST 게시 Job 구성
-
-예약 Job의 cron은 UTC 기준이다. 따라서 `08:30 UTC = 17:30 KST`, `09:00~12:00 UTC = 18:00~21:00 KST`로 정의했다.
-
-## 5. PWA와 수집기 연결
-
-배포 출력의 `appUrl`을 모바일에서 열어 홈 화면에 추가한다. 첫 API 동작 시 `APP_ADMIN_KEY`를 한 번 입력한다. 브라우저 로컬 저장소에 보관되므로 공용 기기에서는 사용하지 않는다.
-
-로컬 수집기는 먼저 DRY_RUN으로 확인한다. DRY_RUN은 증분 cursor를 소비하지 않는다.
-
 ```powershell
-$env:SOCIALAI_API_URL = 'https://YOUR_APP_HOST'
-$env:SOCIALAI_COLLECTOR_KEY = 'GITHUB_ENVIRONMENT의_COLLECTOR_KEY'
-$env:SOCIALAI_COLLECTOR_MODE = 'DRY_RUN'
-dotnet run --project SocialAI.Collector
-
-$env:SOCIALAI_COLLECTOR_MODE = 'LIVE'
-dotnet run --project SocialAI.Collector
+npx wrangler deploy
 ```
 
-Windows 작업 스케줄러로 로그인 시 또는 30분 간격 실행할 수 있다. PC가 꺼져 있는 동안 수집만 지연되며, 이미 Azure에 들어간 활동의 큐레이션·승인·게시 작업은 계속된다.
+배포 결과의 `workers.dev` URL에서 PWA를 연다. 현재 Cron은 UTC 기준으로 다음과 같다.
 
-## 6. LIVE 전환 조건
+- `30 8 * * *` = 17:30 KST 큐레이션
+- `0 9 * * *` = 18:00 KST 게시 확인
+- `0 10 * * *` = 19:00 KST 게시 확인
+- `0 11 * * *` = 20:00 KST 게시 확인
+- `0 12 * * *` = 21:00 KST 게시 확인
 
-다음을 모두 충족한 뒤에만 수동 배포 workflow에서 `LIVE`를 선택한다.
+## 5. GitHub Actions 배포
 
-- DRY_RUN 후보 생성 및 모바일 승인/거절 확인
-- `PENDING`, `REJECTED` 후보가 게시되지 않는 테스트 확인
-- Threads 사용자 token 만료일/권한 확인
-- 테스트 계정에 실제 테스트 게시 1건 확인
-- 민감정보 마스킹과 차단 동작 확인
-- Azure 예산 알림 설정
+Cloudflare Dashboard에서 Workers Scripts Edit, D1 Edit 권한만 가진 API token을 만든다. GitHub `production` Environment에 다음 두 secret을 등록한다.
 
-LIVE는 코드 변경이 아니라 배포 입력값이다. 즉, 실수로 저장소 설정 파일을 바꾸는 것만으로 실게시되지는 않는다.
+- `CLOUDFLARE_API_TOKEN`
+- `CLOUDFLARE_ACCOUNT_ID`
+
+그 뒤 `deploy-cloudflare` workflow를 수동 실행한다. Workflow는 타입 검사, 테스트, D1 migration, Worker/PWA/Cron 배포를 순서대로 수행한다.
+
+## 6. Collector 연결
+
+Cloudflare가 C드라이브를 읽는 것이 아니다. 이 Windows PC에서 로컬 수집기가 다음 순서로 동작한다.
+
+1. `%USERPROFILE%\.codex\sessions`의 새 JSONL만 읽는다.
+2. 이메일, 전화번호, token, 내부 URL, DB 식별자를 PC에서 먼저 마스킹한다.
+3. 마스킹을 통과한 활동만 HTTPS로 Cloudflare API에 올린다.
+4. 성공한 파일 위치를 `%LOCALAPPDATA%\SocialAI\collector-state.json`에 기록한다.
+
+실제 서버 URL을 넣어 예약 작업을 설치한다. 실행 중 물어보는 `COLLECTOR_KEY`는 화면에 표시되지 않으며, `%LOCALAPPDATA%\SocialAI\collector-settings.clixml`에 현재 Windows 사용자만 풀 수 있는 DPAPI 형태로 저장된다.
+
+```powershell
+.\scripts\Install-CollectorAgent.ps1 `
+  -ApiUrl 'https://personal-ai-content-agent.YOUR_SUBDOMAIN.workers.dev' `
+  -IntervalMinutes 30
+```
+
+ChatGPT 기록도 넣으려면 공식 export를 압축 해제한 폴더를 `-ChatGptExportPath`로 추가한다. Codex 기록은 자동 증분 수집되지만 ChatGPT는 공식 실시간 계정 API가 없으므로 새 export를 내려받아야 추가된다. PC가 꺼진 동안 새 대화 수집만 지연되며, 다음 실행 때 이어서 전송한다. 이미 D1에 들어간 후보 승인과 예약 실행은 Cloudflare에서 계속된다.
+
+## 7. LIVE 전환 조건
+
+- DRY_RUN 후보 생성, 수정, 합치기, 승인/거절 확인
+- `PENDING`, `REJECTED`, `Sensitive` 후보 게시 차단 확인
+- Threads 테스트 계정 실제 게시 1건 확인
+- Push 또는 Telegram 알림 확인
+- Cloudflare Analytics에서 Workers/D1/AI 무료 사용량 확인
+
+전환은 코드 변경이 아니라 Cloudflare secret 변경이다.
+
+```powershell
+cd cloudflare
+npx wrangler secret put PUBLISH_MODE
+# 프롬프트에 LIVE 입력. 다시 차단할 때는 DRY_RUN 입력.
+```

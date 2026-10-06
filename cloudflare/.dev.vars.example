@@ -1,0 +1,6 @@
+ADMIN_KEY=generate-a-random-value
+COLLECTOR_KEY=generate-a-different-random-value
+PUBLISH_MODE=DRY_RUN
+THREADS_ACCESS_TOKEN=
+VAPID_PRIVATE_KEY=
+TELEGRAM_BOT_TOKEN=

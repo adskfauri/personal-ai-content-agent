@@ -29,9 +29,13 @@ internal sealed record CollectorSettings(
             Environment.GetEnvironmentVariable("SOCIALAI_CODEX_PATH") ?? Path.Combine(userProfile, ".codex", "sessions"),
             Environment.GetEnvironmentVariable("SOCIALAI_CHATGPT_EXPORT_PATH") ?? string.Empty,
             Environment.GetEnvironmentVariable("SOCIALAI_STATE_PATH") ?? Path.Combine(localData, "SocialAI", "collector-state.json"),
-            !string.Equals(Environment.GetEnvironmentVariable("SOCIALAI_COLLECTOR_MODE"), "LIVE", StringComparison.OrdinalIgnoreCase),
+            !IsUploadMode(Environment.GetEnvironmentVariable("SOCIALAI_COLLECTOR_MODE")),
             int.TryParse(Environment.GetEnvironmentVariable("SOCIALAI_RECENT_DAYS"), out var recentDays) ? recentDays : 2);
     }
+
+    private static bool IsUploadMode(string? mode) =>
+        string.Equals(mode, "UPLOAD", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(mode, "LIVE", StringComparison.OrdinalIgnoreCase);
 }
 
 internal sealed class CodexIncrementalCollector(CollectorSettings settings)
@@ -47,7 +51,7 @@ internal sealed class CodexIncrementalCollector(CollectorSettings settings)
 
         if (!settings.DryRun && (string.IsNullOrWhiteSpace(settings.ApiUrl) || string.IsNullOrWhiteSpace(settings.CollectorKey)))
         {
-            throw new InvalidOperationException("LIVE mode requires SOCIALAI_API_URL and SOCIALAI_COLLECTOR_KEY.");
+            throw new InvalidOperationException("UPLOAD mode requires SOCIALAI_API_URL and SOCIALAI_COLLECTOR_KEY.");
         }
 
         var state = await LoadStateAsync(cancellationToken);

@@ -2,7 +2,7 @@
 
 ChatGPT/Codex 대화 기록과 개발 활동에서 공유할 만한 근거를 찾고, 모바일에서 승인한 글만 Threads에 예약 게시하는 개인용 AI 콘텐츠 에이전트입니다. 기존 .NET Worker는 그대로 유지하고, PC가 꺼져 있어도 동작하는 Cloud API/Jobs, 설치형 PWA, 로컬 증분 수집기를 추가했습니다. 다중 사용자 SaaS, 결제, 조직 권한은 범위에 포함하지 않습니다.
 
-기본 설정은 로컬 Worker와 Cloud 모두 `DRY_RUN`이므로 실행만으로 외부 게시가 발생하지 않습니다. Cloud에서는 `APPROVED`이고 예약 시각이 지난 후보만 게시 경로에 들어가며, `PENDING`과 `REJECTED`는 절대 게시하지 않습니다.
+기본 설정은 Threads 게시 `DRY_RUN`이므로 실행만으로 외부 게시가 발생하지 않습니다. Cloud에서는 `APPROVED`이고 예약 시각이 지난 후보만 게시 경로에 들어가며, `PENDING`과 `REJECTED`는 절대 게시하지 않습니다. 로컬 수집기의 `UPLOAD`는 게시가 아니라 마스킹된 활동을 D1으로 전송하는 모드입니다.
 
 ## 현재 권장 운영 경로
 
@@ -11,11 +11,11 @@ flowchart LR
     CG[ChatGPT 공식 export] --> LC[Local Collector]
     CX[Codex JSONL] --> LC
     LC -->|마스킹 후 증분 sync| API[Cloud API]
-    API --> TAB[(Azure Table)]
-    TAB --> CURATE[17:30 KST Curation Job]
+    API --> D1[(Cloudflare D1)]
+    D1 --> CURATE[17:30 KST Cron]
     CURATE --> PWA[모바일 PWA<br/>후보·합치기·수정]
-    PWA -->|OK / Edit / NO| TAB
-    TAB --> PUB[18/19/20/21 KST Publish Job]
+    PWA -->|OK / Edit / NO| D1
+    D1 --> PUB[18/19/20/21 KST Cron]
     PUB -->|APPROVED only| TH[Threads 공식 API]
     API --> PUSH[Web Push<br/>Telegram fallback]
 ```
@@ -47,7 +47,12 @@ flowchart TD
 
 ```text
 SocialAI.sln
-├─ SocialAI.Cloud         Cloud API + PWA + scheduled job entry points
+├─ cloudflare             무료 운영 배포 단위
+│  ├─ public             모바일 PWA 정적 파일
+│  ├─ src                API, 큐레이션, 게시, 알림
+│  ├─ migrations         D1 스키마
+│  └─ wrangler.jsonc     Workers AI, D1, Cron 연결
+├─ SocialAI.Cloud         로컬/대체 .NET Cloud API 구현
 ├─ SocialAI.Cloud.Tests   상태 전이와 개인정보 fail-closed 테스트
 ├─ SocialAI.Collector     Codex/ChatGPT 로컬 증분 동기화
 ├─ SocialAI.Worker
@@ -63,7 +68,9 @@ SocialAI.sln
    └─ 중복, 전처리, 길이, Secret, 시간대, Retry, API 실패 테스트
 ```
 
-Cloud의 동일 컨테이너 이미지는 평상시 API/PWA로 실행되며 `--job curate` 또는 `--job publish` 인수를 받으면 일회성 Job으로 실행되고 종료됩니다. Azure에는 비밀번호 연결 문자열을 두지 않고 Container Apps managed identity가 Storage에 접근합니다.
+운영 기본 경로는 `cloudflare/`만 배포하면 되는 단일 Worker입니다. PWA 파일도 `cloudflare/public` 안에 있어 다른 프로젝트 폴더를 참조하지 않습니다. 같은 Worker가 API와 PWA를 제공하고, D1에 상태를 저장하며, Workers AI와 다섯 개의 Cron Trigger로 큐레이션·게시를 수행합니다. 유료 플랜이나 체험 크레딧은 사용하지 않습니다. 기존 `SocialAI.Cloud` .NET 구현은 로컬 실행과 다른 호스팅으로 이동할 때 사용할 수 있도록 유지하지만 운영 배포 대상은 아닙니다.
+
+Cloudflare는 로컬 C드라이브에 접근하지 않습니다. Windows의 `SocialAI.Collector`가 `%USERPROFILE%\.codex\sessions`와 선택한 ChatGPT export를 읽고, 먼저 개인정보를 제거한 결과만 HTTPS로 Worker에 전송합니다. `scripts/Install-CollectorAgent.ps1`가 로그인 시 숨김 실행되는 로컬 에이전트를 설치하고, 에이전트가 30분 간격으로 수집합니다.
 
 ## Cloud/PWA 빠른 로컬 실행
 
@@ -71,12 +78,22 @@ Cloud의 동일 컨테이너 이미지는 평상시 API/PWA로 실행되며 `--j
 dotnet run --project .\SocialAI.Cloud
 ```
 
-브라우저에서 출력된 localhost 주소를 열면 후보함 PWA를 볼 수 있습니다. 로컬 기본 저장소는 메모리이며 API key 검사는 꺼져 있습니다. 운영 Bicep은 Azure Table Storage와 API key 검사를 강제로 켭니다.
+브라우저에서 출력된 localhost 주소를 열면 후보함 PWA를 볼 수 있습니다. .NET 로컬 기본 저장소는 메모리이며 API key 검사는 꺼져 있습니다. 운영 Cloudflare Worker는 D1과 API key 검사를 사용합니다.
 
 ```powershell
 # 샘플 활동 동기화 전 점검: cursor를 소비하지 않음
 $env:SOCIALAI_COLLECTOR_MODE = 'DRY_RUN'
 dotnet run --project .\SocialAI.Collector
+```
+
+Cloudflare Worker 검증:
+
+```powershell
+cd .\cloudflare
+npm ci
+npm run check
+npm test
+npx wrangler deploy --dry-run
 ```
 
 ## 구현 범위와 보류 범위
@@ -106,7 +123,7 @@ TODO/BETA:
 - Local LLM `LocalHybrid` 실제 구현. 인터페이스와 실패 메시지만 있습니다.
 - 실시간 ChatGPT/Codex 계정 접근이나 비공식 크롤링은 구현하지 않았습니다. 공식 export 파일을 import 경로로 사용합니다.
 - X의 URL 가중치 등 공식 weighted character counting. 현재는 Unicode text element 기준 보수적 최대 길이 검사입니다.
-- 운영용 Secret Store, 토큰 갱신, 모니터링/알림, 서비스 설치 스크립트.
+- Threads 장기 토큰 자동 갱신과 세부 운영 모니터링.
 
 ## 사전 준비
 
