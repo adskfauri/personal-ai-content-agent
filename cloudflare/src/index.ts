@@ -910,6 +910,33 @@ async function compose(env: Env, source: string[], purpose: string, style = "nat
     return fallback;
   }
 }
+async function logThreadsApiError(
+  response: Response,
+  stage: string,
+  token: string
+): Promise<void> {
+  const data = await response.json().catch(() => null) as {
+    error?: {
+      code?: number;
+      error_subcode?: number;
+      type?: string;
+      message?: string;
+    };
+  } | null;
+
+  const error = data?.error;
+
+  console.error("THREADS_API_ERROR", {
+    stage,
+    httpStatus: response.status,
+    code: error?.code ?? null,
+    subcode: error?.error_subcode ?? null,
+    type: error?.type ?? null,
+    message: (error?.message ?? "No error details")
+      .replaceAll(token, "[REDACTED]")
+      .slice(0, 300)
+  });
+}
 
 async function publishThreads(text: string, env: Env): Promise<string> {
   if (!env.THREADS_ACCESS_TOKEN) throw new Error("Threads token is not configured");
@@ -918,7 +945,14 @@ async function publishThreads(text: string, env: Env): Promise<string> {
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ media_type: "TEXT", text, access_token: env.THREADS_ACCESS_TOKEN }),
   });
-  if (!containerResponse.ok) throw new HttpStatusError(containerResponse.status);
+  if (!containerResponse.ok) {
+  await logThreadsApiError(
+    containerResponse,
+    "CREATE_CONTAINER",
+    env.THREADS_ACCESS_TOKEN
+  );
+  throw new HttpStatusError(containerResponse.status);
+}
   const container = (await containerResponse.json()) as { id?: string };
   if (!container.id) throw new Error("Threads did not return a container id");
   const publishResponse = await fetch("https://graph.threads.net/me/threads_publish", {
@@ -926,7 +960,14 @@ async function publishThreads(text: string, env: Env): Promise<string> {
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ creation_id: container.id, access_token: env.THREADS_ACCESS_TOKEN }),
   });
-  if (!publishResponse.ok) throw new HttpStatusError(publishResponse.status);
+  if (!publishResponse.ok) {
+  await logThreadsApiError(
+    publishResponse,
+    "PUBLISH_POST",
+    env.THREADS_ACCESS_TOKEN
+  );
+  throw new HttpStatusError(publishResponse.status);
+}
   const published = (await publishResponse.json()) as { id?: string };
   return published.id ?? "PUBLISHED";
 }
