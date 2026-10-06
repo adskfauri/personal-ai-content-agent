@@ -1,0 +1,21 @@
+bin/
+obj/
+.vs/
+TestResults/
+publish/
+artifacts/
+output/
+
+# Local secrets and machine-specific settings
+.env
+.env.*
+!.env.example
+appsettings.Local.json
+appsettings.Production.json
+secrets.json
+
+# User-specific IDE files
+*.user
+*.suo
+*.userosscache
+*.sln.docstates

@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <!-- Structured ILogger calls are intentional for this small worker; source-generated logging is premature here. -->
+    <NoWarn>$(NoWarn);CA1848;CA1861;CA1873</NoWarn>
+  </PropertyGroup>
+</Project>
