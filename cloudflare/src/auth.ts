@@ -124,6 +124,16 @@ export async function authorizeRequest(request: Request, env: AuthEnv, collector
   return false;
 }
 
+// The cross-platform command adapter gets its own key scope so a personal
+// integration key can work with Google login enabled without opening every
+// dashboard endpoint to API-key access.
+export async function authorizeCommandRequest(request: Request, env: AuthEnv): Promise<boolean> {
+  if (await readSession(request, env)) return true;
+  const supplied = request.headers.get("X-SocialAI-Key") ?? "";
+  if (!supplied || !env.PERSONAL_API_KEY) return false;
+  return (await sha256(supplied)) === (await sha256(env.PERSONAL_API_KEY));
+}
+
 function googleEnabled(env: AuthEnv): boolean {
   return env.AUTH_MODE?.toUpperCase() === "GOOGLE" && Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.ADMIN_GOOGLE_EMAIL);
 }

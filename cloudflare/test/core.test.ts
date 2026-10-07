@@ -7,9 +7,13 @@ import {
   nextAvailableKstSlot,
   parseGeneratedPosts,
   parseMarkdown,
+  pickWeighted,
   preflightContent,
   resolveKstSlotUtc,
+  scoreCandidateContent,
   sanitize,
+  semanticSimilarity,
+  isMeaningfulGithubActivity,
   stripMarkdownMetadata,
   validateManualSchedule,
   validateThreadsText,
@@ -58,6 +62,15 @@ describe("privacy sanitizer", () => {
     const result = sanitize("InternalProject is private", ["internalproject"]);
     expect(result.sanitizedContent).toBe("[PRIVATE_TERM] is private");
     expect(result.risk).toBe("Blocked");
+  });
+
+  it("classifies one masked identifier as CHECK while credentials remain blocked", () => {
+    expect(sanitize("작성자 owner@example.test 연락처를 마스킹한다.")).toMatchObject({
+      risk: "Review",
+      sanitizedContent: "작성자 [EMAIL] 연락처를 마스킹한다.",
+    });
+    expect(sanitize("secret=abcdefgh12345678").risk).toBe("Sensitive");
+    expect(sanitize("owner@example.test 010-1234-5678").risk).toBe("Sensitive");
   });
 });
 
@@ -123,6 +136,13 @@ describe("content preparation", () => {
     expect(preflightContent("처음에는 모든 로그를 자동 요약하려고 했다. 하지만 직접 해보니 필요한 원재료만 선택해서 처리해야 비용과 품질을 함께 관리할 수 있었다. 이제 등록과 AI 호출을 분리하고 실행 전에 예상 사용량을 확인한다.").allowed).toBe(true);
   });
 
+  it("blocks masked private terms when the source was flagged before redaction", () => {
+    expect(preflightContent("[PRIVATE_TERM]" + "일반적인 기술 설명 ".repeat(30), [], "Blocked")).toMatchObject({
+      allowed: false,
+      reasons: ["source_privacy_requires_review"],
+    });
+  });
+
   it("removes YAML frontmatter and internal authoring headings", () => {
     const markdown = "---\nsource: Codex\ndate: 2026-10-06\ntags: [ai]\n---\n# 배경\n\n실제 배운 내용\n\n## 핵심 내용\n구현했다.";
     const result = stripMarkdownMetadata(markdown);
@@ -167,5 +187,34 @@ describe("publication failure policy", () => {
   it("marks publish-side timeout and server failure as uncertain", () => {
     expect(classifyPublishError(0, "publish", true)).toMatchObject({ category: "UnknownResult", retryable: false, uncertain: true });
     expect(classifyPublishError(503, "publish")).toMatchObject({ category: "Platform", retryable: false, uncertain: true });
+  });
+});
+
+describe("Zero-Touch queue safeguards", () => {
+  it("filters trivial GitHub edits while retaining implementation work", () => {
+    expect(isMeaningfulGithubActivity("GitHub 개발 활동", "README 오타와 버전 숫자만 수정했다.")).toBe(false);
+    expect(isMeaningfulGithubActivity("GitHub 개발 활동", "OAuth 로그인 오류의 원인을 찾아 세션 쿠키 처리를 수정했다.")).toBe(true);
+  });
+
+  it("uses token overlap to identify a rewritten Korean duplicate", () => {
+    const similarity = semanticSimilarity("OAuth 로그인이 동작하지 않은 원인은 세션 쿠키 처리였다.", "세션 쿠키 설정 때문에 OAuth 로그인이 실패했다.");
+    expect(similarity).toBeGreaterThan(0.25);
+  });
+
+  it("scores safety and duplicate penalties and excludes blocked queue items", () => {
+    const score = scoreCandidateContent({ title: "OAuth 문제 해결", content: "OAuth 로그인 문제의 원인은 세션 쿠키 설정이었다.\n\n코드만 보지 말고 운영 설정도 함께 확인해야 한다.", sourceType: "GitHub" });
+    expect(score.total).toBeGreaterThanOrEqual(60);
+    expect(score.safety).toBe(100);
+    expect(pickWeighted([
+      { contentScore: 95, risk: "Blocked" as const, duplicateCheckPassed: true },
+      { contentScore: 50, risk: "Safe" as const, duplicateCheckPassed: true },
+      { contentScore: 90, risk: "Safe" as const, duplicateCheckPassed: false },
+    ], () => 0.5)).toBeNull();
+  });
+
+  it("biases weighted selection toward higher scored safe candidates", () => {
+    const low = { id: "low", contentScore: 60, risk: "Safe" as const, duplicateCheckPassed: true };
+    const high = { id: "high", contentScore: 95, risk: "Review" as const, duplicateCheckPassed: true };
+    expect(pickWeighted([low, high], () => 0.99)?.id).toBe("high");
   });
 });

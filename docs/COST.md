@@ -5,11 +5,13 @@
 - Cloudflare Workers Free: API, PWA 정적 파일, Threads 호출
 - Cloudflare D1 Free: 활동, 후보, 승인 이력, 게시 잠금, Push 구독
 - Workers AI Free: 근거 기반 글 작성
-- Workers Cron Triggers: 매분 예약 확인과 17:30 상태 점검(자동 AI 큐레이션 없음)
+- Workers Cron Triggers: 매분 예약 확인, 30분 주기 auto queue/Gap Filler, 매일 Threads 인사이트 수집
 - Web Push 우선, Telegram Bot fallback
 - GitHub Actions 무료 제공량 안에서 수동 배포
 
 Azure 체험 크레딧, Azure 구독, 유료 VM, 유료 DB, 유료 컨테이너 레지스트리는 사용하지 않는다.
+
+Web Search는 선택 기능이다. Brave Search API는 별도 플랜/사용량이 적용될 수 있으므로 비용 확인 전에는 API 키를 등록하지 않아도 된다. 키가 없으면 해당 fallback만 건너뛰며 나머지 Worker 자동화는 동작한다.
 
 ## 2026-10-06 기준 무료 hard cap
 
