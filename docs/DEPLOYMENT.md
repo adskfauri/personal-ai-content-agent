@@ -7,9 +7,10 @@
 1. GitHub `adskfauri` — 이미 비공개 저장소 연결 완료
 2. Cloudflare 무료 계정 — Workers Free 선택, 유료 Workers 구독 불필요
 3. Meta Developer/Threads — 기존 앱과 테스트 계정
-4. 선택: Telegram 무료 Bot
+4. Google Cloud 무료 OAuth client — 운영 관리자 로그인
+5. 선택: Telegram 무료 Bot
 
-ChatGPT 로그인 세션을 서버에서 크롤링하지 않는다. 공식 데이터 내보내기 파일과 로컬 Codex JSONL만 `SocialAI.Collector`가 마스킹 후 Worker API로 보낸다.
+ChatGPT 로그인 세션을 서버에서 크롤링하지 않는다. 표준 Markdown을 PWA Inbox에 직접 등록하는 방식이 기본이며, 로컬 Collector는 사용자가 명시적으로 켠 경우에만 보조 수집한다. 등록·수집 자체는 Workers AI를 호출하지 않는다.
 
 ## 1. 로컬 검증
 
@@ -47,9 +48,15 @@ npx wrangler secret put COLLECTOR_KEY
 npx wrangler secret put PUBLISH_MODE
 npx wrangler secret put THREADS_ACCESS_TOKEN
 npx wrangler secret put VAPID_PRIVATE_KEY
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+npx wrangler secret put ADMIN_GOOGLE_EMAIL
+npx wrangler secret put AUTH_MODE
 ```
 
 `PUBLISH_MODE`에는 첫 배포 시 `DRY_RUN`을 입력한다. 이 값은 저장소 파일이 아니라 Cloudflare secret이므로 나중에 `npx wrangler secret put PUBLISH_MODE`를 다시 실행해 `LIVE` 또는 `DRY_RUN`으로 바꿀 수 있다. 코드 수정이나 Git commit은 필요 없다. 값이 없거나 오타가 나면 항상 `DRY_RUN`으로 동작한다.
+
+Google OAuth 웹 애플리케이션의 승인된 리디렉션 URI는 정확히 `https://<Worker 도메인>/api/auth/callback`로 등록한다. `ADMIN_GOOGLE_EMAIL`에는 허용할 단일 계정 `whktem@gmail.com`, `AUTH_MODE`에는 검증 후 `GOOGLE`을 넣는다. Worker는 Google ID Token의 서명과 issuer, audience, expiration, email, email_verified를 검증한 뒤 HttpOnly/Secure/SameSite 세션을 만든다. 운영에서 `AUTH_MODE=GOOGLE`이면 ADMIN_KEY 인증은 차단되고 Collector만 별도 `COLLECTOR_KEY`를 사용한다.
 
 Telegram을 쓸 때만 `TELEGRAM_BOT_TOKEN`을 추가한다. VAPID 공개키/subject와 Telegram chat ID는 secret이 아니며 `wrangler.jsonc`의 vars로 관리할 수 있다.
 
@@ -59,13 +66,12 @@ Telegram을 쓸 때만 `TELEGRAM_BOT_TOKEN`을 추가한다. VAPID 공개키/sub
 npx wrangler deploy
 ```
 
-배포 결과의 `workers.dev` URL에서 PWA를 연다. 현재 Cron은 UTC 기준으로 다음과 같다.
+배포 결과의 `workers.dev` URL에서 PWA를 연다. 현재 Cron은 다음과 같다.
 
-- `30 8 * * *` = 17:30 KST 큐레이션
-- `0 9 * * *` = 18:00 KST 게시 확인
-- `0 10 * * *` = 19:00 KST 게시 확인
-- `0 11 * * *` = 20:00 KST 게시 확인
-- `0 12 * * *` = 21:00 KST 게시 확인
+- `* * * * *` = 매분 승인·예약된 후보 확인과 누락 복구
+- `30 8 * * *` = 17:30 KST 상태 점검(자동 AI 큐레이션 없음)
+
+AI는 Inbox의 `선택 항목 AI 가공` 버튼에서 예상 사용량을 확인하고 최종 실행한 경우에만 호출한다. Prompt 초안 저장은 AI를 쓰지 않지만 비교 테스트는 현재/초안 결과를 각각 생성하므로 기본적으로 2회 사용량이 기록된다.
 
 ## 5. GitHub Actions 배포
 
@@ -85,13 +91,15 @@ Cloudflare가 C드라이브를 읽는 것이 아니다. 이 Windows PC에서 로
 3. 마스킹을 통과한 활동만 HTTPS로 Cloudflare API에 올린다.
 4. 성공한 파일 위치를 `%LOCALAPPDATA%\SocialAI\collector-state.json`에 기록한다.
 
-실제 서버 URL을 넣어 예약 작업을 설치한다. 실행 중 물어보는 `COLLECTOR_KEY`는 화면에 표시되지 않으며, `%LOCALAPPDATA%\SocialAI\collector-settings.clixml`에 현재 Windows 사용자만 풀 수 있는 DPAPI 형태로 저장된다.
+실제 서버 URL을 넣어 Collector를 구성한다. 실행 중 물어보는 `COLLECTOR_KEY`는 화면에 표시되지 않으며, `%LOCALAPPDATA%\SocialAI\collector-settings.clixml`에 현재 Windows 사용자만 풀 수 있는 DPAPI 형태로 저장된다. 기본 실행은 OFF다.
 
 ```powershell
 .\scripts\Install-CollectorAgent.ps1 `
   -ApiUrl 'https://personal-ai-content-agent.YOUR_SUBDOMAIN.workers.dev' `
   -IntervalMinutes 30
 ```
+
+로그인 시 자동 수집을 명시적으로 켤 때만 `-EnableAutoStart`를 추가한다. 이미 설치된 에이전트는 이 스크립트 변경만으로 자동 중지되지 않으므로 운영자가 별도로 상태를 확인해야 한다.
 
 ChatGPT 기록도 넣으려면 공식 export를 압축 해제한 폴더를 `-ChatGptExportPath`로 추가한다. Codex 기록은 자동 증분 수집되지만 ChatGPT는 공식 실시간 계정 API가 없으므로 새 export를 내려받아야 추가된다. PC가 꺼진 동안 새 대화 수집만 지연되며, 다음 실행 때 이어서 전송한다. 이미 D1에 들어간 후보 승인과 예약 실행은 Cloudflare에서 계속된다.
 

@@ -1,491 +1,195 @@
-// Mobile-first, dependency-free SocialAI management UI. No external service tokens are used in this client.
-const state = {
-  tab: 'home',
-  filter: localStorage.getItem('socialai-filter') || 'Pending',
-  candidates: [], inbox: [], selected: new Map(), summary: {}, operations: null,
-  editing: null, scheduling: null, mergePreview: null, offset: 0,
-  apiKey: localStorage.getItem('socialai-key') || '', busy: false
-};
 const $ = selector => document.querySelector(selector);
-const titles = { home: '운영 현황', inbox: '콘텐츠 등록', candidates: '게시 후보', schedule: '예약 관리', history: '게시 기록' };
+const state = {
+  tab: location.hash.replace('#', '').split('/')[0] || 'home', apiKey: localStorage.getItem('socialai-key') || '', config: null,
+  dashboard: null, candidateView: localStorage.getItem('socialai-candidate-filter') || 'pending', candidatePage: 1,
+  candidates: [], candidateCounts: {}, selected: new Set(), mergeIds: [], mergePreview: null,
+  files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null
+};
+const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록' };
+const filterLabels = { pending: '확인 필요', all: '전체', approved: '승인됨', scheduled: '예약됨', published: '게시됨', rejected: '거절됨', failed: '실패', trash: '휴지통' };
+const errorLabels = {
+  unauthorized: '개인 API 키를 확인해주세요.', content_required: '원문을 입력해주세요.', content_too_large: '원문이 너무 깁니다.',
+  sensitive_content_not_stored: '비밀정보나 개인정보가 감지되어 서버에 저장하지 않았습니다.', threads_text_too_long: 'Threads 게시글은 500자 이하여야 합니다.',
+  schedule_conflict: '같은 예약 시각에 다른 게시글이 있습니다.', schedule_must_be_future: '현재보다 미래 시간을 선택해주세요.',
+  explicit_confirmation_required: '실행 여부를 다시 확인해주세요.', concurrent_update: '다른 작업과 겹쳤습니다. 새로고침 후 다시 시도해주세요.',
+  daily_ai_limit_exceeded: '오늘 AI 호출 한도에 도달했습니다.', batch_limit_exceeded: '한 번에 처리할 수 있는 수를 초과했습니다.',
+  candidate_requires_length_review: 'Threads 글자 수 제한을 확인하고 직접 수정해주세요.', prompt_test_required: '적용 전에 원재료로 비교 테스트를 실행해주세요.'
+};
 
-function el(tag, className, text) {
-  const element = document.createElement(tag);
-  if (className) element.className = className;
-  if (text !== undefined && text !== null) element.textContent = String(text);
-  return element;
-}
-function button(text, onClick, className = 'secondary') {
-  const node = el('button', className, text);
-  node.type = 'button';
-  node.addEventListener('click', onClick);
-  return node;
-}
-function info(value) { return value || '정보 없음'; }
-function kst(value) {
-  if (!value || Number.isNaN(Date.parse(value))) return '미배정';
-  return new Intl.DateTimeFormat('ko-KR', {
-    timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: false
-  }).format(new Date(value));
-}
-function kstLocalString(value = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
-  }).formatToParts(value);
-  const get = name => parts.find(part => part.type === name)?.value || '';
-  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`;
-}
-function manualIso(value) {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) throw new Error('날짜와 시간을 입력하세요.');
-  const date = new Date(`${value}:00+09:00`);
-  if (Number.isNaN(date.getTime()) || kstLocalString(date) !== value) throw new Error('올바르지 않은 한국시간입니다.');
-  if (date.getTime() <= Date.now() + 15000) throw new Error('현재 이후의 시각을 지정하세요.');
-  return date.toISOString();
-}
-function parseDetail(raw) {
-  try {
-    const parsed = JSON.parse(raw);
-    const messages = {
-      daily_post_limit_four: '하루 최대 4건까지 예약할 수 있습니다.',
-      schedule_conflict_or_candidate_changed: '다른 예약과 시간이 겹치거나 후보 상태가 변경됐습니다.',
-      candidate_changed_or_publishing: '게시 처리 중이거나 상태가 변경되어 작업할 수 없습니다.',
-      invalid_schedule_or_no_free_slot: '예약 가능한 기본 시간이 없습니다.',
-      content_required_or_too_long: '본문은 1~30,000자까지 입력할 수 있습니다.',
-      candidate_already_exists: '이미 같은 원재료에서 만든 후보가 있습니다.',
-      live_mode_required: 'DRY_RUN에서는 실제 게시할 수 없습니다.',
-      unsafe_content: '민감정보가 감지되어 승인할 수 없습니다.'
-    };
-    if (parsed.error) return `${messages[parsed.error] || parsed.error}${parsed.detail ? ': ' + parsed.detail : ''}`;
-    return raw;
-  } catch { return raw; }
-}
-async function api(path, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (state.apiKey) headers.set('X-SocialAI-Key', state.apiKey);
-  if (options.body) headers.set('Content-Type', 'application/json');
-  let response = await fetch(path, { ...options, headers });
-  if (response.status === 401) {
-    const entered = prompt('관리자 API 키를 입력하세요. Threads 토큰은 입력하지 마세요.');
-    if (!entered?.trim()) throw new Error('관리자 인증이 필요합니다.');
-    state.apiKey = entered.trim();
-    localStorage.setItem('socialai-key', state.apiKey);
-    headers.set('X-SocialAI-Key', state.apiKey);
-    response = await fetch(path, { ...options, headers });
+async function api(path, options = {}, retry = true) {
+  const headers = new Headers(options.headers || {}); if (state.apiKey) headers.set('X-SocialAI-Key', state.apiKey);
+  if (options.body && typeof options.body === 'string') headers.set('Content-Type', 'application/json');
+  const response = await fetch(path, { ...options, headers });
+  if (response.status === 401 && retry) {
+    if (state.auth?.googleEnabled) throw new Error('Google 로그인이 필요합니다. 설정에서 로그인해주세요.');
+    const dialog = $('#settings-dialog'); if (dialog && !dialog.open) { $('#admin-key').value = state.apiKey; dialog.showModal(); }
+    throw new Error('로컬 개발 API 키를 설정해주세요.');
   }
-  if (!response.ok) throw new Error(parseDetail(await response.text()) || `HTTP ${response.status}`);
+  if (!response.ok) {
+    let data = null; try { data = await response.json(); } catch { data = { error: `HTTP ${response.status}` }; }
+    const error = new Error(errorLabels[data.error] || data.detail || data.error || `요청 실패 (${response.status})`); error.data = data; throw error;
+  }
   return response.status === 204 ? null : response.json();
 }
-async function busy(task) {
-  if (state.busy) { state.pendingRefresh = true; return; }
-  state.busy = true;
-  document.body.classList.add('busy');
-  try { return await task(); }
-  catch (error) { alert(error.message || String(error)); }
-  finally {
-    state.busy = false; document.body.classList.remove('busy');
-    if (state.pendingRefresh) { state.pendingRefresh = false; queueMicrotask(() => refresh()); }
-  }
+
+function setBusy(value, target) {
+  state.busy = value; (target || $('#app')).classList.toggle('loading', value);
+  document.querySelectorAll('button').forEach(button => { if (button.dataset.keepEnabled !== 'true') button.disabled = value; });
 }
-function empty(target, text) { target.replaceChildren(el('div', 'empty-state', text)); }
-function view(tab) {
-  state.tab = titles[tab] ? tab : 'home';
-  document.querySelectorAll('.tab-panel').forEach(item => { item.hidden = item.id !== `${state.tab}-panel`; });
-  document.querySelectorAll('[data-tab]').forEach(item => item.classList.toggle('active', item.dataset.tab === state.tab));
-  $('#page-title').textContent = titles[state.tab];
-  $('#selection-bar').hidden = state.tab !== 'candidates' || state.selected.size < 2;
-  location.hash = `#${state.tab}`;
-  refresh();
+function toast(message, type = '') { const target = $('#toast'); target.textContent = message; target.className = `toast ${type}`; target.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => target.hidden = true, 3600); }
+function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
+function button(text, action, className = '') { const node = el('button', className, text); node.type = 'button'; node.addEventListener('click', action); return node; }
+function fmt(value, withDate = true) { if (!value) return '기록 없음'; return new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: withDate ? 'short' : undefined, day: withDate ? 'numeric' : undefined, weekday: withDate ? 'short' : undefined, hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)); }
+function localInputValue(iso) { const date = new Date(iso || Date.now() + 3600000); const parts = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date); return parts.replace(' ', 'T'); }
+function kstInputToIso(value) { return value ? new Date(`${value}:00+09:00`).toISOString() : ''; }
+
+async function switchTab(tab, updateHash = true) {
+  if (!labels[tab]) tab = 'home'; state.tab = tab;
+  document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.dataset.view === tab));
+  document.querySelectorAll('.bottom-nav button').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
+  $('#page-title').textContent = labels[tab]; if (updateHash) history.replaceState(null, '', `#${tab}`);
+  try { if (tab === 'home') await loadHome(); if (tab === 'content') await loadContentHistory(); if (tab === 'candidates') await loadCandidates(); if (tab === 'schedule') await loadSchedule(); if (tab === 'history') await loadHistory(); }
+  catch (error) { $('#status-line').textContent = error.message; toast(error.message, 'danger'); }
 }
-async function refresh() {
-  await busy(async () => {
-    const config = await fetch('/api/config', { cache: 'no-store' }).then(res => res.json());
-    state.publishMode = config.publishMode;
-    $('#status-line').textContent = `${config.publishMode} · ${config.publishMode === 'LIVE' ? '실제 게시 모드' : '실제 게시 차단 중'}`;
-    if (state.tab === 'home') await loadHome();
-    if (state.tab === 'inbox') await loadInbox();
-    if (state.tab === 'candidates') await loadCandidates();
-    if (state.tab === 'schedule') await loadSchedule();
-    if (state.tab === 'history') await loadHistory();
-  });
-}
+
 async function loadHome() {
-  const [summary, operations] = await Promise.all([api('/api/summary'), api('/api/operations')]);
-  state.summary = summary; state.operations = operations;
-  const grid = $('#summary'); grid.replaceChildren();
-  [['검토 대기', summary.pending], ['예약 승인', summary.approved], ['실제 게시', summary.published], ['실패', summary.failed]]
-    .forEach(([title, value]) => {
-      const card = el('div', 'summary-item');
-      card.append(el('strong', null, value ?? 0), el('span', null, title)); grid.append(card);
-    });
-  const target = $('#operations-summary'); target.replaceChildren();
-  target.append(el('p', null, `수집 원재료: ${operations.activities}건 · 오늘 AI 호출: ${operations.aiCallsToday}/${operations.aiDailyLimit}`));
-  operations.sourceStatus?.forEach(item => target.append(el('p', 'hint', `${item.source} · ${item.count}건 · 마지막 동기화 ${kst(item.lastSyncedUtc)}`)));
-  if (summary.legacySimulated) target.append(el('p', 'hint error-text', `과거 DRY_RUN에서 게시 완료로 잘못 기록된 후보: ${summary.legacySimulated}건 (실제 게시 성공에서 제외)`));
-  if (!operations.recentJobs?.length) target.append(el('p', 'hint', '자동 작업 실행 기록이 없습니다. 데이터가 없다면 후보 생성도 불가능합니다.'));
-  operations.recentJobs?.forEach(job => {
-    const detail = parseEvent(job.details);
-    target.append(el('p', 'hint', `${kst(job.createdAtUtc)} · ${detail.job || job.type} · ${job.type === 'JOB_FAILED' ? '실패: ' + info(detail.error) : `${detail.count ?? 0}건 처리`}`));
+  const config = await fetch('/api/config').then(response => response.json()); state.config = config; const mode = $('#mode-banner');
+  mode.className = `mode-banner ${config.publishMode === 'LIVE' ? 'live' : ''}`;
+  mode.textContent = config.publishMode === 'LIVE' ? 'LIVE · 승인된 예약 글은 실제 Threads에 게시됩니다.' : 'DRY_RUN · 실제 Threads 게시 없이 안전하게 시뮬레이션합니다.';
+  const [dashboard, sources] = await Promise.all([api('/api/dashboard'), api('/api/sources')]); state.dashboard = dashboard;
+  const summary = $('#summary'); summary.replaceChildren();
+  [['Inbox', dashboard.counts.inbox], ['확인 필요', dashboard.counts.pending], ['승인', dashboard.counts.approved], ['예약', dashboard.counts.scheduled], ['게시 성공', dashboard.counts.published], ['실패', dashboard.counts.failed]].forEach(([label, value]) => {
+    const item = el('div', 'summary-item'); item.append(el('strong', '', String(value ?? 0)), el('span', '', label)); summary.append(item);
   });
-}
-async function loadInbox() {
-  state.inbox = await api('/api/inbox');
-  const root = $('#inbox-list'); root.replaceChildren();
-  if (!state.inbox.length) return empty(root, '등록된 원재료가 없습니다.');
-  state.inbox.forEach(item => {
-    const card = el('article', 'mini-card');
-    card.append(el('strong', null, item.title), el('p', 'hint', `${item.sourceType} · ${kst(item.createdAtUtc)} · ${item.processed ? '가공됨' : '미가공'}`), el('p', 'line-clamp', item.content));
-    const actions = el('div', 'compact-actions');
-    if (!item.processed) actions.append(button('AI 게시글 생성', () => busy(async () => {
-      await api(`/api/inbox/${encodeURIComponent(item.id)}/generate`, { method: 'POST', body: JSON.stringify({ action: 'generate' }) });
-      alert('게시 후보로 등록됐습니다. 후보 관리에서 확인하세요.'); await loadInbox();
-    }), 'primary'));
-    actions.append(button('삭제', () => busy(async () => {
-      if (!confirm(`원재료 '${item.title}'을(를) 수집함에서 제외할까요?`)) return;
-      await api(`/api/inbox/${encodeURIComponent(item.id)}/delete`, { method: 'POST' }); await loadInbox();
-    })));
-    card.append(actions); root.append(card);
+  const next = $('#next-post'); next.replaceChildren();
+  if (dashboard.nextPost) next.append(el('strong', '', dashboard.nextPost.title), el('time', '', fmt(dashboard.nextPost.scheduledAtUtc)));
+  else next.append(el('p', 'muted', '예약된 게시글이 없습니다. 후보를 승인하면 다음 빈 슬롯에 자동 배정됩니다.'));
+  const operations = $('#operation-grid'); operations.replaceChildren();
+  [['예약 실행', dashboard.operations.schedulerHealthy ? '정상' : '확인 필요', dashboard.operations.schedulerHealthy], ['최근 실행', fmt(dashboard.operations.schedulerLastRunUtc), dashboard.operations.schedulerHealthy], ['최근 AI', fmt(dashboard.operations.lastAiUtc), true], ['최근 게시', fmt(dashboard.operations.lastPublishedUtc), true]].forEach(([label, value, good]) => {
+    const item = el('div', 'operation-item'); const small = el('small', '', label); const line = el('div'); line.append(el('span', `status-dot ${good ? '' : 'bad'}`), document.createTextNode(value)); item.append(small, line); operations.append(item);
   });
+  const usage = dashboard.aiUsage || { total: 0, success: 0, failed: 0, dailyLimit: 12 };
+  $('#ai-usage-total').textContent = `${usage.total} / ${usage.dailyLimit}`; $('#ai-usage-detail').textContent = `성공 ${usage.success} · 실패 ${usage.failed} · 배치 최대 ${usage.batchLimit}`;
+  $('#ai-usage-bar').style.width = `${Math.min(100, usage.total / Math.max(1, usage.dailyLimit) * 100)}%`;
+  renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${config.publishMode} · ${fmt(new Date().toISOString())} 갱신`;
 }
-async function registerContent(event) {
-  event.preventDefault();
-  await busy(async () => {
-    const files = Array.from($('#register-files').files || []);
-    const text = $('#register-content').value.trim();
-    if (!text && !files.length) throw new Error('내용을 입력하거나 파일을 선택하세요.');
-    const payloads = [];
-    if (text) payloads.push({ title: $('#register-title').value.trim() || '직접 입력', content: text });
-    for (const file of files) {
-      if (!/\.(md|txt)$/i.test(file.name) || file.size > 120000) throw new Error(`${file.name}: 최대 120KB의 Markdown/TXT만 허용합니다.`);
-      payloads.push({ title: file.name.replace(/\.(md|txt)$/i, ''), content: await file.text() });
+function renderSources(sources) { const target = $('#source-list'); target.replaceChildren(); sources.forEach(source => { const item = el('div', 'compact-item'); item.append(el('strong', '', source.source_type), el('p', '', `${source.execution_mode} · 마지막 성공 ${fmt(source.last_success_at_utc)} · 최근 ${source.last_item_count || 0}건${source.last_error ? ` · 오류: ${source.last_error}` : ''}`)); target.append(item); }); }
+function updateNotificationBadge(count) { const badge = $('#notification-badge'); badge.hidden = !count; badge.textContent = count > 99 ? '99+' : String(count || ''); }
+
+async function loadContentHistory() {
+  restoreDraft(); const params = new URLSearchParams({ page: 1, pageSize: 50 }); if (state.inboxSource) params.set('source', state.inboxSource);
+  const data = await api(`/api/inbox?${params}`); state.inboxItems = data.items; const target = $('#input-history'); target.replaceChildren();
+  if (!data.items.length) target.append(el('p', 'muted', '등록된 원재료가 없습니다.'));
+  data.items.forEach(input => { const item = el('div', `compact-item inbox-item ${state.inboxSelected.has(input.id) ? 'selected' : ''}`); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = state.inboxSelected.has(input.id); checkbox.disabled = input.processingStatus === 'Processed'; checkbox.addEventListener('change', () => { checkbox.checked ? state.inboxSelected.add(input.id) : state.inboxSelected.delete(input.id); renderInboxSelection(); loadContentHistory(); });
+    const body = el('div'); body.append(el('strong', '', input.title)); const meta = el('div', 'inbox-meta'); meta.append(el('span', 'chip', input.sourceType), el('span', 'chip', input.contentType), el('span', 'chip', input.processingStatus), el('span', 'chip', `후보 ${input.candidateCount || 0}`)); body.append(meta, el('p', '', input.preview), el('p', 'inbox-tags', (input.tags || []).map(tag => `#${tag}`).join(' ') || `ID ${input.id}`)); item.append(checkbox, body); target.append(item); }); renderInboxSelection();
+}
+function renderInboxSelection() { $('#inbox-selection-count').textContent = `${state.inboxSelected.size}개 선택`; }
+function saveDraft() { const draft = { title: $('#input-title').value, content: $('#input-content').value, source: $('#input-source').value, type: $('#input-type').value, instruction: $('#input-instruction').value }; localStorage.setItem('socialai-draft', JSON.stringify(draft)); $('#draft-state').textContent = `임시 저장 ${new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`; }
+function restoreDraft() { try { const draft = JSON.parse(localStorage.getItem('socialai-draft') || 'null'); if (!draft || $('#input-content').value) return; $('#input-title').value = draft.title || ''; $('#input-content').value = draft.content || ''; $('#input-source').value = draft.source || 'Manual'; $('#input-type').value = draft.type || '개발 학습'; $('#input-instruction').value = draft.instruction || ''; } catch {} }
+
+async function processContent() {
+  const base = { title: $('#input-title').value.trim(), content: $('#input-content').value, sourceType: $('#input-source').value, contentType: $('#input-type').value, instructions: $('#input-instruction').value.trim(), mode: 'Threads' };
+  const payloads = state.files.length ? await Promise.all(state.files.map(async file => ({ ...base, title: base.title || file.name.replace(/\.md$/i, ''), content: await file.text() }))) : [base];
+  if (payloads.every(item => !item.content.trim())) return toast('원문을 입력하거나 Markdown 파일을 선택해주세요.', 'danger');
+  setBusy(true, $('[data-view="content"]')); let createdCount = 0; let duplicateCount = 0;
+  try {
+    for (const payload of payloads) {
+      const created = await api('/api/content-inputs', { method: 'POST', body: JSON.stringify(payload) });
+      created.duplicate ? duplicateCount++ : createdCount++;
     }
-    let completed = 0, duplicates = 0, errors = [];
-    for (const item of payloads) {
-      try {
-        const result = await api('/api/inbox', { method: 'POST', body: JSON.stringify({ ...item, source: $('#register-source').value, category: 'Learning', action: $('#register-action').value }) });
-        result.duplicate ? duplicates++ : completed++;
-      } catch (error) { errors.push(`${item.title}: ${error.message}`); }
-    }
-    if (!errors.length) {
-      $('#register-title').value = ''; $('#register-content').value = ''; $('#register-files').value = '';
-      localStorage.removeItem('socialai-draft');
-      $('#draft-status').textContent = '등록 후 임시 저장을 비웠습니다.';
-    }
-    alert(`등록 ${completed}건 · 중복 ${duplicates}건${errors.length ? ` · 오류 ${errors.length}건\n${errors.join('\n').slice(0, 600)}` : ''}`);
-    await loadInbox();
-  });
-}
-async function loadCandidates(append = false) {
-  const filter = $('#candidate-filter').value;
-  const offset = append ? state.offset : 0;
-  const query = new URLSearchParams({ offset: String(offset) });
-  if (filter !== 'all') query.set('status', filter);
-  if ($('#candidate-date').value) query.set('date', $('#candidate-date').value);
-  const rows = await api(`/api/candidates?${query}`);
-  state.candidates = append ? [...state.candidates, ...rows] : rows;
-  state.offset = offset + rows.length;
-  $('#candidate-count').textContent = `${state.candidates.length}개 표시 · 선택 ${state.selected.size}개`;
-  $('#candidate-next').hidden = rows.length < 100;
-  renderCandidates();
-}
-function renderCandidates() {
-  const root = $('#candidate-list'); root.replaceChildren();
-  if (!state.candidates.length) return empty(root, '이 조건에 해당하는 후보가 없습니다.');
-  state.candidates.forEach(candidate => root.append(createCandidateCard(candidate)));
-  updateSelection();
-}
-function candidateActions(candidate) {
-  const actions = el('div', 'compact-actions');
-  const post = (action, label, confirmText, cls) => actions.append(button(label, () => busy(async () => {
-    if (confirmText && !confirm(confirmText)) return;
-    await api(`/api/candidates/${encodeURIComponent(candidate.id)}/${action}`, { method: 'POST' });
-    state.selected.delete(candidate.id); await loadCandidates();
-  }), cls));
-  if (candidate.deletedAtUtc) { post('restore', '복원', null, 'primary'); return actions; }
-  if (candidate.status === 'Pending') {
-    actions.append(button('OK · 예약', () => openSchedule(candidate, 'approve'), 'primary'));
-    actions.append(button('수정', () => openEditor(candidate)));
-    post('reject', 'NO', `'${candidate.topic}' 후보를 거절할까요?`);
-    post('delete', '삭제', `'${candidate.topic}' 후보를 휴지통으로 이동할까요?`);
-  } else if (candidate.status === 'Approved') {
-    actions.append(button('시간 변경', () => openSchedule(candidate, 'reschedule'), 'primary'));
-    post('cancel', '승인 취소', `'${candidate.topic}' 예약을 취소하고 다시 검토할까요?`);
-    post('delete', '삭제', `'${candidate.topic}' 예약을 취소하고 휴지통으로 이동할까요?`);
-  } else if (candidate.status === 'Rejected') {
-    post('reopen', '검토함 복구', null, 'primary');
-    post('delete', '삭제', `'${candidate.topic}' 후보를 휴지통으로 이동할까요?`);
-  } else if (candidate.status === 'Failed') {
-    if (/^HTTP (400|401|403|404|422)/.test(candidate.lastPublishResult || '')) actions.append(button('다시 예약', () => openSchedule(candidate, 'approve'), 'primary'));
-    else actions.append(el('p', 'hint', '게시 여부가 불확실할 수 있습니다. Threads 계정에서 먼저 확인하세요.'));
-    post('delete', '삭제', null);
-  }
-  if (state.publishMode === 'LIVE' && ['Pending', 'Approved'].includes(candidate.status) && !candidate.deletedAtUtc) {
-    actions.append(button('지금 게시', () => busy(async () => {
-      if (!confirm(`지금 Threads에 실제 게시합니다.\n\n${candidate.topic}\n\n${candidate.content}\n\n이대로 게시할까요?`)) return;
-      const result = await api(`/api/candidates/${encodeURIComponent(candidate.id)}/publish-now`, {
-        method: 'POST', body: JSON.stringify({ confirm: true })
-      });
-      alert(result.published ? 'Threads 게시 완료' : `게시 완료를 확인하지 못했습니다. 상태: ${result.status}. 게시 기록을 확인하세요.`);
-      await loadCandidates();
-    }), 'primary'));
-  }
-  return actions;
-}
-function createCandidateCard(candidate) {
-  const card = el('article', 'candidate-card');
-  if (state.selected.has(candidate.id)) card.classList.add('selected');
-  const heading = el('div', 'candidate-top');
-  heading.append(el('strong', 'card-heading', candidate.topic), el('span', 'risk', candidate.deletedAtUtc ? '삭제됨' : candidate.status));
-  card.append(heading);
-  const scheduleLabel = candidate.status === 'Pending' || candidate.status === 'Rejected'
-    ? '게시시간 미배정'
-    : candidate.status === 'Approved' ? `예약 ${kst(candidate.scheduledAtUtc)}` : kst(candidate.scheduledAtUtc);
-  card.append(el('p', 'hint', `${candidate.sourceTypes || candidate.generationType} · ${candidate.risk} · ${scheduleLabel}`));
-  const content = el('p', 'candidate-content line-clamp', candidate.content);
-  card.append(content);
-  const more = button('전체 글 보기', () => { content.classList.toggle('line-clamp'); more.textContent = content.classList.contains('line-clamp') ? '전체 글 보기' : '접기'; }, 'text-button');
-  card.append(more);
-  if (candidate.lastPublishResult) card.append(el('p', 'hint error-text', `게시 결과: ${candidate.lastPublishResult}`));
-  if (candidate.status === 'Pending' && !candidate.deletedAtUtc) {
-    const selector = el('label', 'card-select');
-    const checkbox = el('input'); checkbox.type = 'checkbox';
-    checkbox.checked = state.selected.has(candidate.id);
-    checkbox.addEventListener('change', () => {
-      checkbox.checked ? state.selected.set(candidate.id, candidate) : state.selected.delete(candidate.id);
-      card.classList.toggle('selected', checkbox.checked); updateSelection();
-    });
-    selector.append(checkbox, document.createTextNode(' 합치기 선택')); card.append(selector);
-  }
-  card.append(candidateActions(candidate));
-  return card;
-}
-function updateSelection() {
-  $('#selection-count').textContent = `${state.selected.size}개 선택됨`;
-  $('#selection-bar').hidden = state.tab !== 'candidates' || state.selected.size < 2;
-  const root = $('#selected-preview'); root.replaceChildren();
-  const items = [...state.selected.entries()];
-  items.forEach(([id, candidate], index) => {
-    const row = el('div', 'selected-row'); row.append(el('span', null, `${index + 1}. ${candidate.topic}`));
-    row.append(button('↑', () => moveSelected(index, -1), 'mini-button'));
-    row.append(button('↓', () => moveSelected(index, +1), 'mini-button'));
-    row.append(button('×', () => { state.selected.delete(id); renderCandidates(); }, 'mini-button'));
-    root.append(row);
-  });
-  $('#merge-button').disabled = state.selected.size < 2 || state.selected.size > 4;
-}
-function moveSelected(index, direction) {
-  const entries = [...state.selected.entries()]; const target = index + direction;
-  if (target < 0 || target >= entries.length) return;
-  [entries[index], entries[target]] = [entries[target], entries[index]];
-  state.selected = new Map(entries); updateSelection();
-}
-async function createMergePreview() {
-  if (state.selected.size < 2 || state.selected.size > 4) return;
-  await busy(async () => {
-    state.mergePreview = await api('/api/candidates/merge-preview', {
-      method: 'POST', body: JSON.stringify({ candidateIds: [...state.selected.keys()], style: 'natural' })
-    });
-    $('#merge-content').value = state.mergePreview.content;
-    $('#merge-dialog').showModal();
-  });
-}
-async function saveMerge() {
-  await busy(async () => {
-    if (!state.mergePreview) return;
-    const content = $('#merge-content').value.trim();
-    if (!content || content.length > 500) throw new Error('최종 글은 1~500자로 입력하세요.');
-    await api('/api/candidates/merge', { method: 'POST', body: JSON.stringify({ candidate: { ...state.mergePreview, content } }) });
-    $('#merge-dialog').close(); state.selected.clear();
-    $('#candidate-filter').value = 'Pending'; await loadCandidates();
-    alert('합쳐진 글을 Pending 후보로 저장했습니다. 원본은 그대로 유지됩니다.');
-  });
-}
-function openEditor(candidate) {
-  state.editing = candidate;
-  $('#dialog-title').textContent = candidate.topic;
-  $('#editor-content').value = candidate.content;
-  $('#version-list').replaceChildren();
-  $('#editor-dialog').showModal();
+    toast(`${createdCount}개 Inbox 등록${duplicateCount ? ` · 중복 ${duplicateCount}개 제외` : ''} · AI 호출 0회`, 'success'); clearInputForm(); await loadContentHistory();
+  } catch (error) { toast(error.message, 'danger'); }
+  finally { setBusy(false, $('[data-view="content"]')); }
 }
 
-async function loadVersions() {
-  if (!state.editing) return;
-  await busy(async () => {
-    const versions = await api(`/api/candidates/${encodeURIComponent(state.editing.id)}/versions`);
-    const root = $('#version-list'); root.replaceChildren();
-    if (!versions.length) return empty(root, '이전 수정 기록이 없습니다.');
-    versions.forEach(version => {
-      const card = el('div', 'mini-card');
-      card.append(el('p', 'hint', kst(version.createdAtUtc)), el('p', 'line-clamp', version.content),
-        button('이 문구 불러오기', () => { $('#editor-content').value = version.content; }, 'secondary'));
-      root.append(card);
-    });
-  });
+async function startInboxAi() {
+  const ids = [...state.inboxSelected]; if (!ids.length) return toast('AI로 가공할 원재료를 선택해주세요.', 'danger');
+  try { const estimate = await api('/api/inbox/process-estimate', { method: 'POST', body: JSON.stringify({ ids }) }); const target = $('#ai-confirm-summary'); target.replaceChildren();
+    target.append(el('p', '', `선택한 원재료: ${estimate.selected}건`), el('p', '', `실행 가능: ${estimate.executable}건 · 코드 필터 제외: ${estimate.skipped}건`), el('p', '', `현재 사용량: ${estimate.currentUsage} / ${estimate.dailyLimit}`), el('p', '', `예상 실행 후: ${estimate.estimatedAfter} / ${estimate.dailyLimit}`), el('p', 'notice', '이 확인 버튼을 누를 때만 Workers AI가 호출됩니다.'));
+    $('#confirm-inbox-ai').disabled = !estimate.canRun; $('#ai-confirm-dialog').showModal();
+  } catch (error) { toast(error.message, 'danger'); }
 }
+async function confirmInboxAi() { const ids = [...state.inboxSelected]; setBusy(true, $('#ai-confirm-dialog')); try { const result = await api('/api/inbox/process', { method: 'POST', body: JSON.stringify({ ids, mode: $('#inbox-ai-mode').value, confirm: true }) }); $('#ai-confirm-dialog').close(); state.inboxSelected.clear(); toast(`${result.processed}개 원재료를 후보로 만들었습니다.`, result.processed ? 'success' : 'danger'); await loadContentHistory(); } catch (error) { toast(error.message, 'danger'); } finally { setBusy(false, $('#ai-confirm-dialog')); } }
+async function ignoreInbox() { const ids = [...state.inboxSelected]; if (!ids.length) return; for (const id of ids) await api(`/api/inbox/${id}/ignore`, { method: 'POST', body: '{}' }); state.inboxSelected.clear(); toast('선택 항목을 무시 처리했습니다.'); await loadContentHistory(); }
+function clearInputForm() { $('#input-title').value = ''; $('#input-content').value = ''; $('#input-instruction').value = ''; $('#markdown-files').value = ''; $('#upload-preview').hidden = true; $('#upload-preview').replaceChildren(); state.files = []; localStorage.removeItem('socialai-draft'); }
 
-async function bulkAction(action) {
-  if (!state.selected.size) return;
-  const items = [...state.selected.values()];
-  const name = { approve: '자동 예약', reject: '거절', delete: '휴지통 이동' }[action] || action;
-  if (!confirm(`${items.length}개의 게시 후보를 일괄 ${name}할까요?`)) return;
-  await busy(async () => {
-    let success = 0; const errors = [];
-    for (const item of items) {
-      try {
-        await api(`/api/candidates/${encodeURIComponent(item.id)}/${action}`, {
-          method: 'POST', body: action === 'approve' ? JSON.stringify({ mode: 'auto' }) : undefined
-        });
-        state.selected.delete(item.id); success++;
-      } catch (error) { errors.push(`${item.topic}: ${error.message}`); }
-    }
-    await loadCandidates();
-    alert(`완료 ${success}건 · 실패 ${errors.length}건${errors.length ? '\n' + errors.slice(0, 4).join('\n') : ''}`);
-  });
+async function loadCandidates() {
+  const params = new URLSearchParams({ view: state.candidateView, page: state.candidatePage, pageSize: 20 }); if ($('#candidate-search').value.trim()) params.set('q', $('#candidate-search').value.trim()); if ($('#candidate-date').value) params.set('date', $('#candidate-date').value);
+  const data = await api(`/api/candidates?${params}`); state.candidates = data.items; state.candidateCounts = data.counts; renderCandidateFilters(); renderCandidates(); renderPagination($('#candidate-pagination'), data.page, data.totalPages, page => { state.candidatePage = page; loadCandidates(); }); $('#candidate-total').textContent = `총 ${data.total}개`; $('#status-line').textContent = `${filterLabels[state.candidateView]} · ${data.total}개`;
 }
-async function saveEdit() {
-  if (!state.editing) return;
-  await busy(async () => {
-    const content = $('#editor-content').value.trim();
-    if (!content || content.length > 500) throw new Error('1~500자 게시글만 저장할 수 있습니다.');
-    await api(`/api/candidates/${encodeURIComponent(state.editing.id)}`, { method: 'PUT', body: JSON.stringify({ content, approve: false }) });
-    $('#editor-dialog').close(); await loadCandidates();
-  });
-}
-async function rewrite(style) {
-  if (!state.editing) return;
-  await busy(async () => {
-    const result = await api(`/api/candidates/${encodeURIComponent(state.editing.id)}/rewrite-preview`, { method: 'POST', body: JSON.stringify({ style }) });
-    $('#editor-content').value = result.content;
-  });
-}
-function openSchedule(candidate, action) {
-  state.scheduling = { candidate, action };
-  $('#schedule-title').textContent = action === 'approve' ? `승인 · ${candidate.topic}` : `시간 변경 · ${candidate.topic}`;
-  document.querySelector('input[name="schedule-mode"][value="auto"]').checked = action === 'approve';
-  document.querySelector('input[name="schedule-mode"][value="manual"]').checked = action !== 'approve';
-  $('#schedule-datetime').value = action === 'reschedule' ? kstLocalString(new Date(candidate.scheduledAtUtc)) : kstLocalString(new Date(Date.now() + 10 * 60000));
-  $('#manual-schedule-row').hidden = action === 'approve';
-  document.querySelector('input[name="schedule-mode"][value="auto"]').disabled = action !== 'approve';
-  $('#schedule-dialog').showModal();
-}
-async function confirmSchedule() {
-  if (!state.scheduling) return;
-  await busy(async () => {
-    const { candidate, action } = state.scheduling;
-    const manual = document.querySelector('input[name="schedule-mode"]:checked').value === 'manual' || action === 'reschedule';
-    const payload = manual
-      ? { mode: 'manual', scheduledAtUtc: manualIso($('#schedule-datetime').value) }
-      : { mode: 'auto' };
-    const url = `/api/candidates/${encodeURIComponent(candidate.id)}/${action}`;
-    await api(url, { method: 'POST', body: JSON.stringify(payload) });
-    $('#schedule-dialog').close();
-    if (state.tab === 'schedule') await loadSchedule(); else await loadCandidates();
-  });
-}
-async function loadSchedule() {
-  const candidates = await api('/api/candidates?status=Approved');
-  const root = $('#schedule-list'); root.replaceChildren();
-  if (!candidates.length) return empty(root, '예약된 게시글이 없습니다. 후보 관리에서 OK를 누르면 자동 배정됩니다.');
-  candidates.forEach(item => {
-    const card = el('article', 'mini-card');
-    card.append(el('strong', null, item.topic), el('p', 'hint', `${kst(item.scheduledAtUtc)} (한국시간)`), el('p', 'line-clamp', item.content));
-    const actions = el('div', 'compact-actions');
-    actions.append(button('시간 변경', () => openSchedule(item, 'reschedule'), 'primary'));
-    actions.append(button('승인 취소', () => busy(async () => {
-      if (!confirm(`${item.topic}: 예약을 취소할까요?`)) return;
-      await api(`/api/candidates/${encodeURIComponent(item.id)}/cancel`, { method: 'POST' }); await loadSchedule();
-    })));
-    card.append(actions); root.append(card);
-  });
-}
-function parseEvent(value) {
-  try { return typeof value === 'string' ? JSON.parse(value) : value || {}; }
-  catch { return { message: String(value || '') }; }
-}
-async function loadHistory() {
-  const [published, failed, notifications] = await Promise.all([
-    api('/api/candidates?status=Published'), api('/api/candidates?status=Failed'), api('/api/notifications')
-  ]);
-  const root = $('#history-list'); root.replaceChildren();
-  for (const item of [...failed, ...published].sort((a, b) => b.updatedAtUtc.localeCompare(a.updatedAtUtc))) {
-    const card = el('article', 'mini-card');
-    card.append(el('strong', null, item.topic), el('p', 'hint', `${item.status} · ${kst(item.updatedAtUtc)}`), el('p', 'line-clamp', item.content));
-    if (item.lastPublishResult) card.append(el('p', 'hint error-text', item.lastPublishResult === 'DRY_RUN'
-      ? '과거 DRY_RUN의 잘못된 게시완료 기록입니다. 실제 게시된 글이 아닙니다.'
-      : `결과: ${item.lastPublishResult}`));
-    root.append(card);
-  }
-  if (!root.children.length) empty(root, '게시 기록이 없습니다.');
-  const notices = $('#notification-list'); notices.replaceChildren();
-  notifications.forEach(item => {
-    const detail = parseEvent(item.details);
-    const card = el('article', 'mini-card');
-    card.append(el('strong', null, detail.title || item.type), el('p', 'hint', kst(item.createdAtUtc)), el('p', 'line-clamp', detail.body || detail.reason || detail.error || '실행 정보 기록'));
-    notices.append(card);
-  });
-  if (!notifications.length) empty(notices, '운영 알림이 없습니다.');
-}
-async function enablePush() {
-  await busy(async () => {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('현재 브라우저에서 Push를 지원하지 않습니다.');
-    const config = await fetch('/api/config').then(res => res.json());
-    if (!config.pushPublicKey) throw new Error('서버에 Push 키가 설정되지 않았습니다. 대시보드 알림은 계속 조회 가능합니다.');
-    const registration = await navigator.serviceWorker.ready;
-    if (await Notification.requestPermission() !== 'granted') throw new Error('알림 권한이 거부됐습니다.');
-    const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(config.pushPublicKey) });
-    await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify(subscription.toJSON()) });
-    alert('Push 알림을 활성화했습니다.');
-  });
-}
-function urlBase64ToUint8Array(value) {
-  const input = (value + '='.repeat((4 - value.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/');
-  return Uint8Array.from(atob(input), char => char.charCodeAt(0));
-}
+function renderCandidateFilters() { const target = $('#candidate-filters'); target.replaceChildren(); Object.entries(filterLabels).forEach(([key, label]) => { const item = button('', async () => { state.candidateView = key; state.candidatePage = 1; state.selected.clear(); localStorage.setItem('socialai-candidate-filter', key); await loadCandidates(); }); item.classList.toggle('active', key === state.candidateView); item.append(document.createTextNode(label), el('em', '', String(state.candidateCounts[key] || 0))); target.append(item); }); }
+function renderCandidates() { const target = $('#candidate-list'); target.replaceChildren(); $('#candidate-empty').hidden = state.candidates.length > 0;
+  state.candidates.forEach(candidate => { const card = el('article', `candidate-card ${state.selected.has(candidate.id) ? 'selected' : ''}`); const header = document.createElement('header'); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.className = 'checkbox'; checkbox.checked = state.selected.has(candidate.id); checkbox.disabled = candidate.status === 'Published'; checkbox.addEventListener('change', () => { checkbox.checked ? state.selected.add(candidate.id) : state.selected.delete(candidate.id); renderCandidates(); updateSelection(); });
+    const meta = el('div', 'candidate-meta'); meta.append(el('span', `chip ${candidate.risk.toLowerCase()}`, candidate.risk), el('span', 'chip', candidate.status), el('span', 'chip', candidate.sourceType)); header.append(meta, checkbox);
+    const quality = `${[...candidate.content].length}/${state.config?.threadsTextLimit || 500}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk === 'Safe' ? 'Safe' : candidate.risk}${candidate.needsReview ? ' · 길이 검토 필요' : ''}`;
+    card.append(header, el('h3', '', candidate.title), el('p', 'candidate-preview', candidate.content), el('p', 'tiny-status', quality), el('p', 'candidate-time', candidate.status === 'Approved' ? `예약 ${fmt(candidate.scheduledAtUtc)}` : `${candidate.contentType} · ${fmt(candidate.createdAtUtc)}`));
+    const actions = el('div', 'card-actions'); actions.append(button('상세', () => openCandidate(candidate.id)));
+    if (candidate.status === 'Pending') actions.append(button('NO', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
+    if (candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => openCandidate(candidate.id)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
+    if (candidate.status === 'Approved') actions.append(button('승인 취소', () => candidateAction(candidate.id, 'cancel-approval')));
+    if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'approve'));
+    card.append(actions); card.addEventListener('dblclick', () => openCandidate(candidate.id)); target.append(card); }); updateSelection(); }
+function updateSelection() { $('#selection-count').textContent = state.selected.size; $('#selection-bar').hidden = state.selected.size < 1; $('#merge-button').disabled = state.selected.size < 2 || state.selected.size > 6; $('#select-all').checked = state.candidates.length > 0 && state.candidates.every(item => state.selected.has(item.id)); }
+function renderPagination(target, page, totalPages, change) { target.replaceChildren(); if (totalPages <= 1) return; const previous = button('이전', () => change(page - 1)); previous.disabled = page <= 1; const next = button('다음', () => change(page + 1)); next.disabled = page >= totalPages; target.append(previous, el('span', 'muted', `${page} / ${totalPages}`), next); }
+async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 
-// Events
-$('#register-form').addEventListener('submit', registerContent);
-$('#register-content').addEventListener('input', () => {
-  const draft = { title: $('#register-title').value, content: $('#register-content').value, source: $('#register-source').value };
-  localStorage.setItem('socialai-draft', JSON.stringify(draft)); $('#draft-status').textContent = '이 기기에 임시 저장됨';
-});
-$('#register-title').addEventListener('input', () => $('#register-content').dispatchEvent(new Event('input')));
-$('#go-register').addEventListener('click', () => view('inbox'));
-$('#refresh-home').addEventListener('click', refresh);
-$('#candidate-filter').addEventListener('change', () => {
-  state.filter = $('#candidate-filter').value;
-  localStorage.setItem('socialai-filter', state.filter);
-  loadCandidates().catch(error => alert(error.message));
-});
-$('#candidate-date').addEventListener('change', () => loadCandidates().catch(error => alert(error.message)));
-$('#clear-date').addEventListener('click', () => { $('#candidate-date').value = ''; loadCandidates().catch(error => alert(error.message)); });
-$('#candidate-next').addEventListener('click', () => busy(() => loadCandidates(true)));
-$('#clear-selection').addEventListener('click', () => { state.selected.clear(); renderCandidates(); });
-$('#merge-button').addEventListener('click', createMergePreview);
-$('#regenerate-merge').addEventListener('click', () => { $('#merge-dialog').close(); createMergePreview(); });
-$('#use-merge').addEventListener('click', saveMerge);
-$('#save-pending').addEventListener('click', saveEdit);
-$('#load-versions').addEventListener('click', loadVersions);
-$('#bulk-approve').addEventListener('click', () => bulkAction('approve'));
-$('#bulk-reject').addEventListener('click', () => bulkAction('reject'));
-$('#bulk-delete').addEventListener('click', () => bulkAction('delete'));
-$('#confirm-schedule').addEventListener('click', confirmSchedule);
-$('#push-button').addEventListener('click', enablePush);
-$('#settings-button').addEventListener('click', () => {
-  const value = prompt('관리자 API 키를 변경합니다. Threads 토큰은 입력하지 마세요.');
-  if (value !== null && value.trim()) { state.apiKey = value.trim(); localStorage.setItem('socialai-key', state.apiKey); refresh(); }
-});
-document.querySelectorAll('[data-close]').forEach(item => item.addEventListener('click', () => $(`#${item.dataset.close}`).close()));
-document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => view(item.dataset.tab)));
-document.querySelectorAll('[data-style]').forEach(item => item.addEventListener('click', () => rewrite(item.dataset.style)));
-document.querySelectorAll('input[name="schedule-mode"]').forEach(item => item.addEventListener('change', () => {
-  $('#manual-schedule-row').hidden = document.querySelector('input[name="schedule-mode"]:checked').value !== 'manual';
-}));
-try {
-  const draft = JSON.parse(localStorage.getItem('socialai-draft') || '{}');
-  $('#register-title').value = draft.title || ''; $('#register-content').value = draft.content || '';
-  if (draft.source && [...$('#register-source').options].some(item => item.value === draft.source)) $('#register-source').value = draft.source;
-} catch { /* Invalid local draft: keep form empty. */ }
-$('#candidate-filter').value = [...$('#candidate-filter').options].some(item => item.value === state.filter) ? state.filter : 'Pending';
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-view((location.hash || '#home').slice(1));
+async function openCandidate(id) { try { const detail = await api(`/api/candidates/${id}`); renderCandidateDetail(detail); $('#candidate-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
+function renderCandidateDetail(detail) { const candidate = detail.candidate; $('#candidate-dialog-title').textContent = candidate.title; const target = $('#candidate-detail'); target.replaceChildren();
+  const final = el('section', 'detail-section'); final.append(el('h3', '', 'Threads Preview'), el('p', 'detail-content', candidate.content), el('p', 'tiny-status', `${[...candidate.content].length}/${state.config?.threadsTextLimit || 500}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk}`));
+  const meta = el('section', 'detail-section'); meta.append(el('h3', '', '상태'), el('p', '', `${candidate.status} · ${candidate.publicationState} · ${candidate.risk}`), el('p', 'muted', `${candidate.sourceType} · ${candidate.contentType} · 예약 ${fmt(candidate.scheduledAtUtc)}`));
+  const raw = el('details', 'detail-section'); const summary = el('summary', '', '원문 보기'); raw.append(summary, el('p', 'detail-content', candidate.rawContent || '연결된 원재료가 없습니다.'));
+  const history = el('section', 'detail-section'); history.append(el('h3', '', '수정·작업 이력'), el('p', 'muted', detail.events.length ? detail.events.map(event => `${fmt(event.created_at_utc)} ${event.action}`).join('\n') : '기록 없음'));
+  const actions = el('div', 'detail-actions');
+  if (candidate.status === 'Pending') actions.append(button('수정', () => editCandidatePrompt(candidate)), button('거절', () => candidateAction(candidate.id, 'reject'), 'danger'), button('승인·자동 예약', () => candidateAction(candidate.id, 'approve'), 'primary'));
+  if (candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => editCandidatePrompt(candidate)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'primary'));
+  if (candidate.status === 'Approved') actions.append(button('시간 변경', () => schedulePrompt(candidate)), button('승인 취소', () => candidateAction(candidate.id, 'cancel-approval')), button('지금 게시', () => publishNow(candidate), 'primary'));
+  if (!candidate.deletedAtUtc && candidate.publicationState !== 'Publishing') actions.append(button('삭제', () => confirm('휴지통으로 이동할까요?') && candidateAction(candidate.id, 'delete'), 'danger'));
+  if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'primary'));
+  target.append(final, meta, raw, history, actions);
+}
+async function editCandidatePrompt(candidate) { const content = prompt('게시글을 수정하세요. (500자 이내)', candidate.content); if (content === null) return; try { await api(`/api/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ title: candidate.title, content }) }); toast('수정 내용을 저장했습니다.', 'success'); $('#candidate-dialog').close(); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function schedulePrompt(candidate) { const value = prompt('한국시간 예약 시각을 입력하세요. (YYYY-MM-DDTHH:mm)', localInputValue(candidate.scheduledAtUtc)); if (!value) return; await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
+async function publishNow(candidate) { const mode = state.config?.publishMode || 'DRY_RUN'; const message = mode === 'LIVE' ? `"${candidate.title}"을 지금 실제 Threads에 게시합니다. 계속할까요?` : `DRY_RUN 시뮬레이션만 실행합니다. 실제 Threads에는 게시되지 않습니다. 계속할까요?`; if (!confirm(message)) return; await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
+
+async function openMerge() { state.mergeIds = [...state.selected]; renderMergeSources(); $('#merge-dialog').showModal(); await regenerateMerge(); }
+function renderMergeSources() { const target = $('#merge-sources'); target.replaceChildren(); state.mergeIds.forEach((id, index) => { const candidate = state.candidates.find(item => item.id === id); const item = el('div', 'sortable-item'); item.append(button('↑', () => moveMerge(index, -1)), button('↓', () => moveMerge(index, 1)), el('span', '', candidate?.title || id), button('×', () => { state.mergeIds.splice(index, 1); renderMergeSources(); })); target.append(item); }); }
+function moveMerge(index, direction) { const next = index + direction; if (next < 0 || next >= state.mergeIds.length) return; [state.mergeIds[index], state.mergeIds[next]] = [state.mergeIds[next], state.mergeIds[index]]; renderMergeSources(); }
+async function regenerateMerge() { if (state.mergeIds.length < 2) return toast('두 개 이상 선택해주세요.', 'danger'); setBusy(true, $('#merge-dialog')); try { const result = await api('/api/candidates/merge-preview', { method: 'POST', body: JSON.stringify({ candidateIds: state.mergeIds, style: 'natural' }) }); state.mergePreview = result.candidate; $('#merge-content').value = result.candidate.content; $('#merge-warning').hidden = !result.warning; $('#merge-warning').textContent = result.warning || ''; } catch (error) { toast(error.message, 'danger'); } finally { setBusy(false, $('#merge-dialog')); } }
+async function saveMerge() { if (!state.mergePreview) return; state.mergePreview.content = $('#merge-content').value; try { await api('/api/candidates/merge', { method: 'POST', body: JSON.stringify({ candidate: state.mergePreview, sourceDisposition: $('#merge-disposition').value }) }); state.selected.clear(); $('#merge-dialog').close(); toast('합친 글을 새 Pending 후보로 저장했습니다.', 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function bulkAction(action) { if (!state.selected.size) return; if (!confirm(`${state.selected.size}개 후보를 ${action === 'delete' ? '삭제' : '거절'}할까요?`)) return; try { const result = await api('/api/candidates/bulk', { method: 'POST', body: JSON.stringify({ ids: [...state.selected], action }) }); toast(`${result.succeeded}개 처리, ${result.failed}개 실패`); state.selected.clear(); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+
+async function loadSchedule() { const data = await api('/api/schedule'); const target = $('#schedule-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '예약된 게시글이 없습니다.'));
+  data.items.forEach(item => { const row = el('div', 'timeline-item'); row.append(el('strong', '', item.title), el('time', '', `${fmt(item.scheduledAtUtc)} · ${item.scheduleType}`)); const actions = el('div', 'card-actions'); actions.append(button('시간 변경', () => schedulePrompt(item)), button('예약 취소', () => candidateAction(item.id, 'cancel-schedule'))); row.append(actions); target.append(row); });
+  const slots = $('#open-slots'); slots.replaceChildren(); data.emptyDefaultSlots.slice(0, 16).forEach(value => slots.append(el('span', '', fmt(value)))); $('#status-line').textContent = `예약 ${data.items.length}개`;
+}
+async function loadHistory(page = 1) { const data = await api(`/api/publish-history?page=${page}&pageSize=20`); const target = $('#history-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '아직 게시 시도 기록이 없습니다.'));
+  data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${item.state} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id) { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `게시 시도 ${data.total}건`;
+}
+async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); if (item.action_url) location.hash = item.action_url.replace('/#', ''); row.classList.remove('unread'); }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
+async function openSettings() { $('#admin-key').value = state.apiKey; renderAuthPanel(); try { const [settings, prompts] = await Promise.all([api('/api/settings'), api('/api/prompts')]); $('#writing-style').value = settings.writing_style || ''; $('#daily-ai-limit').value = settings.daily_ai_limit || 12; $('#batch-ai-limit').value = settings.batch_ai_limit || 4; $('#default-slots').value = JSON.parse(settings.default_slots_kst || '["18:00","19:00","20:00","21:00"]').join(','); state.prompts = prompts.items; loadPromptEditor(); } catch {} $('#settings-dialog').showModal(); }
+function renderAuthPanel() { const auth = state.auth || {}; $('#auth-status').textContent = auth.authenticated ? `${auth.email} 로그인됨` : auth.googleEnabled ? 'Google 로그인이 필요합니다.' : 'Google 인증 미설정 · 로컬/이전 키 모드'; $('#google-login').hidden = !auth.googleEnabled || auth.authenticated; $('#logout-button').hidden = !auth.authenticated; $('#legacy-key-field').hidden = auth.googleEnabled && !auth.localDevelopment; }
+async function saveSettings() { if (!state.auth?.googleEnabled || state.auth.localDevelopment) { state.apiKey = $('#admin-key').value.trim(); localStorage.setItem('socialai-key', state.apiKey); } try { await api('/api/settings', { method: 'PUT', body: JSON.stringify({ writingStyle: $('#writing-style').value, dailyAiLimit: Number($('#daily-ai-limit').value), batchAiLimit: Number($('#batch-ai-limit').value), defaultSlotsKst: $('#default-slots').value.split(',').map(value => value.trim()).filter(Boolean) }) }); $('#settings-dialog').close(); toast('설정을 저장했습니다.', 'success'); await switchTab(state.tab, false); } catch (error) { toast(error.message, 'danger'); } }
+function loadPromptEditor() { const key = $('#prompt-key').value; const prompt = (state.prompts || []).find(item => item.prompt_key === key && item.status === 'Active') || (state.prompts || []).find(item => item.prompt_key === key); $('#prompt-content').value = prompt?.content || ''; state.promptDraftVersion = prompt?.status === 'Draft' ? prompt.version : null; $('#prompt-test-result').hidden = true; }
+async function savePromptDraft() { try { const result = await api('/api/prompts', { method: 'POST', body: JSON.stringify({ promptKey: $('#prompt-key').value, content: $('#prompt-content').value }) }); state.promptDraftVersion = result.version; toast(`Prompt v${result.version} 초안을 저장했습니다. 아직 운영에는 적용되지 않았습니다.`, 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function testPrompt() { if (!state.promptDraftVersion) return toast('먼저 Prompt 초안을 저장해주세요.', 'danger'); const inboxId = $('#prompt-test-inbox').value.trim(); if (!inboxId) return toast('테스트할 Inbox ID를 입력해주세요.', 'danger'); try { const result = await api(`/api/prompts/${$('#prompt-key').value}/${state.promptDraftVersion}/test`, { method: 'POST', body: JSON.stringify({ inboxId }) }); const target = $('#prompt-test-result'); target.className = 'notice prompt-compare'; target.replaceChildren(); const current = el('div'); current.append(el('strong', '', `현재 v${result.current.version}`), el('p', '', result.current.result)); const draft = el('div'); draft.append(el('strong', '', `새 v${result.draft.version}`), el('p', '', result.draft.result)); target.append(current, draft); target.hidden = false; toast('비교 테스트 완료 · Candidate는 생성하지 않았습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function activatePrompt() { if (!state.promptDraftVersion) return toast('적용할 초안 버전이 없습니다.', 'danger'); if (!confirm(`Prompt v${state.promptDraftVersion}을 다음 AI 요청부터 운영에 적용할까요?`)) return; try { await api(`/api/prompts/${$('#prompt-key').value}/${state.promptDraftVersion}/activate`, { method: 'POST', body: '{}' }); const prompts = await api('/api/prompts'); state.prompts = prompts.items; state.promptDraftVersion = null; loadPromptEditor(); toast('운영 Prompt를 변경했습니다. 재배포는 필요하지 않습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function logoutApp() { try { await fetch('/api/auth/logout', { method: 'POST' }); location.reload(); } catch (error) { toast(error.message, 'danger'); } }
+async function enablePush() { try { if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('이 브라우저는 Web Push를 지원하지 않습니다.'); const config = state.config || await fetch('/api/config').then(response => response.json()); if (!config.pushPublicKey) throw new Error('서버 Push 공개키가 설정되지 않았습니다.'); const registration = await navigator.serviceWorker.ready; if (await Notification.requestPermission() !== 'granted') throw new Error('알림 권한이 허용되지 않았습니다.'); const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(config.pushPublicKey) }); await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify(subscription.toJSON()) }); toast('Push 알림을 켰습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+function urlBase64ToUint8Array(value) { const padding = '='.repeat((4 - value.length % 4) % 4); const raw = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...raw].map(character => character.charCodeAt(0))); }
+
+document.querySelectorAll('.bottom-nav button').forEach(item => item.addEventListener('click', () => switchTab(item.dataset.tab)));
+document.querySelectorAll('[data-action="refresh"]').forEach(item => item.addEventListener('click', () => switchTab(state.tab, false)));
+$('#process-content').addEventListener('click', processContent); $('#process-inbox-ai').addEventListener('click', startInboxAi); $('#confirm-inbox-ai').addEventListener('click', confirmInboxAi); $('#ignore-inbox').addEventListener('click', ignoreInbox);
+['#input-title','#input-content','#input-instruction','#input-source','#input-type'].forEach(selector => $(selector).addEventListener('input', () => { clearTimeout(saveDraft.timer); saveDraft.timer = setTimeout(saveDraft, 350); }));
+$('#markdown-files').addEventListener('change', async event => { state.files = [...event.target.files]; const target = $('#upload-preview'); target.replaceChildren(); for (const file of state.files) { const text = await file.text(); const item = el('div', 'file-preview-item'); item.append(el('strong', '', file.name), el('p', '', text.slice(0, 180).replace(/\s+/g, ' '))); target.append(item); } target.hidden = !state.files.length; toast(`${state.files.length}개 파일을 선택했습니다. 등록 전 AI 호출은 없습니다.`); });
+document.querySelectorAll('[data-inbox-source]').forEach(item => item.addEventListener('click', async () => { state.inboxSource = item.dataset.inboxSource; document.querySelectorAll('[data-inbox-source]').forEach(button => button.classList.toggle('active', button === item)); await loadContentHistory(); }));
+$('#candidate-search').addEventListener('input', () => { clearTimeout(loadCandidates.timer); loadCandidates.timer = setTimeout(() => { state.candidatePage = 1; loadCandidates(); }, 350); }); $('#candidate-date').addEventListener('change', () => { state.candidatePage = 1; loadCandidates(); });
+$('#select-all').addEventListener('change', event => { state.candidates.forEach(item => { if (item.status !== 'Published') event.target.checked ? state.selected.add(item.id) : state.selected.delete(item.id); }); renderCandidates(); });
+$('#selection-clear').addEventListener('click', () => { state.selected.clear(); renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge);
+document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
+window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0] || 'home', false));
+window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
+const shared = new URLSearchParams(location.search); if (shared.has('text') || shared.has('url')) { $('#input-title').value = shared.get('title') || ''; $('#input-content').value = [shared.get('text'), shared.get('url')].filter(Boolean).join('\n'); state.tab = 'content'; }
+async function initialize() { try { state.auth = await fetch('/api/auth/config').then(response => response.json()); renderAuthPanel(); const authError = shared.get('authError'); if (authError) toast(authError, 'danger'); } catch {} await switchTab(state.tab, false); }
+initialize();

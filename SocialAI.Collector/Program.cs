@@ -83,14 +83,8 @@ internal sealed class CodexIncrementalCollector(CollectorSettings settings)
             }
 
             var completed = true;
-            await using var stream = new FileStream(
-                file.FullName,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            stream.Seek(offset, SeekOrigin.Begin);
-            using var reader = new StreamReader(stream, Encoding.UTF8, true, 4096, leaveOpen: true);
-            while (await reader.ReadLineAsync(cancellationToken) is { } line)
+            var batch = await ReadCompleteJsonlLinesAsync(file.FullName, offset, cancellationToken);
+            foreach (var line in batch.Lines)
             {
                 var message = TryExtractMessage(line);
                 if (message is null)
@@ -147,7 +141,7 @@ internal sealed class CodexIncrementalCollector(CollectorSettings settings)
             // records still need to be available when the operator switches to LIVE.
             if (completed && !settings.DryRun)
             {
-                state.Offsets[file.FullName] = file.Length;
+                state.Offsets[file.FullName] = batch.NextOffset;
             }
         }
 
@@ -159,6 +153,7 @@ internal sealed class CodexIncrementalCollector(CollectorSettings settings)
         if (!settings.DryRun)
         {
             await SaveStateAsync(state, cancellationToken);
+            await ReportSourceStatusAsync(client, uploaded, failed, cancellationToken);
         }
         return new CollectorResult(files.Length + chatGpt.ScannedFiles, uploaded, blocked, failed);
     }
@@ -333,8 +328,87 @@ internal sealed class CodexIncrementalCollector(CollectorSettings settings)
         var directory = Path.GetDirectoryName(settings.StatePath)
             ?? throw new InvalidOperationException("Collector state directory could not be resolved.");
         Directory.CreateDirectory(directory);
-        await using var stream = File.Create(settings.StatePath);
-        await JsonSerializer.SerializeAsync(stream, state, JsonOptions, cancellationToken);
+        var temporaryPath = settings.StatePath + ".tmp";
+        await using (var stream = File.Create(temporaryPath))
+        {
+            await JsonSerializer.SerializeAsync(stream, state, JsonOptions, cancellationToken);
+        }
+        File.Move(temporaryPath, settings.StatePath, true);
+    }
+
+    private async Task ReportSourceStatusAsync(
+        HttpClient client,
+        int uploaded,
+        int failed,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var report = new SourceStatusReport(
+                "Codex",
+                uploaded,
+                failed > 0 ? $"{failed}건 전송 실패" : null,
+                failed);
+            using var response = await client.PostAsJsonAsync(
+                new Uri(new Uri(settings.ApiUrl.TrimEnd('/') + "/"), "api/sources/report"),
+                report,
+                JsonOptions,
+                cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                Console.Error.WriteLine($"수집 상태 보고 실패: HTTP {(int)response.StatusCode}");
+            }
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        {
+            Console.Error.WriteLine($"수집 상태 보고 실패: {exception.Message}");
+        }
+    }
+
+    private static async Task<JsonlBatch> ReadCompleteJsonlLinesAsync(
+        string path,
+        long offset,
+        CancellationToken cancellationToken)
+    {
+        const int maximumBatchBytes = 8 * 1024 * 1024;
+        await using var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        if (offset >= stream.Length)
+        {
+            return new JsonlBatch([], offset);
+        }
+
+        stream.Seek(offset, SeekOrigin.Begin);
+        var bytesToRead = (int)Math.Min(maximumBatchBytes, stream.Length - offset);
+        var buffer = new byte[bytesToRead];
+        var read = 0;
+        while (read < bytesToRead)
+        {
+            var count = await stream.ReadAsync(buffer.AsMemory(read, bytesToRead - read), cancellationToken);
+            if (count == 0) break;
+            read += count;
+        }
+
+        if (read == 0)
+        {
+            return new JsonlBatch([], offset);
+        }
+
+        var lastNewLine = Array.LastIndexOf(buffer, (byte)'\n', read - 1, read);
+        if (lastNewLine < 0)
+        {
+            return new JsonlBatch([], offset);
+        }
+
+        var text = Encoding.UTF8.GetString(buffer, 0, lastNewLine + 1);
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.TrimEnd('\r'))
+            .Where(line => !string.IsNullOrWhiteSpace(line))
+            .ToArray();
+        return new JsonlBatch(lines, offset + lastNewLine + 1);
     }
 
     private static ExtractedMessage? TryExtractMessage(string line)
@@ -429,6 +503,9 @@ internal static partial class LocalSanitizer
         var result = SecretRegex().Replace(value, "[SECRET]");
         result = EmailRegex().Replace(result, "[EMAIL]");
         result = PrivateIpRegex().Replace(result, "[PRIVATE_IP]");
+        result = PhoneRegex().Replace(result, "[PHONE]");
+        result = InternalUrlRegex().Replace(result, "[INTERNAL_URL]");
+        result = ConnectionStringRegex().Replace(result, "[CONNECTION_STRING]");
         result = InternalIdentifierRegex().Replace(result, "[INTERNAL_IDENTIFIER]");
         return result;
     }
@@ -441,6 +518,15 @@ internal static partial class LocalSanitizer
 
     [GeneratedRegex(@"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")]
     private static partial Regex PrivateIpRegex();
+
+    [GeneratedRegex(@"(?<!\d)(?:01[016789][- .]?\d{3,4}[- .]?\d{4}|0\d{1,2}[- .]?\d{3,4}[- .]?\d{4})(?!\d)")]
+    private static partial Regex PhoneRegex();
+
+    [GeneratedRegex(@"(?i)https?://(?:localhost|[^/\s]*\.(?:local|internal|corp))(?:/[^\s]*)?")]
+    private static partial Regex InternalUrlRegex();
+
+    [GeneratedRegex(@"(?i)(?:server|data source)\s*=.*?(?:password|pwd)\s*=.*?(?:;|$)")]
+    private static partial Regex ConnectionStringRegex();
 
     [GeneratedRegex(@"(?i)\b(?:dbo\.)?(?:usp?|sp|proc|tbl|table)_[A-Za-z0-9_]+\b")]
     private static partial Regex InternalIdentifierRegex();
@@ -457,6 +543,8 @@ internal readonly record struct ExtractedMessage(
     DateTimeOffset CreatedAtUtc,
     string? CorrelationId);
 
+internal sealed record JsonlBatch(string[] Lines, long NextOffset);
+
 internal sealed record ActivityUpload(
     string Id,
     string SourceType,
@@ -466,5 +554,7 @@ internal sealed record ActivityUpload(
     string Content,
     string Category,
     string? CorrelationId);
+
+internal sealed record SourceStatusReport(string SourceType, int LastItemCount, string? Error, int PendingCount);
 
 internal sealed record CollectorResult(int ScannedFiles, int Uploaded, int Blocked, int Failed);

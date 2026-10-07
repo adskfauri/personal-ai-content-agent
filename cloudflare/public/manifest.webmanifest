@@ -1,12 +1,18 @@
 {
-  "name": "Personal AI Content Agent",
-  "short_name": "Personal AI",
-  "description": "개발 활동에서 생성된 게시 후보를 검토하고 승인합니다.",
-  "start_url": "/#today",
+  "name": "SocialAI Content Manager",
+  "short_name": "SocialAI",
+  "description": "AI 콘텐츠 등록, 승인, 예약 및 Threads 게시를 관리하는 개인용 앱",
+  "start_url": "/#home",
   "scope": "/",
   "display": "standalone",
   "background_color": "#0d0f14",
   "theme_color": "#10131a",
+  "share_target": {
+    "action": "/#content",
+    "method": "GET",
+    "enctype": "application/x-www-form-urlencoded",
+    "params": { "title": "title", "text": "text", "url": "url" }
+  },
   "icons": [
     {
       "src": "/icon.svg",

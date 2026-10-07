@@ -1,1184 +1,1114 @@
 import { buildPushPayload, type PushSubscription } from "@block65/webcrypto-web-push";
 import {
-  canTransition,
-  isPublishEligible,
-  json,
-  resolveKstSlotUtc,
-  sanitize,
-  sha256,
-  type Candidate,
-  type CandidateStatus,
-  type GenerationType,
-  type RiskLevel,
+  DEFAULT_KST_SLOTS, THREADS_TEXT_LIMIT, canTransition, classifyPublishError, isPublishEligible, json,
+  nextAvailableKstSlot, parseGeneratedPosts, parseMarkdown, preflightContent, resolveKstSlotUtc, sanitize, sha256, stripMarkdownMetadata,
+  validateManualSchedule, validateThreadsText, type Candidate, type CandidateStatus,
+  type GenerationType, type RiskLevel,
 } from "./core";
+import { authConfig, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 
-interface AiBinding {
-  run(model: string, input: Record<string, unknown>): Promise<unknown>;
+interface AiBinding { run(model: string, input: Record<string, unknown>): Promise<unknown>; }
+interface Env extends AuthEnv {
+  DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
+  THREADS_ACCESS_TOKEN?: string; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string;
+  PUBLISH_MODE?: string; AI_MODEL: string; GITHUB_USERNAME?: string; GITHUB_TOKEN?: string;
+  AUTH_MODE?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_GOOGLE_EMAIL?: string;
 }
-
-interface Env {
-  DB: D1Database;
-  AI: AiBinding;
-  ASSETS: Fetcher;
-  ADMIN_KEY: string;
-  COLLECTOR_KEY: string;
-  THREADS_ACCESS_TOKEN?: string;
-  VAPID_PUBLIC_KEY?: string;
-  VAPID_PRIVATE_KEY?: string;
-  VAPID_SUBJECT?: string;
-  TELEGRAM_BOT_TOKEN?: string;
-  TELEGRAM_CHAT_ID?: string;
-  PUBLISH_MODE?: string;
-  AI_MODEL: string;
-  GITHUB_USERNAME?: string;
-}
-
-interface ActivityRequest {
-  id?: string;
-  sourceType: string;
-  sourceId: string;
-  createdAtUtc: string;
-  title: string;
-  content: string;
-  category: string;
-  correlationId?: string;
-}
-
+interface ActivityRequest { id?: string; sourceType: string; sourceId: string; createdAtUtc: string; title: string; content: string; category: string; correlationId?: string; }
+interface ActivityRow { id: string; title: string; content: string; category: string; correlation_id: string | null; }
 interface CandidateRow {
-  id: string;
-  topic: string;
-  content: string;
-  scheduled_at_utc: string;
-  status: CandidateStatus;
-  risk: RiskLevel;
-  content_score: number;
-  privacy_score: number;
-  source_activity_ids: string;
-  generation_type: GenerationType;
-  parent_candidate_ids: string;
-  created_at_utc: string;
-  updated_at_utc: string;
-  prompt_option: string | null;
-  last_publish_result: string | null;
-  correlation_id: string | null;
-  deleted_at_utc?: string | null;
-  source_types?: string | null;
+  id: string; topic: string; title: string | null; content: string; raw_content: string | null;
+  source_type: string; content_type: string; content_input_id: string | null; scheduled_at_utc: string;
+  schedule_type: string; status: CandidateStatus; risk: RiskLevel; content_score: number; privacy_score: number;
+  source_activity_ids: string; generation_type: GenerationType; parent_candidate_ids: string;
+  created_at_utc: string; updated_at_utc: string; prompt_option: string | null; last_publish_result: string | null;
+  correlation_id: string | null; deleted_at_utc: string | null; archived_at_utc: string | null;
+  publication_state: string; external_post_id: string | null; published_at_utc: string | null; version: number;
+  prompt_key: string | null; prompt_version: number | null; needs_review: number; duplicate_check_passed: number;
 }
-
-interface ActivityRow {
-  id: string;
-  title: string;
-  content: string;
-  category: string;
-  correlation_id: string | null;
+interface ContentInputRow {
+  id: string; title: string; raw_content: string; source_type: string; content_type: string;
+  instructions: string | null; processing_mode: string; processing_status: string; content_hash: string;
+  privacy_score: number; risk: RiskLevel; privacy_reasons: string; last_error: string | null;
+  created_at_utc: string; updated_at_utc: string; deleted_at_utc: string | null;
+  source_id: string | null; tags_json: string; metadata_json: string; selected_at_utc: string | null;
+  processed_at_utc: string | null; candidate_count: number;
 }
-
-interface InboxRequest {
-  title?: string;
-  content?: string;
-  source?: string;
-  category?: string;
-  action?: "save" | "generate" | "summarize" | "split" | "direct";
-  style?: string;
+interface UiCandidate extends Candidate {
+  title: string; rawContent: string | null; sourceType: string; contentType: string; contentInputId: string | null;
+  scheduleType: string; deletedAtUtc: string | null; archivedAtUtc: string | null; publicationState: string;
+  externalPostId: string | null; publishedAtUtc: string | null; version: number;
+  promptKey?: string | null; promptVersion?: number | null; needsReview?: boolean; duplicateCheckPassed?: boolean;
 }
+interface GeneratedPost { title: string; content: string; promptKey?: string; promptVersion?: number; needsReview?: boolean; }
 
-const MAX_INPUT_LENGTH = 30000;
-
-const POST_SLOTS = ["18:00", "19:00", "20:00", "21:00"];
 const MAX_DAILY_POSTS = 4;
-const MAX_AI_CALLS_PER_DAY = 12;
+const MAX_INPUT_LENGTH = 50_000;
+const PAGE_SIZE_MAX = 50;
+const FIXED_AI_GUARDRAIL = [
+  "제공된 원문에만 근거한다. 원문에 없는 경험, 완료 사실, 수치, 성과를 만들지 않는다.",
+  "개인정보, 인증정보, Secret, 토큰, 회사명, 고객명, 내부 URL, 사설 IP, DB·프로시저 식별자를 출력하지 않는다.",
+  "필터에 남은 민감정보가 의심되면 게시글을 만들지 않는다.",
+  "JSON을 요구한 경우 설명이나 마크다운 없이 지정된 JSON만 출력한다.",
+].join("\n");
 
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
-      if (url.pathname === "/health") return json({ status: "healthy", platform: "cloudflare" });
+      if (url.pathname === "/health") return json({ status: "healthy", platform: "cloudflare", publishMode: publishMode(env) });
+      if (url.pathname === "/api/auth/config" && request.method === "GET") return authConfig(request, env);
+      if (url.pathname === "/api/auth/login" && request.method === "GET") return startGoogleLogin(request, env);
+      if (url.pathname === "/api/auth/callback" && request.method === "GET") return finishGoogleLogin(request, env);
+      if (url.pathname === "/api/auth/logout" && request.method === "POST") return logout(request, env);
       if (url.pathname === "/api/config" && request.method === "GET") {
-        return json({ pushPublicKey: env.VAPID_PUBLIC_KEY ?? "", publishMode: publishMode(env) });
+        return json({ pushPublicKey: env.VAPID_PUBLIC_KEY ?? "", publishMode: publishMode(env), timezone: "Asia/Seoul",
+          threadsTextLimit: THREADS_TEXT_LIMIT, scheduleDelayNotice: "예약 시각 이후 다음 1분 Cron에서 처리되며 실행 지연이 있을 수 있습니다." });
       }
-
       if (url.pathname.startsWith("/api/")) {
-        const isCollectorRoute = url.pathname === "/api/activities";
-        if (!(await authorize(request, env, isCollectorRoute))) return json({ error: "unauthorized" }, 401);
-        return await handleApi(request, env, context, url);
+        const collectorRoute = url.pathname === "/api/activities" || url.pathname === "/api/sources/report";
+        if (!(await authorizeRequest(request, env, collectorRoute))) return json({ error: "unauthorized" }, 401);
+        if (request.method !== "GET" && !sameOriginOrNonBrowser(request, url)) return json({ error: "origin_not_allowed" }, 403);
+        return handleApi(request, env, context, url);
       }
-
       return withAssetSecurity(await env.ASSETS.fetch(request));
     } catch (error) {
       console.error("Request failed", safeError(error));
       return json({ error: "internal_error" }, 500);
     }
   },
-
   async scheduled(controller: ScheduledController, env: Env, context: ExecutionContext): Promise<void> {
-    const job = controller.cron === "25 8 * * *" ? "github" : controller.cron === "30 8 * * *" ? "curate" : "publish";
-    try {
-      const count = job === "github" ? await syncGitHubPublic(env) : job === "curate" ? await curate(env, context) : await publishDue(env, context);
-      // Write only meaningful results to avoid spending the free D1 write allowance every minute.
-      if (count > 0 || job === "curate" || new Date().getUTCMinutes() === 0) await recordEvent(env, "JOB_SUCCESS", { job, count });
-    } catch (error) {
-      await recordEvent(env, "JOB_FAILED", { job, error: safeError(error) });
-      context.waitUntil(notify(env, `job-${job}-${kstDate(new Date())}`, "자동 작업 실패", `${job}: ${safeError(error)}`, "/#home"));
-      throw error;
-    }
+    await recordHeartbeat(env);
+    await publishDue(env, context);
+    if (new Date(controller.scheduledTime).getUTCMinutes() % 30 === 0 && await booleanSetting(env, "automatic_github_collection", false)) await collectGitHub(env);
   },
 } satisfies ExportedHandler<Env>;
 
-async function handleApi(
-  request: Request,
-  env: Env,
-  context: ExecutionContext,
-  url: URL,
-): Promise<Response> {
+async function handleApi(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response> {
   if (url.pathname === "/api/activities" && request.method === "POST") return addActivity(request, env);
-  if (url.pathname === "/api/inbox" && request.method === "GET") return listInbox(env);
-  if (url.pathname === "/api/inbox" && request.method === "POST") return saveInbox(request, env);
-  if (url.pathname === "/api/notifications" && request.method === "GET") return listNotifications(env);
-  if (url.pathname === "/api/operations" && request.method === "GET") return operations(env);
-  const inboxAction = url.pathname.match(/^\/api\/inbox\/([^/]+)\/(generate|delete)$/);
-  if (inboxAction && request.method === "POST") {
-    return inboxAction[2] === "generate"
-      ? generateFromInbox(decodeURIComponent(inboxAction[1] ?? ""), request, env)
-      : deleteInbox(decodeURIComponent(inboxAction[1] ?? ""), env);
-  }
-  if (url.pathname === "/api/candidates" && request.method === "GET") return listCandidates(url, env);
+  if (url.pathname === "/api/sources/report" && request.method === "POST") return reportSourceStatus(request, env);
+  if (url.pathname === "/api/dashboard" && request.method === "GET") return dashboard(env);
   if (url.pathname === "/api/summary" && request.method === "GET") return summary(env);
+  if (url.pathname === "/api/candidates" && request.method === "GET") return listCandidates(url, env);
+  if (url.pathname === "/api/content-inputs" && request.method === "GET") return listContentInputs(url, env);
+  if (url.pathname === "/api/content-inputs" && request.method === "POST") return addContentInput(request, env);
+  if (url.pathname === "/api/inbox" && request.method === "GET") return listContentInputs(url, env);
+  if (url.pathname === "/api/inbox/process-estimate" && request.method === "POST") return processInboxEstimate(request, env);
+  if (url.pathname === "/api/inbox/process" && request.method === "POST") return processInboxItems(request, env, context);
+  if (url.pathname === "/api/prompts" && request.method === "GET") return listPrompts(env);
+  if (url.pathname === "/api/prompts" && request.method === "POST") return savePromptDraft(request, env);
+  if (url.pathname === "/api/schedule" && request.method === "GET") return scheduleOverview(env);
+  if (url.pathname === "/api/publish-history" && request.method === "GET") return publishHistory(url, env);
+  if (url.pathname === "/api/notifications" && request.method === "GET") return listNotifications(url, env);
+  if (url.pathname === "/api/sources" && request.method === "GET") return sourceStatuses(env);
+  if (url.pathname === "/api/settings" && request.method === "GET") return getSettings(env);
+  if (url.pathname === "/api/settings" && request.method === "PUT") return updateSettings(request, env);
   if (url.pathname === "/api/candidates/merge-preview" && request.method === "POST") return mergePreview(request, env);
   if (url.pathname === "/api/candidates/merge" && request.method === "POST") return saveMerge(request, env);
+  if (url.pathname === "/api/candidates/bulk" && request.method === "POST") return bulkCandidates(request, env);
   if (url.pathname === "/api/push/subscribe" && request.method === "POST") return savePushSubscription(request, env);
-  if (url.pathname === "/api/jobs/curate" && request.method === "POST") {
-    return json({ created: await curate(env, context) });
-  }
-  if (url.pathname === "/api/jobs/publish" && request.method === "POST") {
-    return json({ published: await publishDue(env, context) });
-  }
+  if (url.pathname === "/api/jobs/curate" && request.method === "POST") return json({ created: 0, disabled: true, reason: "AI는 Inbox에서 선택한 항목만 처리합니다." });
+  if (url.pathname === "/api/jobs/publish" && request.method === "POST") return json(await publishDue(env, context));
+  if (url.pathname === "/api/jobs/github" && request.method === "POST") return json(await collectGitHub(env));
 
-  if (url.pathname === "/api/jobs/github" && request.method === "POST") {
-    return json({ imported: await syncGitHubPublic(env) });
-  }
-
-  const action = url.pathname.match(/^\/api\/candidates\/([^/]+)\/(approve|reject|reopen|cancel|delete|restore|reschedule|rewrite-preview)$/);
+  const generate = url.pathname.match(/^\/api\/content-inputs\/([^/]+)\/generate$/);
+  if (generate && request.method === "POST") return generateContent(decodeURIComponent(generate[1] ?? ""), request, env, context);
+  const inboxAction = url.pathname.match(/^\/api\/inbox\/([^/]+)\/(ignore|delete|restore|direct-candidate)$/);
+  if (inboxAction && request.method === "POST") return updateInboxItem(decodeURIComponent(inboxAction[1] ?? ""), inboxAction[2] ?? "", env);
+  const promptAction = url.pathname.match(/^\/api\/prompts\/(THREADS_WRITE|THREADS_REWRITE|THREADS_MERGE)\/(\d+)\/(test|activate)$/);
+  if (promptAction && request.method === "POST") return promptActionRoute(promptAction[1] ?? "", Number(promptAction[2]), promptAction[3] ?? "", request, env);
+  const saveGenerated = url.pathname.match(/^\/api\/content-inputs\/([^/]+)\/candidates$/);
+  if (saveGenerated && request.method === "POST") return saveGeneratedCandidates(decodeURIComponent(saveGenerated[1] ?? ""), request, env);
+  const notification = url.pathname.match(/^\/api\/notifications\/([^/]+)\/read$/);
+  if (notification && request.method === "POST") return markNotificationRead(decodeURIComponent(notification[1] ?? ""), env);
+  const detail = url.pathname.match(/^\/api\/candidates\/([^/]+)$/);
+  if (detail && request.method === "GET") return candidateDetail(decodeURIComponent(detail[1] ?? ""), env);
+  if (detail && request.method === "PUT") return editCandidate(decodeURIComponent(detail[1] ?? ""), request, env);
+  const action = url.pathname.match(/^\/api\/candidates\/([^/]+)\/(approve|cancel-approval|reject|rewrite-preview|schedule|cancel-schedule|delete|restore|publish-now)$/);
   if (action && request.method === "POST") {
     const id = decodeURIComponent(action[1] ?? "");
-    if (action[2] === "rewrite-preview") return rewritePreview(id, request, env);
     if (action[2] === "approve") return approveCandidate(id, request, env);
-    if (action[2] === "reschedule") return rescheduleCandidate(id, request, env);
-    if (action[2] === "delete") return deleteCandidate(id, env);
+    if (action[2] === "cancel-approval") return cancelApproval(id, env);
+    if (action[2] === "reject") return rejectCandidate(id, env);
+    if (action[2] === "rewrite-preview") return rewritePreview(id, request, env);
+    if (action[2] === "schedule") return changeSchedule(id, request, env);
+    if (action[2] === "cancel-schedule") return cancelSchedule(id, env);
+    if (action[2] === "delete") return softDeleteCandidate(id, env);
     if (action[2] === "restore") return restoreCandidate(id, env);
-    if (action[2] === "cancel" || action[2] === "reopen") return transition(id, "Pending", env);
-    return transition(id, "Rejected", env);
-  }
-
-  const nowPublish = url.pathname.match(/^\/api\/candidates\/([^/]+)\/publish-now$/);
-  if (nowPublish && request.method === "POST") {
-    return publishNow(decodeURIComponent(nowPublish[1] ?? ""), request, env, context);
-  }
-
-  const edit = url.pathname.match(/^\/api\/candidates\/([^/]+)$/);
-  if (edit && request.method === "PUT") return editCandidate(decodeURIComponent(edit[1] ?? ""), request, env);
-  const versions = url.pathname.match(/^\/api\/candidates\/([^/]+)\/versions$/);
-  if (versions && request.method === "GET") {
-    const id = decodeURIComponent(versions[1] ?? "");
-    if (!await getCandidate(id, env)) return json({ error: "not_found" }, 404);
-    const data = await env.DB.prepare(
-      "SELECT id, content, action, created_at_utc AS createdAtUtc FROM content_versions WHERE candidate_id = ? ORDER BY created_at_utc DESC LIMIT 20",
-    ).bind(id).all();
-    return json(data.results);
+    if (action[2] === "publish-now") return publishNow(id, request, env, context);
   }
   return json({ error: "not_found" }, 404);
 }
 
 async function addActivity(request: Request, env: Env): Promise<Response> {
   const body = await readJson<ActivityRequest>(request);
-  if (!body || !body.sourceType || !body.sourceId || !body.title || !body.content || !body.category) {
-    return json({ error: "invalid_activity" }, 400);
-  }
-
+  if (!body || !body.sourceType || !body.sourceId || !body.title || !body.content || !body.category) return json({ error: "invalid_activity" }, 400);
   const createdAt = new Date(body.createdAtUtc);
   if (Number.isNaN(createdAt.getTime())) return json({ error: "invalid_created_at" }, 400);
-
-  const title = sanitize(body.title);
-  const content = sanitize(body.content);
-  const category = sanitize(body.category);
+  const title = sanitize(body.title); const content = sanitize(body.content); const category = sanitize(body.category);
   if ([title.risk, content.risk, category.risk].some((risk) => risk === "Sensitive" || risk === "Blocked")) {
     return json({ error: "sensitive_activity", reasons: [...new Set([...title.reasons, ...content.reasons, ...category.reasons])] }, 422);
   }
-
-  const hash = await sha256(content.sanitizedContent);
-  const id = body.id || hash;
-  const result = await env.DB.prepare(
-    `INSERT OR IGNORE INTO activities
-      (id, source_type, source_id, created_at_utc, title, content, category, content_hash, synced_at_utc, correlation_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      id,
-      body.sourceType,
-      body.sourceId,
-      createdAt.toISOString(),
-      title.sanitizedContent,
-      content.sanitizedContent,
-      category.sanitizedContent,
-      hash,
-      new Date().toISOString(),
-      body.correlationId ?? crypto.randomUUID(),
-    )
-    .run();
+  const hash = await sha256(content.sanitizedContent); const id = body.id || hash; const now = new Date().toISOString();
+  const sourceType = canonicalSourceType(body.sourceType);
+  const result = await env.DB.prepare(`INSERT OR IGNORE INTO activities
+    (id,source_type,source_id,created_at_utc,title,content,category,content_hash,synced_at_utc,correlation_id,processing_status)
+    VALUES(?,?,?,?,?,?,?,?,?,?,'Received')`).bind(id, sourceType, body.sourceId, createdAt.toISOString(), title.sanitizedContent,
+      content.sanitizedContent, category.sanitizedContent, hash, now, body.correlationId ?? crypto.randomUUID()).run();
+  await updateSourceStatus(env, sourceType, "Local collector", now, (result.meta.changes ?? 0) > 0 ? 1 : 0, null);
   return json({ id, duplicate: (result.meta.changes ?? 0) === 0 }, (result.meta.changes ?? 0) > 0 ? 201 : 200);
 }
 
-async function syncGitHubPublic(env: Env): Promise<number> {
-  const username = env.GITHUB_USERNAME?.trim();
-  if (!username) return 0;
-  if (!/^[A-Za-z0-9-]{1,39}$/.test(username)) throw new Error("Invalid public GitHub username");
-  let imported = 0;
-  for (let page = 1; page <= 3; page++) {
-    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}/events/public?per_page=100&page=${page}`, {
-      headers: { "accept": "application/vnd.github+json", "user-agent": "SocialAI-Public-Activity-Collector" },
-    });
-    if (!response.ok) throw new HttpStatusError(response.status);
-    const value: unknown = await response.json();
-    if (!Array.isArray(value)) throw new Error("GitHub events API did not return a list");
-    if (!value.length) break;
-    for (const item of value) {
-      if (!item || typeof item !== "object") continue;
-      const event = item as {
-        id?: unknown; type?: unknown; created_at?: unknown; repo?: { name?: string };
-        payload?: { action?: string; commits?: Array<{ message?: string }>;
-          pull_request?: { title?: string }; issue?: { title?: string }; release?: { name?: string } };
-      };
-      if (typeof event.id !== "string" || typeof event.type !== "string" || typeof event.created_at !== "string") continue;
-      const descriptions = event.type === "PushEvent"
-        ? (event.payload?.commits ?? []).slice(0, 10).map((commit) => commit.message ?? "").filter(Boolean)
-        : event.type === "PullRequestEvent" ? [event.payload?.pull_request?.title ?? ""]
-          : event.type === "IssuesEvent" ? [event.payload?.issue?.title ?? ""]
-            : event.type === "ReleaseEvent" ? [event.payload?.release?.name ?? ""] : [];
-      for (let index = 0; index < descriptions.length; index++) {
-        const message = descriptions[index]?.slice(0, 1800) ?? "";
-        if (message.trim().length < 8) continue;
-        const input: ActivityRequest = {
-          id: await sha256(`github:${event.id}:${index}`),
-          sourceType: "GitHub", sourceId: `${event.id}:${index}`,
-          createdAtUtc: event.created_at, title: message.split("\n")[0]?.slice(0, 150) || "GitHub 공개 활동",
-          content: message, category: "DevTip",
-        };
-        // addActivity validates and sanitizes exactly as the local collector does.
-        const result = await addActivity(new Request("https://internal/api/activities", {
-          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
-        }), env);
-        if (result.status === 201) imported++;
-        if (result.status >= 500) throw new Error("Failed to persist GitHub activity");
-      }
-    }
-    if (value.length < 100) break;
-  }
-  return imported;
+async function reportSourceStatus(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ sourceType: string; lastItemCount?: number; pendingCount?: number; error?: string }>(request);
+  if (!body?.sourceType) return json({ error: "source_type_required" }, 400);
+  const now = new Date().toISOString(); const sourceType = canonicalSourceType(body.sourceType);
+  await updateSourceStatus(env, sourceType, sourceType === "GitHub" ? "Cloud API" : "Local collector", now,
+    Math.max(0, Number(body.lastItemCount ?? 0)), body.error ? sanitize(body.error).sanitizedContent.slice(0, 300) : null,
+    Math.max(0, Number(body.pendingCount ?? 0)));
+  return new Response(null, { status: 204 });
 }
 
-async function listInbox(env: Env): Promise<Response> {
-  const items = await env.DB.prepare(
-    `SELECT id, source_type AS sourceType, title, category, content,
-            processed, created_at_utc AS createdAtUtc
-       FROM activities WHERE deleted_at_utc IS NULL
-       ORDER BY created_at_utc DESC LIMIT 100`,
-  ).all();
-  return json(items.results);
+async function addContentInput(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ title?: string; content: string; sourceType?: string; sourceId?: string; contentType?: string; instructions?: string; mode?: string }>(request);
+  if (!body?.content?.trim()) return json({ error: "content_required" }, 400);
+  if (body.content.length > MAX_INPUT_LENGTH) return json({ error: "content_too_large", maxCharacters: MAX_INPUT_LENGTH }, 413);
+  const parsed = parseMarkdown(body.content);
+  const cleaned = sanitize(parsed.raw);
+  const sourceType = canonicalSourceType(body.sourceType || parsed.sourceType || "Manual");
+  const contentType = cleanLabel(body.contentType || parsed.contentType || "Learning", "Learning");
+  const title = sanitize(body.title || parsed.title || inferTitle(parsed.body)).sanitizedContent.slice(0, 160);
+  const instructions = sanitize(body.instructions || "").sanitizedContent.slice(0, 500) || null;
+  const hash = await sha256(cleaned.sanitizedContent.replace(/\r\n/g, "\n").trim());
+  const existing = await env.DB.prepare("SELECT id,processing_status FROM content_inputs WHERE content_hash=?").bind(hash).first<{ id: string; processing_status: string }>();
+  if (existing) return json({ id: existing.id, duplicate: true, processingStatus: existing.processing_status });
+  const id = crypto.randomUUID(); const now = new Date().toISOString();
+  await env.DB.prepare(`INSERT INTO content_inputs(id,title,raw_content,source_type,content_type,instructions,processing_mode,
+    processing_status,content_hash,privacy_score,risk,privacy_reasons,created_at_utc,updated_at_utc,source_id,tags_json,metadata_json)
+    VALUES(?,?,?,?,?,?,?,'New',?,?,?,?,?,?,?,?,?)`).bind(id, title, cleaned.sanitizedContent, sourceType, contentType, instructions, normalizeMode(body.mode) || "Threads",
+      hash, cleaned.privacyScore, cleaned.risk, JSON.stringify(cleaned.reasons), now, now, body.sourceId ?? null,
+      JSON.stringify(parsed.tags), JSON.stringify(parsed.metadata)).run();
+  await recordInputEvent(env, id, "INBOX_REGISTERED", { sourceType, aiCalled: false, privacyReasons: cleaned.reasons });
+  return json({ id, duplicate: false, processingStatus: "New", aiCalled: false, warnings: cleaned.reasons }, 201);
 }
 
-async function saveInbox(request: Request, env: Env): Promise<Response> {
-  const body = await readJson<InboxRequest>(request);
-  const text = body?.content?.trim() ?? "";
-  if (!text || text.length > MAX_INPUT_LENGTH) return json({ error: "content_required_or_too_long" }, 400);
-  const rawTitle = body?.title?.trim() || "새 콘텐츠";
-  if (rawTitle.length > 150) return json({ error: "title_too_long" }, 400);
-  const category = body?.category?.trim() || "Learning";
-  const source = ["ChatGPT", "Codex", "GitHub", "Manual", "Other"].includes(body?.source ?? "")
-    ? body?.source ?? "Manual" : "Manual";
-  const cleaned = [sanitize(rawTitle), sanitize(text), sanitize(category)];
-  if (cleaned.some((item) => item.risk === "Sensitive" || item.risk === "Blocked")) {
-    return json({ error: "sensitive_content", reasons: [...new Set(cleaned.flatMap((item) => item.reasons))] }, 422);
-  }
-  const content = cleaned[1]?.sanitizedContent ?? "";
-  const title = cleaned[0]?.sanitizedContent ?? "새 콘텐츠";
-  const safeCategory = cleaned[2]?.sanitizedContent ?? "Learning";
-  const hash = await sha256(`${source}\n${content}`);
-  const now = new Date().toISOString();
-  const inserted = await env.DB.prepare(
-    `INSERT OR IGNORE INTO activities
-      (id, source_type, source_id, created_at_utc, title, content, category, content_hash, synced_at_utc, correlation_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(hash, source, hash, now, title, content, safeCategory, await sha256(content), now, `inbox:${hash}`).run();
-  const duplicate = (inserted.meta.changes ?? 0) === 0;
-  const action = body?.action ?? "save";
-  if (!["save", "generate", "summarize", "split", "direct"].includes(action)) return json({ error: "invalid_generation_mode" }, 400);
-  if (duplicate || action === "save") return json({ id: hash, duplicate }, duplicate ? 200 : 201);
-  // Input is preserved even when AI quota is exhausted or generation fails.
-  return createFromActivity(hash, env, action, body?.style);
-}
-
-async function deleteInbox(id: string, env: Env): Promise<Response> {
-  const result = await env.DB.prepare(
-    "UPDATE activities SET deleted_at_utc = ? WHERE id = ? AND deleted_at_utc IS NULL",
-  ).bind(new Date().toISOString(), id).run();
-  return (result.meta.changes ?? 0) > 0 ? json({ deleted: true }) : json({ error: "not_found" }, 404);
-}
-
-async function generateFromInbox(id: string, request: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ action?: string; style?: string }>(request);
-  const action = body?.action === "direct" || body?.action === "summarize" || body?.action === "split" ? body.action : "generate";
-  return createFromActivity(id, env, action, body?.style);
-}
-
-async function createFromActivity(id: string, env: Env, action: string, style?: string): Promise<Response> {
-  const activity = await env.DB.prepare(
-    "SELECT id, title, content, category FROM activities WHERE id = ? AND deleted_at_utc IS NULL",
-  ).bind(id).first<{ id: string; title: string; content: string; category: string }>();
-  if (!activity) return json({ error: "not_found" }, 404);
-  const existing = await env.DB.prepare(
-    "SELECT id FROM candidates WHERE source_activity_ids = ? AND generation_type = 'Original' AND deleted_at_utc IS NULL LIMIT 1",
-  ).bind(JSON.stringify([id])).first<{ id: string }>();
-  if (existing) return json({ error: "candidate_already_exists", id: existing.id }, 409);
-  if (action === "direct" && activity.content.length > 500) return json({ error: "direct_post_too_long" }, 400);
-  let texts: string[];
+async function generateContent(id: string, request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+  const input = await getContentInput(id, env);
+  if (!input || input.deleted_at_utc) return json({ error: "not_found" }, 404);
+  const body = await readJson<{ mode?: string; style?: string; instruction?: string; confirm?: boolean }>(request);
+  if (!body?.confirm) return json({ error: "explicit_confirmation_required" }, 400);
+  const mode = normalizeMode(body?.mode || input.processing_mode);
+  if (!mode || mode === "Direct") return json({ error: "ai_mode_required" }, 400);
+  await env.DB.prepare("UPDATE content_inputs SET processing_status='Selected',selected_at_utc=?,last_error=NULL,updated_at_utc=? WHERE id=?").bind(new Date().toISOString(), new Date().toISOString(), id).run();
   try {
-    if (action === "direct") texts = [activity.content];
-    else if (action === "split") {
-      const response = await compose(env, [`${activity.title}\n${activity.content.slice(0, 12000)}`], "SPLIT", style || "natural", true);
-      texts = response.split(/\n\s*===POST===\s*\n/).map((item) => item.trim()).filter(Boolean);
-      if (texts.length < 2 || texts.length > 4 || texts.some((item) => item.length > 500)) {
-        throw new Error("AI가 2~4개의 독립 게시글로 분리하지 못했습니다. 원재료는 보관했습니다.");
-      }
-    } else texts = [await compose(env, [`${activity.title}\n${activity.content.slice(0, 12000)}`], action === "summarize" ? "SUMMARY" : "POST_GENERATION", style || "natural", true)];
+    const posts = await generatePosts(env, input, mode, body?.style || "natural", body?.instruction || "");
+    await env.DB.prepare("UPDATE content_inputs SET processing_status='Selected',processing_mode=?,last_error=NULL,updated_at_utc=? WHERE id=?").bind(mode, new Date().toISOString(), id).run();
+    await recordInputEvent(env, id, "AI_PREVIEW_CREATED", { mode, count: posts.length });
+    return json({ inputId: id, posts, validation: posts.map((post) => validateThreadsText(post.content)) });
   } catch (error) {
-    return json({ error: "ai_generation_failed", detail: safeError(error), activitySaved: true, id }, 503);
+    const message = safeError(error);
+    await env.DB.prepare("UPDATE content_inputs SET processing_status='Error',last_error=?,updated_at_utc=? WHERE id=?").bind(message, new Date().toISOString(), id).run();
+    context.waitUntil(notify(env, `ai-failed-${id}`, "AI 게시글 생성 실패", `${input.title}: ${message}`, "/#content", id, "AI_FAILED", "error"));
+    return json({ error: "ai_generation_failed", detail: message, originalPreserved: true }, error instanceof QuotaError ? 429 : 502);
   }
+}
+
+async function saveGeneratedCandidates(id: string, request: Request, env: Env): Promise<Response> {
+  const input = await getContentInput(id, env);
+  if (!input || input.deleted_at_utc) return json({ error: "not_found" }, 404);
+  const body = await readJson<{ posts: GeneratedPost[] }>(request);
+  if (!Array.isArray(body?.posts) || body.posts.length < 1 || body.posts.length > 6) return json({ error: "invalid_posts" }, 400);
+  const candidates: UiCandidate[] = [];
+  for (const post of body.posts) {
+    const cleaned = sanitize(post.content || ""); const check = validateThreadsText(cleaned.sanitizedContent);
+    if (!check.valid) return json({ error: check.error, length: check.length }, 422);
+    if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
+    candidates.push(await createCandidateFromInput(env, input, { title: post.title || input.title, content: cleaned.sanitizedContent }, body.posts.length > 1 ? "Original" : "Rewrite"));
+  }
+  await env.DB.prepare("UPDATE content_inputs SET processing_status='Processed',processed_at_utc=?,candidate_count=candidate_count+?,updated_at_utc=? WHERE id=?")
+    .bind(new Date().toISOString(), candidates.length, new Date().toISOString(), id).run();
+  return json({ candidates }, 201);
+}
+
+async function listContentInputs(url: URL, env: Env): Promise<Response> {
+  const page = positiveInt(url.searchParams.get("page"), 1); const pageSize = Math.min(PAGE_SIZE_MAX, positiveInt(url.searchParams.get("pageSize"), 20));
+  const status = url.searchParams.get("status"); const source = url.searchParams.get("source"); const values: unknown[] = [];
+  const conditions = [url.searchParams.get("deleted") === "true" ? "deleted_at_utc IS NOT NULL" : "deleted_at_utc IS NULL"];
+  if (status) { conditions.push("processing_status=?"); values.push(status); }
+  if (source) { conditions.push("source_type=?"); values.push(canonicalSourceType(source)); }
+  const where = `WHERE ${conditions.join(" AND ")}`;
+  const total = await env.DB.prepare(`SELECT COUNT(*) AS count FROM content_inputs ${where}`).bind(...values).first<{ count: number }>();
+  const rows = await env.DB.prepare(`SELECT * FROM content_inputs ${where} ORDER BY created_at_utc DESC LIMIT ? OFFSET ?`).bind(...values, pageSize, (page - 1) * pageSize).all<ContentInputRow>();
+  return json({ items: rows.results.map(toContentInput), page, pageSize, total: total?.count ?? 0, totalPages: Math.ceil((total?.count ?? 0) / pageSize) });
+}
+
+async function processInboxEstimate(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ ids: string[] }>(request);
+  const ids = [...new Set(body?.ids ?? [])].slice(0, 50);
+  if (!ids.length) return json({ error: "inbox_ids_required" }, 400);
+  const limits = await aiLimits(env);
+  const usage = await aiUsageToday(env);
+  const assessments: Array<{ id: string; allowed: boolean; reasons: string[]; alreadyProcessed: boolean }> = [];
+  for (const id of ids) {
+    const input = await getContentInput(id, env);
+    if (!input || input.deleted_at_utc) { assessments.push({ id, allowed: false, reasons: ["not_found"], alreadyProcessed: false }); continue; }
+    const preflight = preflightContent(input.raw_content, await blockedTerms(env));
+    const alreadyProcessed = input.candidate_count > 0 || input.processing_status === "Processed";
+    assessments.push({ id, allowed: preflight.allowed && !alreadyProcessed, reasons: [...preflight.reasons, ...(alreadyProcessed ? ["already_processed"] : [])], alreadyProcessed });
+  }
+  const executable = assessments.filter((item) => item.allowed).length;
+  return json({ selected: ids.length, executable, skipped: ids.length - executable, currentUsage: usage.total, dailyLimit: limits.daily,
+    batchLimit: limits.batch, estimatedAfter: usage.total + executable, canRun: executable > 0 && executable <= limits.batch && usage.total + executable <= limits.daily,
+    assessments });
+}
+
+async function processInboxItems(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+  const body = await readJson<{ ids: string[]; mode?: string; confirm?: boolean }>(request);
+  if (!body?.confirm) return json({ error: "explicit_confirmation_required" }, 400);
+  const ids = [...new Set(body.ids ?? [])];
+  const limits = await aiLimits(env);
+  if (!ids.length) return json({ error: "inbox_ids_required" }, 400);
+  if (ids.length > limits.batch) return json({ error: "batch_limit_exceeded", batchLimit: limits.batch }, 429);
+  const usage = await aiUsageToday(env);
+  if (usage.total + ids.length > limits.daily) return json({ error: "daily_ai_limit_exceeded", currentUsage: usage.total, dailyLimit: limits.daily }, 429);
+  const mode = normalizeMode(body.mode) || "Threads";
+  if (mode === "Direct") return json({ error: "use_direct_candidate_action" }, 400);
+  const results: Array<{ id: string; status: string; candidateIds?: string[]; reasons?: string[]; error?: string }> = [];
+  for (const id of ids) {
+    const input = await getContentInput(id, env);
+    if (!input || input.deleted_at_utc) { results.push({ id, status: "Skipped", reasons: ["not_found"] }); continue; }
+    if (input.candidate_count > 0 || input.processing_status === "Processed") { results.push({ id, status: "Skipped", reasons: ["already_processed"] }); continue; }
+    const preflight = preflightContent(input.raw_content, await blockedTerms(env));
+    if (!preflight.allowed) {
+      await env.DB.prepare("UPDATE content_inputs SET processing_status='Error',last_error=?,updated_at_utc=? WHERE id=?")
+        .bind(preflight.reasons.join(","), new Date().toISOString(), id).run();
+      results.push({ id, status: "Blocked", reasons: preflight.reasons });
+      continue;
+    }
+    await env.DB.prepare("UPDATE content_inputs SET processing_status='Selected',selected_at_utc=?,last_error=NULL,updated_at_utc=? WHERE id=?")
+      .bind(new Date().toISOString(), new Date().toISOString(), id).run();
+    try {
+      const posts = await generatePosts(env, input, mode, "natural", input.instructions ?? "");
+      const candidates: UiCandidate[] = [];
+      for (const post of posts) candidates.push(await createCandidateFromInput(env, input, post, posts.length > 1 ? "Original" : "Rewrite"));
+      const now = new Date().toISOString();
+      await env.DB.prepare("UPDATE content_inputs SET processing_status='Processed',processed_at_utc=?,candidate_count=candidate_count+?,updated_at_utc=? WHERE id=?")
+        .bind(now, candidates.length, now, id).run();
+      results.push({ id, status: "Processed", candidateIds: candidates.map((candidate) => candidate.id) });
+    } catch (error) {
+      const message = safeError(error);
+      await env.DB.prepare("UPDATE content_inputs SET processing_status='Error',last_error=?,updated_at_utc=? WHERE id=?").bind(message, new Date().toISOString(), id).run();
+      context.waitUntil(notify(env, `ai-failed-${id}-${Date.now()}`, "AI 게시글 생성 실패", `${input.title}: ${message}`, "/#content", null, "AI_FAILED", "error"));
+      results.push({ id, status: "Error", error: message });
+    }
+  }
+  return json({ results, processed: results.filter((item) => item.status === "Processed").length });
+}
+
+async function updateInboxItem(id: string, action: string, env: Env): Promise<Response> {
+  const input = await getContentInput(id, env);
+  if (!input) return json({ error: "not_found" }, 404);
   const now = new Date().toISOString();
-  const candidates: Candidate[] = [];
-  for (let index = 0; index < texts.length; index++) {
-    const cleaned = sanitize(texts[index] ?? "");
-    if (!cleaned.sanitizedContent || cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") return json({ error: "unsafe_ai_output" }, 422);
-    candidates.push({
-      id: crypto.randomUUID(), topic: action === "split" ? `${activity.title} (${index + 1})` : activity.title,
-      content: cleaned.sanitizedContent, scheduledAtUtc: now, status: "Pending", risk: cleaned.risk,
-      contentScore: 70, privacyScore: cleaned.privacyScore, sourceActivityIds: [activity.id],
-      generationType: "Original", parentCandidateIds: [], createdAtUtc: now, updatedAtUtc: now,
-      promptOption: action, lastPublishResult: null, correlationId: `inbox:${id}`,
-    });
-  }
-  // D1 batch commits all generated posts together; no half-created split on API failure.
-  await env.DB.batch(candidates.map((candidate) => candidateInsertStatement(candidate, env)));
-  await env.DB.prepare("UPDATE activities SET processed = 1 WHERE id = ?").bind(id).run();
-  return json({ id, candidates, candidate: candidates[0], duplicate: false }, 201);
-}
-
-async function listNotifications(env: Env): Promise<Response> {
-  const events = await env.DB.prepare(
-    "SELECT id, event_type AS type, details, created_at_utc AS createdAtUtc FROM system_events WHERE event_type IN ('NOTIFICATION', 'JOB_FAILED', 'PUBLISH_FAILED', 'PUBLISH_UNKNOWN') ORDER BY created_at_utc DESC LIMIT 60",
-  ).all();
-  return json(events.results);
-}
-
-async function operations(env: Env): Promise<Response> {
-  const [latest, activityCount, usage, sources] = await Promise.all([
-    env.DB.prepare("SELECT event_type AS type, details, created_at_utc AS createdAtUtc FROM system_events WHERE event_type IN ('JOB_SUCCESS', 'JOB_FAILED') ORDER BY created_at_utc DESC LIMIT 10").all(),
-    env.DB.prepare("SELECT COUNT(*) AS count FROM activities WHERE deleted_at_utc IS NULL").first<{ count: number }>(),
-    env.DB.prepare("SELECT COUNT(*) AS count FROM ai_usage WHERE usage_date = ?").bind(kstDate(new Date())).first<{ count: number }>(),
-    env.DB.prepare("SELECT source_type AS source, COUNT(*) AS count, MAX(synced_at_utc) AS lastSyncedUtc FROM activities WHERE deleted_at_utc IS NULL GROUP BY source_type").all(),
-  ]);
-  return json({ recentJobs: latest.results, activities: activityCount?.count ?? 0, aiCallsToday: usage?.count ?? 0, aiDailyLimit: MAX_AI_CALLS_PER_DAY, sourceStatus: sources.results });
-}
-
-async function recordEvent(env: Env, type: string, details: unknown): Promise<void> {
-  await env.DB.prepare(
-    "INSERT INTO system_events (id, event_type, created_at_utc, details) VALUES (?, ?, ?, ?)",
-  ).bind(crypto.randomUUID(), type, new Date().toISOString(), JSON.stringify(details)).run();
+  if (action === "ignore") await env.DB.prepare("UPDATE content_inputs SET processing_status='Ignored',updated_at_utc=? WHERE id=? AND deleted_at_utc IS NULL").bind(now, id).run();
+  else if (action === "delete") await env.DB.prepare("UPDATE content_inputs SET deleted_at_utc=?,updated_at_utc=? WHERE id=? AND deleted_at_utc IS NULL").bind(now, now, id).run();
+  else if (action === "restore") await env.DB.prepare("UPDATE content_inputs SET deleted_at_utc=NULL,processing_status=CASE WHEN candidate_count>0 THEN 'Processed' ELSE 'New' END,updated_at_utc=? WHERE id=?").bind(now, id).run();
+  else if (action === "direct-candidate") {
+    const cleaned = sanitize(stripMarkdownMetadata(input.raw_content));
+    const check = validateThreadsText(cleaned.sanitizedContent);
+    if (!check.valid) return json({ error: check.error, length: check.length }, 422);
+    if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
+    const candidate = await createCandidateFromInput(env, input, { title: input.title, content: cleaned.sanitizedContent }, "Original");
+    await env.DB.prepare("UPDATE content_inputs SET processing_status='Processed',processed_at_utc=?,candidate_count=candidate_count+1,updated_at_utc=? WHERE id=?").bind(now, now, id).run();
+    return json({ candidate }, 201);
+  } else return json({ error: "invalid_inbox_action" }, 400);
+  await recordInputEvent(env, id, `INBOX_${action.toUpperCase()}`, null);
+  return json(toContentInput(await getContentInput(id, env) as ContentInputRow));
 }
 
 async function listCandidates(url: URL, env: Env): Promise<Response> {
-  const status = url.searchParams.get("status");
-  const allowed = ["Draft", "Pending", "Approved", "Rejected", "Published", "Failed", "Deleted"];
-  if (status && !allowed.includes(status)) return json({ error: "invalid_status" }, 400);
-  const offset = Math.max(0, Math.min(5000, Number.parseInt(url.searchParams.get("offset") || "0", 10) || 0));
-  const date = url.searchParams.get("date");
-  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) return json({ error: "invalid_date" }, 400);
-  const clauses: string[] = [];
-  const params: Array<string | number> = [];
-  clauses.push(status === "Deleted" ? "c.deleted_at_utc IS NOT NULL" : "c.deleted_at_utc IS NULL");
-  if (status && status !== "Deleted") { clauses.push("c.status = ?"); params.push(status); }
-  if (date) {
-    const start = new Date(`${date}T00:00:00+09:00`);
-    if (Number.isNaN(start.getTime()) || kstDate(start) !== date) return json({ error: "invalid_date" }, 400);
-    clauses.push("c.created_at_utc >= ? AND c.created_at_utc < ?");
-    params.push(start.toISOString(), new Date(start.getTime() + 86400000).toISOString());
+  const legacyStatus = url.searchParams.get("status");
+  if (legacyStatus && !url.searchParams.has("view")) {
+    const rows = await env.DB.prepare("SELECT * FROM candidates WHERE status=? AND deleted_at_utc IS NULL ORDER BY scheduled_at_utc,created_at_utc DESC LIMIT 200").bind(legacyStatus).all<CandidateRow>();
+    return json(rows.results.map(toCandidate));
   }
-  const fields = `SELECT c.*, (SELECT group_concat(DISTINCT a.source_type)
-    FROM json_each(c.source_activity_ids) links JOIN activities a ON a.id = links.value) AS source_types
-    FROM candidates c`;
-  const sort = status === "Deleted" ? "c.updated_at_utc DESC" : "c.scheduled_at_utc, c.created_at_utc DESC";
-  const query = env.DB.prepare(`${fields} WHERE ${clauses.join(" AND ")} ORDER BY ${sort} LIMIT 100 OFFSET ?`).bind(...params, offset);
-  const rows = await query.all<CandidateRow>();
-  return json(rows.results.map((row) => ({ ...toCandidate(row), deletedAtUtc: row.deleted_at_utc ?? null })));
+  const view = url.searchParams.get("view") || "pending"; const page = positiveInt(url.searchParams.get("page"), 1);
+  const pageSize = Math.min(PAGE_SIZE_MAX, positiveInt(url.searchParams.get("pageSize"), 20));
+  const condition = candidateViewWhere(view, url.searchParams.get("date"), url.searchParams.get("q")?.trim().slice(0, 100));
+  const total = await env.DB.prepare(`SELECT COUNT(*) AS count FROM candidates WHERE ${condition.clause}`).bind(...condition.values).first<{ count: number }>();
+  const rows = await env.DB.prepare(`SELECT * FROM candidates WHERE ${condition.clause} ORDER BY scheduled_at_utc,created_at_utc DESC LIMIT ? OFFSET ?`)
+    .bind(...condition.values, pageSize, (page - 1) * pageSize).all<CandidateRow>();
+  return json({ items: rows.results.map(toCandidate), page, pageSize, total: total?.count ?? 0,
+    totalPages: Math.ceil((total?.count ?? 0) / pageSize), counts: await candidateCounts(env) });
+}
+
+function candidateViewWhere(view: string, date: string | null, search?: string): { clause: string; values: unknown[] } {
+  const values: unknown[] = []; let clause = "deleted_at_utc IS NULL";
+  if (view === "trash") clause = "deleted_at_utc IS NOT NULL";
+  else if (view === "pending") clause += " AND status='Pending' AND archived_at_utc IS NULL";
+  else if (view === "approved" || view === "scheduled") clause += " AND status='Approved'";
+  else if (view === "published") clause += " AND status='Published' AND publication_state='Succeeded'";
+  else if (view === "rejected") clause += " AND status='Rejected'";
+  else if (view === "failed") clause += " AND (status='Failed' OR publication_state IN ('Failed','Uncertain'))";
+  else if (view !== "all") clause += " AND status='Pending' AND archived_at_utc IS NULL";
+  if (date) { clause += " AND substr(datetime(scheduled_at_utc,'+9 hours'),1,10)=?"; values.push(date); }
+  if (search) { clause += " AND (title LIKE ? OR topic LIKE ? OR content LIKE ?)"; values.push(`%${search}%`, `%${search}%`, `%${search}%`); }
+  return { clause, values };
+}
+
+async function candidateCounts(env: Env): Promise<Record<string, number>> {
+  const row = await env.DB.prepare(`SELECT
+    SUM(CASE WHEN deleted_at_utc IS NULL THEN 1 ELSE 0 END) all_count,
+    SUM(CASE WHEN deleted_at_utc IS NULL AND status='Pending' AND archived_at_utc IS NULL THEN 1 ELSE 0 END) pending,
+    SUM(CASE WHEN deleted_at_utc IS NULL AND status='Approved' THEN 1 ELSE 0 END) approved,
+    SUM(CASE WHEN deleted_at_utc IS NULL AND status='Published' AND publication_state='Succeeded' THEN 1 ELSE 0 END) published,
+    SUM(CASE WHEN deleted_at_utc IS NULL AND status='Rejected' THEN 1 ELSE 0 END) rejected,
+    SUM(CASE WHEN deleted_at_utc IS NULL AND (status='Failed' OR publication_state IN ('Failed','Uncertain')) THEN 1 ELSE 0 END) failed,
+    SUM(CASE WHEN deleted_at_utc IS NOT NULL THEN 1 ELSE 0 END) trash FROM candidates`).first<Record<string, number>>();
+  return { all: Number(row?.all_count ?? 0), pending: Number(row?.pending ?? 0), approved: Number(row?.approved ?? 0),
+    scheduled: Number(row?.approved ?? 0), published: Number(row?.published ?? 0), rejected: Number(row?.rejected ?? 0),
+    failed: Number(row?.failed ?? 0), trash: Number(row?.trash ?? 0) };
 }
 
 async function summary(env: Env): Promise<Response> {
-  const rows = await env.DB.prepare("SELECT status, COUNT(*) AS count FROM candidates WHERE deleted_at_utc IS NULL GROUP BY status").all<{
-    status: CandidateStatus;
-    count: number;
-  }>();
-  const counts = Object.fromEntries(rows.results.map((row) => [row.status, row.count]));
-  const simulated = await env.DB.prepare(
-    "SELECT COUNT(*) AS count FROM candidates WHERE status = 'Published' AND last_publish_result = 'DRY_RUN' AND deleted_at_utc IS NULL",
-  ).first<{ count: number }>();
-  return json({
-    pending: counts.Pending ?? 0,
-    approved: counts.Approved ?? 0,
-    published: (counts.Published ?? 0) - (simulated?.count ?? 0),
-    legacySimulated: simulated?.count ?? 0,
-    failed: counts.Failed ?? 0,
-    rejected: counts.Rejected ?? 0,
-    deleted: (await env.DB.prepare("SELECT COUNT(*) AS count FROM candidates WHERE deleted_at_utc IS NOT NULL").first<{count:number}>())?.count ?? 0,
-  });
+  const counts = await candidateCounts(env);
+  return json({ pending: counts.pending, approved: counts.approved, published: counts.published, failed: counts.failed });
 }
 
-async function transition(id: string, target: CandidateStatus, env: Env): Promise<Response> {
-  const candidate = await getCandidate(id, env);
-  if (!candidate) return json({ error: "not_found" }, 404);
-  if (!canTransition(candidate.status, target)) return json({ error: "invalid_status_transition" }, 409);
-  if (target === "Approved" && (candidate.risk === "Sensitive" || candidate.risk === "Blocked")) {
-    return json({ error: "sensitive_candidate_cannot_be_approved" }, 422);
-  }
-
-  const now = new Date().toISOString();
-  const updated = await env.DB.prepare(
-    `UPDATE candidates SET status = ?, updated_at_utc = ?
-     WHERE id = ? AND deleted_at_utc IS NULL AND status = ?
-       AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ?)` ,
-  ).bind(target, now, id, candidate.status, `publish:threads:${id}`).run();
-  if (!(updated.meta.changes ?? 0)) return json({ error: "candidate_changed_or_publishing" }, 409);
-  await addHistory(env, id, candidate.status, target);
-  return json({ ...candidate, status: target, updatedAtUtc: now });
+async function dashboard(env: Env): Promise<Response> {
+  const counts = await candidateCounts(env);
+  const activities = await env.DB.prepare("SELECT COUNT(*) total,SUM(CASE WHEN processed=0 THEN 1 ELSE 0 END) pending FROM activities").first<{ total: number; pending: number }>();
+  const inbox = await env.DB.prepare("SELECT COUNT(*) total,SUM(CASE WHEN processing_status='New' AND deleted_at_utc IS NULL THEN 1 ELSE 0 END) pending FROM content_inputs").first<{ total: number; pending: number }>();
+  const next = await env.DB.prepare(`SELECT id,title,topic,scheduled_at_utc FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL
+    AND publication_state NOT IN ('Succeeded','Uncertain','Publishing') ORDER BY scheduled_at_utc LIMIT 1`).first<{ id: string; title: string; topic: string; scheduled_at_utc: string }>();
+  const heartbeat = await env.DB.prepare("SELECT created_at_utc FROM system_events WHERE id='scheduler-heartbeat'").first<{ created_at_utc: string }>();
+  const lastAi = await env.DB.prepare("SELECT created_at_utc FROM ai_usage ORDER BY created_at_utc DESC LIMIT 1").first<{ created_at_utc: string }>();
+  const lastPublished = await env.DB.prepare("SELECT completed_at_utc FROM publication_attempts WHERE state='Succeeded' ORDER BY completed_at_utc DESC LIMIT 1").first<{ completed_at_utc: string }>();
+  const unread = await env.DB.prepare("SELECT COUNT(*) count FROM notifications WHERE read_at_utc IS NULL").first<{ count: number }>();
+  const heartbeatAge = heartbeat ? Date.now() - Date.parse(heartbeat.created_at_utc) : Number.POSITIVE_INFINITY;
+  const aiUsage = await aiUsageToday(env); const limits = await aiLimits(env);
+  return json({ counts: { activities: Number(activities?.total ?? 0), unprocessedActivities: Number(activities?.pending ?? 0),
+      inbox: Number(inbox?.total ?? 0), inboxPending: Number(inbox?.pending ?? 0), ...counts },
+    nextPost: next ? { id: next.id, title: next.title || next.topic, scheduledAtUtc: next.scheduled_at_utc } : null,
+    operations: { schedulerLastRunUtc: heartbeat?.created_at_utc ?? null, schedulerHealthy: heartbeatAge < 5 * 60 * 1000,
+      lastAiUtc: lastAi?.created_at_utc ?? null, lastPublishedUtc: lastPublished?.completed_at_utc ?? null,
+      publishMode: publishMode(env), unreadNotifications: Number(unread?.count ?? 0) },
+    aiUsage: { ...aiUsage, dailyLimit: limits.daily, batchLimit: limits.batch },
+    emptyReason: Number(counts.pending ?? 0) > 0 ? null : Number(inbox?.pending ?? 0) === 0 ? "NO_NEW_MATERIAL" : "INBOX_WAITING_FOR_SELECTION" });
 }
 
-async function addHistory(env: Env, id: string, previous: string, target: string): Promise<void> {
-  await env.DB.prepare(
-    "INSERT INTO approval_history (id, candidate_id, previous_status, new_status, channel, actor, created_at_utc) VALUES (?, ?, ?, ?, 'PWA', 'owner', ?)",
-  ).bind(crypto.randomUUID(), id, previous, target, new Date().toISOString()).run();
-}
-
-function requestedSchedule(value: unknown): string | null {
-  if (typeof value !== "string" || !value || !Number.isFinite(Date.parse(value))) return null;
-  const when = new Date(value);
-  return when.getTime() > Date.now() + 15000 ? when.toISOString() : null;
-}
-
-function kstDayRange(utcIso: string): [string, string] {
-  const date = kstDate(new Date(utcIso));
-  const beginning = new Date(`${date}T00:00:00+09:00`);
-  return [beginning.toISOString(), new Date(beginning.getTime() + 86400000).toISOString()];
-}
-
-async function availableDailyCapacity(env: Env, slot: string, excludeId = ""): Promise<boolean> {
-  const [start, end] = kstDayRange(slot);
-  const used = await env.DB.prepare(
-    `SELECT COUNT(*) AS count FROM candidates
-     WHERE id != ? AND deleted_at_utc IS NULL AND status IN ('Approved', 'Published')
-       AND scheduled_at_utc >= ? AND scheduled_at_utc < ?
-       AND (last_publish_result IS NULL OR last_publish_result != 'DRY_RUN')`,
-  ).bind(excludeId, start, end).first<{ count: number }>();
-  return (used?.count ?? 0) < MAX_DAILY_POSTS;
-}
-
-async function nextFreeSlot(env: Env): Promise<string | null> {
-  const now = Date.now();
-  for (let day = 0; day < 60; day++) {
-    const date = new Date(now + day * 86400000);
-    for (const slot of POST_SLOTS) {
-      const at = resolveKstSlotUtc(date, slot);
-      if (Date.parse(at) <= now + 15000) continue;
-      if (!await availableDailyCapacity(env, at)) break;
-      const occupied = await env.DB.prepare(
-        "SELECT id FROM candidates WHERE deleted_at_utc IS NULL AND status = 'Approved' AND scheduled_at_utc = ? LIMIT 1",
-      ).bind(at).first();
-      if (!occupied) return at;
-    }
-  }
-  return null;
+async function candidateDetail(id: string, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env, true); if (!candidate) return json({ error: "not_found" }, 404);
+  const versions = await env.DB.prepare("SELECT * FROM candidate_versions WHERE candidate_id=? ORDER BY version DESC LIMIT 30").bind(id).all();
+  const events = await env.DB.prepare("SELECT * FROM candidate_events WHERE candidate_id=? ORDER BY created_at_utc DESC LIMIT 100").bind(id).all();
+  const attempts = await env.DB.prepare("SELECT * FROM publication_attempts WHERE candidate_id=? ORDER BY started_at_utc DESC LIMIT 30").bind(id).all();
+  return json({ candidate, versions: versions.results, events: events.results, attempts: attempts.results,
+    privacy: { risk: candidate.risk, score: candidate.privacyScore } });
 }
 
 async function approveCandidate(id: string, request: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ scheduledAtUtc?: string; mode?: string }>(request);
-  const candidate = await getCandidate(id, env);
-  if (!candidate) return json({ error: "not_found" }, 404);
+  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
   if (!canTransition(candidate.status, "Approved")) return json({ error: "invalid_status_transition" }, 409);
-  if (candidate.risk === "Sensitive" || candidate.risk === "Blocked") return json({ error: "unsafe_content" }, 422);
-  const slot = body?.mode === "manual" ? requestedSchedule(body.scheduledAtUtc) : await nextFreeSlot(env);
-  if (!slot) return json({ error: "invalid_schedule_or_no_free_slot" }, 400);
-  if (!await availableDailyCapacity(env, slot, id)) return json({ error: "daily_post_limit_four" }, 409);
-  const now = new Date().toISOString();
-  const [dayStart, dayEnd] = kstDayRange(slot);
-  const updated = await env.DB.prepare(
-    `UPDATE candidates SET status = 'Approved', scheduled_at_utc = ?, updated_at_utc = ?
-     WHERE id = ? AND status = ? AND deleted_at_utc IS NULL
-       AND NOT EXISTS(SELECT 1 FROM candidates WHERE id != ? AND status = 'Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc = ?)
-       AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ?)
-       AND (SELECT COUNT(*) FROM candidates booked WHERE booked.id != ?
-         AND booked.deleted_at_utc IS NULL AND booked.status IN ('Approved','Published')
-         AND booked.scheduled_at_utc >= ? AND booked.scheduled_at_utc < ?
-         AND (booked.last_publish_result IS NULL OR booked.last_publish_result != 'DRY_RUN')) < ?`,
-  ).bind(slot, now, id, candidate.status, id, slot, `publish:threads:${id}`, id, dayStart, dayEnd, MAX_DAILY_POSTS).run();
-  if (!(updated.meta.changes ?? 0)) return json({ error: "schedule_conflict_or_candidate_changed" }, 409);
-  await addHistory(env, id, candidate.status, "Approved");
-  return json({ ...candidate, status: "Approved", scheduledAtUtc: slot, updatedAtUtc: now });
-}
-
-async function rescheduleCandidate(id: string, request: Request, env: Env): Promise<Response> {
+  if (candidate.risk === "Sensitive" || candidate.risk === "Blocked") return json({ error: "sensitive_candidate_cannot_be_approved" }, 422);
+  if (candidate.needsReview || !validateThreadsText(candidate.content).valid) return json({ error: "candidate_requires_length_review", limit: THREADS_TEXT_LIMIT }, 422);
   const body = await readJson<{ scheduledAtUtc?: string }>(request);
-  const slot = requestedSchedule(body?.scheduledAtUtc);
-  if (!slot) return json({ error: "future_schedule_required" }, 400);
-  if (!await availableDailyCapacity(env, slot, id)) return json({ error: "daily_post_limit_four" }, 409);
-  const [dayStart, dayEnd] = kstDayRange(slot);
-  const changed = await env.DB.prepare(
-    `UPDATE candidates SET scheduled_at_utc = ?, updated_at_utc = ?
-     WHERE id = ? AND status = 'Approved' AND deleted_at_utc IS NULL
-       AND NOT EXISTS(SELECT 1 FROM candidates WHERE id != ? AND status = 'Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc = ?)
-       AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ?)
-       AND (SELECT COUNT(*) FROM candidates booked WHERE booked.id != ?
-         AND booked.deleted_at_utc IS NULL AND booked.status IN ('Approved','Published')
-         AND booked.scheduled_at_utc >= ? AND booked.scheduled_at_utc < ?
-         AND (booked.last_publish_result IS NULL OR booked.last_publish_result != 'DRY_RUN')) < ?`,
-  ).bind(slot, new Date().toISOString(), id, id, slot, `publish:threads:${id}`, id, dayStart, dayEnd, MAX_DAILY_POSTS).run();
-  if (!(changed.meta.changes ?? 0)) return json({ error: "schedule_conflict_or_candidate_changed" }, 409);
-  await addHistory(env, id, "Approved", "Rescheduled");
-  return json({ scheduledAtUtc: slot });
+  try {
+    const slot = body?.scheduledAtUtc ? validateManualSchedule(body.scheduledAtUtc) : await reserveNextSlot(id, env);
+    if (body?.scheduledAtUtc && !(await reserveSlot(id, slot, "Manual", env))) return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409);
+    const now = new Date().toISOString();
+    const result = await env.DB.prepare(`UPDATE candidates SET status='Approved',scheduled_at_utc=?,schedule_type=?,publication_state='Idle',
+      version=version+1,updated_at_utc=? WHERE id=? AND status IN ('Pending','Failed') AND deleted_at_utc IS NULL`)
+      .bind(slot, body?.scheduledAtUtc ? "Manual" : "Auto", now, id).run();
+    if ((result.meta.changes ?? 0) !== 1) { await releaseReservation(id, env); return json({ error: "concurrent_update" }, 409); }
+    await recordCandidateEvent(env, id, "APPROVED", { scheduledAtUtc: slot, scheduleType: body?.scheduledAtUtc ? "Manual" : "Auto" });
+    await recordApproval(env, id, candidate.status, "Approved");
+    return json(await getCandidate(id, env));
+  } catch (error) { return json({ error: safeError(error) }, 400); }
 }
 
-async function deleteCandidate(id: string, env: Env): Promise<Response> {
-  const existing = await getCandidate(id, env);
-  if (!existing || existing.status === "Published") return json({ error: "not_found_or_published" }, 409);
-  const updated = await env.DB.prepare(
-    "UPDATE candidates SET deleted_at_utc = ?, updated_at_utc = ? WHERE id = ? AND deleted_at_utc IS NULL AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ?)",
-  ).bind(new Date().toISOString(), new Date().toISOString(), id, `publish:threads:${id}`).run();
-  if (!(updated.meta.changes ?? 0)) return json({ error: "candidate_changed_or_publishing" }, 409);
-  await addHistory(env, id, existing.status, "Deleted");
-  return json({ deleted: true });
-}
-
-async function restoreCandidate(id: string, env: Env): Promise<Response> {
+async function cancelApproval(id: string, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (!canTransition(candidate.status, "Pending") || candidate.publicationState === "Publishing") return json({ error: "cannot_cancel_approval" }, 409);
   const now = new Date().toISOString();
-  const updated = await env.DB.prepare(
-    "UPDATE candidates SET deleted_at_utc = NULL, status = 'Pending', updated_at_utc = ? WHERE id = ? AND deleted_at_utc IS NOT NULL",
-  ).bind(now, id).run();
-  if (!(updated.meta.changes ?? 0)) return json({ error: "not_found" }, 404);
-  await addHistory(env, id, "Deleted", "Pending");
-  return json({ restored: true, status: "Pending" });
+  const result = await env.DB.prepare("UPDATE candidates SET status='Pending',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND publication_state<>'Publishing'").bind(now, id).run();
+  if ((result.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  await releaseReservation(id, env); await recordApproval(env, id, "Approved", "Pending");
+  await recordCandidateEvent(env, id, "APPROVAL_CANCELLED", { scheduledAtUtc: candidate.scheduledAtUtc });
+  return json(await getCandidate(id, env));
+}
+
+async function rejectCandidate(id: string, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (!canTransition(candidate.status, "Rejected")) return json({ error: "invalid_status_transition" }, 409);
+  const now = new Date().toISOString();
+  await env.DB.prepare("UPDATE candidates SET status='Rejected',version=version+1,updated_at_utc=? WHERE id=? AND status='Pending'").bind(now, id).run();
+  await releaseReservation(id, env); await recordApproval(env, id, candidate.status, "Rejected");
+  await recordCandidateEvent(env, id, "REJECTED", null); return json(await getCandidate(id, env));
 }
 
 async function editCandidate(id: string, request: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ content: string; approve?: boolean }>(request);
-  const existing = await getCandidate(id, env);
-  if (!existing) return json({ error: "not_found" }, 404);
-  if (existing.status === "Published" || existing.status === "Rejected") {
-    return json({ error: "final_candidate_cannot_be_edited" }, 409);
-  }
-  if (!body?.content?.trim() || body.content.length > 500) return json({ error: "content_required_or_too_long" }, 400);
-  const cleaned = sanitize(body.content);
-  if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") {
-    return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
-  }
+  const body = await readJson<{ title?: string; content: string; approve?: boolean }>(request);
+  const existing = await getCandidate(id, env); if (!existing) return json({ error: "not_found" }, 404);
+  if (existing.status === "Published" || existing.deletedAtUtc) return json({ error: "final_candidate_cannot_be_edited" }, 409);
+  const cleaned = sanitize(body?.content || ""); const check = validateThreadsText(cleaned.sanitizedContent);
+  if (!check.valid) return json({ error: check.error, length: check.length }, 422);
+  if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
+  const title = sanitize(body?.title || existing.title).sanitizedContent.slice(0, 160); const now = new Date().toISOString();
+  await saveCandidateVersion(existing, "BEFORE_EDIT", env);
+  await env.DB.prepare("UPDATE candidates SET title=?,topic=?,content=?,status='Pending',risk=?,privacy_score=?,publication_state='Idle',needs_review=0,version=version+1,updated_at_utc=? WHERE id=?")
+    .bind(title, title, cleaned.sanitizedContent, cleaned.risk, cleaned.privacyScore, now, id).run();
+  await releaseReservation(id, env); await recordCandidateEvent(env, id, "EDITED", { previousStatus: existing.status });
+  if (body?.approve) return approveCandidate(id, jsonRequest(request, {}), env);
+  return json(await getCandidate(id, env));
+}
 
-  const status: CandidateStatus = "Pending";
+async function changeSchedule(id: string, request: Request, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (candidate.status !== "Approved" || candidate.publicationState === "Publishing") return json({ error: "candidate_not_schedulable" }, 409);
+  const body = await readJson<{ scheduledAtUtc: string }>(request); let slot: string;
+  try { slot = validateManualSchedule(body?.scheduledAtUtc || ""); } catch (error) { return json({ error: safeError(error) }, 400); }
+  const conflict = await env.DB.prepare("SELECT candidate_id FROM schedule_reservations WHERE slot_utc=? AND candidate_id<>?").bind(slot, id).first<{ candidate_id: string }>();
+  if (conflict) return json({ error: "schedule_conflict", candidateId: conflict.candidate_id, scheduledAtUtc: slot }, 409);
+  await releaseReservation(id, env);
+  if (!(await reserveSlot(id, slot, "Manual", env))) return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409);
+  await env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,schedule_type='Manual',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved'")
+    .bind(slot, new Date().toISOString(), id).run();
+  await recordCandidateEvent(env, id, "SCHEDULE_CHANGED", { from: candidate.scheduledAtUtc, to: slot });
+  return json(await getCandidate(id, env));
+}
+
+async function cancelSchedule(id: string, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (candidate.status !== "Approved" || candidate.publicationState === "Publishing") return json({ error: "cannot_cancel_schedule" }, 409);
+  return cancelApproval(id, env);
+}
+
+async function softDeleteCandidate(id: string, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env, true); if (!candidate) return json({ error: "not_found" }, 404);
+  if (candidate.deletedAtUtc) return json(candidate);
+  if (candidate.publicationState === "Publishing") return json({ error: "publishing_candidate_cannot_be_deleted" }, 409);
   const now = new Date().toISOString();
-  await env.DB.prepare("INSERT INTO content_versions (id,candidate_id,content,action,created_at_utc) VALUES (?,?,?,?,?)")
-    .bind(crypto.randomUUID(), id, existing.content, "BEFORE_EDIT", now).run();
-  const updated = await env.DB.prepare(
-    `UPDATE candidates SET content = ?, status = ?, risk = ?, privacy_score = ?, updated_at_utc = ?
-     WHERE id = ? AND deleted_at_utc IS NULL AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ?)`,
-  )
-    .bind(cleaned.sanitizedContent, status, cleaned.risk, cleaned.privacyScore, now, id, `publish:threads:${id}`)
-    .run();
-  if (!(updated.meta.changes ?? 0)) return json({ error: "candidate_changed_or_publishing" }, 409);
-  if (existing.status === "Approved") await addHistory(env, id, existing.status, "Pending");
-  if (body.approve) return approveCandidate(id, new Request("https://internal/approve", { method: "POST", body: "{}" }), env);
-  return json({ ...existing, content: cleaned.sanitizedContent, status, risk: cleaned.risk, privacyScore: cleaned.privacyScore, updatedAtUtc: now });
+  await env.DB.prepare("UPDATE candidates SET deleted_at_utc=?,deleted_previous_status=status,version=version+1,updated_at_utc=? WHERE id=? AND deleted_at_utc IS NULL").bind(now, now, id).run();
+  await releaseReservation(id, env); await recordCandidateEvent(env, id, "DELETED", { previousStatus: candidate.status });
+  return json(await getCandidate(id, env, true));
+}
+
+async function restoreCandidate(id: string, env: Env): Promise<Response> {
+  const candidate = await getCandidate(id, env, true); if (!candidate) return json({ error: "not_found" }, 404);
+  if (!candidate.deletedAtUtc) return json(candidate);
+  const restoreStatus = candidate.status === "Published" ? "Published" : "Pending"; const now = new Date().toISOString();
+  await env.DB.prepare("UPDATE candidates SET deleted_at_utc=NULL,deleted_previous_status=NULL,status=?,publication_state=CASE WHEN ?='Published' THEN publication_state ELSE 'Idle' END,version=version+1,updated_at_utc=? WHERE id=?")
+    .bind(restoreStatus, restoreStatus, now, id).run();
+  await recordCandidateEvent(env, id, "RESTORED", { status: restoreStatus }); return json(await getCandidate(id, env));
+}
+
+async function bulkCandidates(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ ids: string[]; action: string; scheduledAtUtc?: string }>(request);
+  const ids = [...new Set(body?.ids ?? [])].slice(0, 50); if (!ids.length) return json({ error: "candidate_ids_required" }, 400);
+  const results: Array<{ id: string; ok: boolean; status: number }> = [];
+  for (const id of ids) {
+    const synthetic = jsonRequest(request, { scheduledAtUtc: body?.scheduledAtUtc }); let response: Response;
+    if (body?.action === "approve") response = await approveCandidate(id, synthetic, env);
+    else if (body?.action === "reject") response = await rejectCandidate(id, env);
+    else if (body?.action === "delete") response = await softDeleteCandidate(id, env);
+    else if (body?.action === "schedule") response = await changeSchedule(id, synthetic, env);
+    else return json({ error: "invalid_bulk_action" }, 400);
+    results.push({ id, ok: response.ok, status: response.status });
+  }
+  return json({ results, succeeded: results.filter((item) => item.ok).length, failed: results.filter((item) => !item.ok).length });
 }
 
 async function mergePreview(request: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ candidateIds: string[]; style?: string }>(request);
-  const ids = [...new Set(body?.candidateIds ?? [])];
-  if (ids.length < 2 || ids.length > 4) return json({ error: "select_between_2_and_4_candidates" }, 400);
-  const sources = await loadCandidates(ids, env);
-  if (sources.length !== ids.length) return json({ error: "candidate_not_found" }, 404);
-  if (sources.some((source) => source.status !== "Pending")) return json({ error: "only_pending_candidates_can_merge" }, 409);
-
-  const content = await compose(
-    env,
-    sources.map((source) => source.content),
-    "MERGE",
-    body?.style ?? "natural",
-    true,
-  );
-  const now = new Date().toISOString();
-  const candidate: Candidate = {
-    id: crypto.randomUUID(),
-    topic: [...new Set(sources.map((source) => source.topic))].join(" + "),
-    content,
-    scheduledAtUtc: sources.map((source) => source.scheduledAtUtc).sort()[0] ?? now,
-    status: "Draft",
-    risk: maxRisk(sources.map((source) => source.risk)),
-    contentScore: Math.max(...sources.map((source) => source.contentScore)),
-    privacyScore: Math.max(...sources.map((source) => source.privacyScore)),
-    sourceActivityIds: [...new Set(sources.flatMap((source) => source.sourceActivityIds))],
-    generationType: "Merged",
-    parentCandidateIds: sources.map((source) => source.id),
-    createdAtUtc: now,
-    updatedAtUtc: now,
-    promptOption: body?.style ?? "natural",
-    lastPublishResult: null,
-    correlationId: sources[0]?.correlationId ?? crypto.randomUUID(),
-  };
-  return json(candidate);
+  const body = await readJson<{ candidateIds: string[]; style?: string }>(request); const ids = [...new Set(body?.candidateIds ?? [])];
+  if (ids.length < 2 || ids.length > 6) return json({ error: "select_between_2_and_6_candidates" }, 400);
+  const sources = await loadCandidates(ids, env); if (sources.length !== ids.length) return json({ error: "candidate_not_found" }, 404);
+  const relatedness = topicRelatedness(sources.map((source) => `${source.title} ${source.content}`));
+  const content = await compose(env, sources.map((source) => source.content), "MERGE", body?.style ?? "natural"); const now = new Date().toISOString();
+  return json({ candidate: { id: crypto.randomUUID(), topic: "합친 게시글", title: "합친 게시글", content,
+    scheduledAtUtc: sources.map((source) => source.scheduledAtUtc).sort()[0] ?? now, status: "Draft", risk: maxRisk(sources.map((source) => source.risk)),
+    contentScore: Math.max(...sources.map((source) => source.contentScore)), privacyScore: Math.max(...sources.map((source) => source.privacyScore)),
+    sourceActivityIds: [...new Set(sources.flatMap((source) => source.sourceActivityIds))], generationType: "Merged",
+    parentCandidateIds: sources.map((source) => source.id), createdAtUtc: now, updatedAtUtc: now, promptOption: body?.style ?? "natural",
+    lastPublishResult: null, correlationId: sources[0]?.correlationId ?? crypto.randomUUID() },
+    sources: sources.map((source) => ({ id: source.id, title: source.title })),
+    warning: relatedness < .08 ? "선택한 글의 공통 주제가 약합니다. 별도 게시가 더 자연스러울 수 있습니다." : null });
 }
 
 async function saveMerge(request: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ candidate: Candidate }>(request);
+  const body = await readJson<{ candidate: Candidate & { title?: string }; sourceDisposition?: "keep" | "archive" | "exclude" }>(request);
   const candidate = body?.candidate;
-  if (!candidate || candidate.generationType !== "Merged" || candidate.parentCandidateIds.length < 2 || candidate.parentCandidateIds.length > 4) {
-    return json({ error: "invalid_merge_candidate" }, 400);
+  if (!candidate || candidate.generationType !== "Merged" || candidate.parentCandidateIds.length < 2 || candidate.parentCandidateIds.length > 6) return json({ error: "invalid_merge_candidate" }, 400);
+  const cleaned = sanitize(candidate.content); const check = validateThreadsText(cleaned.sanitizedContent);
+  if (!check.valid) return json({ error: check.error, length: check.length }, 422);
+  if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
+  const now = new Date().toISOString(); const title = sanitize(candidate.title || candidate.topic).sanitizedContent.slice(0, 160);
+  const saved: UiCandidate = { ...candidate, topic: title, title, content: cleaned.sanitizedContent, rawContent: null, sourceType: "Merged",
+    contentType: "Learning", contentInputId: null, scheduleType: "Auto", deletedAtUtc: null, archivedAtUtc: null,
+    publicationState: "Idle", externalPostId: null, publishedAtUtc: null, version: 1, status: "Pending", risk: cleaned.risk,
+    privacyScore: cleaned.privacyScore, createdAtUtc: now, updatedAtUtc: now };
+  await upsertCandidate(saved, env); await recordCandidateEvent(env, saved.id, "MERGED", { parentCandidateIds: saved.parentCandidateIds, sourceDisposition: body.sourceDisposition || "keep" });
+  if (body.sourceDisposition === "archive" || body.sourceDisposition === "exclude") {
+    const statements = saved.parentCandidateIds.map((sourceId) => env.DB.prepare("UPDATE candidates SET archived_at_utc=?,updated_at_utc=? WHERE id=? AND status='Pending'").bind(now, now, sourceId));
+    if (statements.length) await env.DB.batch(statements);
   }
-  if (candidate.content.length > 500) return json({ error: "content_too_long" }, 400);
-  const parents = await loadCandidates([...new Set(candidate.parentCandidateIds)], env);
-  if (parents.length !== candidate.parentCandidateIds.length || parents.some((item) => item.status !== "Pending")) return json({ error: "invalid_merge_parents" }, 409);
-  const cleaned = sanitize(candidate.content);
-  if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") {
-    return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
-  }
-  const saved: Candidate = {
-    ...candidate,
-    id: crypto.randomUUID(),
-    topic: parents.map((item) => item.topic).join(" + ").slice(0, 150),
-    content: cleaned.sanitizedContent,
-    status: "Pending",
-    risk: cleaned.risk,
-    privacyScore: cleaned.privacyScore,
-    sourceActivityIds: [...new Set(parents.flatMap((item) => item.sourceActivityIds))],
-    parentCandidateIds: parents.map((item) => item.id),
-    scheduledAtUtc: new Date().toISOString(),
-    lastPublishResult: null,
-    createdAtUtc: new Date().toISOString(),
-    updatedAtUtc: new Date().toISOString(),
-  };
-  await upsertCandidate(saved, env);
   return json(saved, 201);
 }
 
 async function rewritePreview(id: string, request: Request, env: Env): Promise<Response> {
-  const source = await getCandidate(id, env);
-  if (!source) return json({ error: "not_found" }, 404);
-  if (source.status !== "Pending") return json({ error: "only_pending_candidates_can_rewrite" }, 409);
-  const body = await readJson<{ style?: string }>(request);
-  const now = new Date().toISOString();
-  return json({
-    ...source,
-    id: crypto.randomUUID(),
-    content: await compose(env, [source.content], "REWRITE", body?.style ?? "natural", true),
-    status: "Draft",
-    generationType: "Rewrite",
-    parentCandidateIds: [source.id],
-    promptOption: body?.style ?? "natural",
-    createdAtUtc: now,
-    updatedAtUtc: now,
-  } satisfies Candidate);
+  const source = await getCandidate(id, env); if (!source) return json({ error: "not_found" }, 404);
+  const body = await readJson<{ style?: string }>(request); const now = new Date().toISOString();
+  return json({ ...source, id: crypto.randomUUID(), content: await compose(env, [source.content], "REWRITE", body?.style ?? "natural"),
+    status: "Draft", generationType: "Rewrite", parentCandidateIds: [source.id], promptOption: body?.style ?? "natural", createdAtUtc: now, updatedAtUtc: now });
 }
 
+async function scheduleOverview(env: Env): Promise<Response> {
+  const now = new Date(); const end = new Date(now.getTime() + 8 * 86400000).toISOString();
+  const rows = await env.DB.prepare("SELECT * FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc<=? ORDER BY scheduled_at_utc").bind(end).all<CandidateRow>();
+  const occupied = new Set(rows.results.map((row) => row.scheduled_at_utc)); const slots: string[] = [];
+  for (let day = 0; day < 7; day++) for (const slot of await defaultSlots(env)) {
+    const value = resolveKstSlotUtc(new Date(now.getTime() + day * 86400000), slot);
+    if (Date.parse(value) > now.getTime() && !occupied.has(value)) slots.push(value);
+  }
+  return json({ timezone: "Asia/Seoul", items: rows.results.map(toCandidate), emptyDefaultSlots: slots,
+    delayNotice: "예약 시각 이후 다음 1분 Cron에서 처리되며 수 분 지연될 수 있습니다." });
+}
+
+async function publishHistory(url: URL, env: Env): Promise<Response> {
+  const page = positiveInt(url.searchParams.get("page"), 1); const pageSize = Math.min(PAGE_SIZE_MAX, positiveInt(url.searchParams.get("pageSize"), 20));
+  const total = await env.DB.prepare("SELECT COUNT(*) count FROM publication_attempts").first<{ count: number }>();
+  const rows = await env.DB.prepare(`SELECT p.*,COALESCE(c.title,c.topic) candidate_title,c.content FROM publication_attempts p
+    LEFT JOIN candidates c ON c.id=p.candidate_id ORDER BY p.started_at_utc DESC LIMIT ? OFFSET ?`).bind(pageSize, (page - 1) * pageSize).all();
+  return json({ items: rows.results, page, pageSize, total: total?.count ?? 0, totalPages: Math.ceil((total?.count ?? 0) / pageSize) });
+}
+
+async function listNotifications(url: URL, env: Env): Promise<Response> {
+  const rows = await env.DB.prepare(`SELECT * FROM notifications ${url.searchParams.get("unread") === "true" ? "WHERE read_at_utc IS NULL" : ""} ORDER BY created_at_utc DESC LIMIT 100`).all();
+  return json(rows.results);
+}
+async function markNotificationRead(id: string, env: Env): Promise<Response> {
+  await env.DB.prepare("UPDATE notifications SET read_at_utc=? WHERE id=?").bind(new Date().toISOString(), id).run(); return new Response(null, { status: 204 });
+}
+async function sourceStatuses(env: Env): Promise<Response> { return json((await env.DB.prepare("SELECT * FROM source_status ORDER BY source_type").all()).results); }
+async function getSettings(env: Env): Promise<Response> {
+  const rows = await env.DB.prepare("SELECT setting_key,setting_value FROM system_settings").all<{ setting_key: string; setting_value: string }>();
+  return json({ ...Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value])), effective_threads_limit: THREADS_TEXT_LIMIT });
+}
+async function updateSettings(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<Record<string, unknown>>(request);
+  if (!body) return json({ error: "invalid_settings" }, 400);
+  const allowed: Record<string, string> = {};
+  if (typeof body.writingStyle === "string") allowed.writing_style = sanitize(body.writingStyle).sanitizedContent.slice(0, 500);
+  for (const [requestKey, settingKey, minimum, maximum] of [
+    ["dailyAiLimit", "daily_ai_limit", 1, 100], ["batchAiLimit", "batch_ai_limit", 1, 20], ["productContentLimit", "product_content_limit", 1, 800],
+  ] as const) {
+    if (body[requestKey] !== undefined) {
+      const value = Number(body[requestKey]);
+      if (!Number.isInteger(value) || value < minimum || value > maximum) return json({ error: `invalid_${settingKey}` }, 400);
+      allowed[settingKey] = String(value);
+    }
+  }
+  if (Array.isArray(body.defaultSlotsKst)) {
+    const slots = body.defaultSlotsKst.filter((value): value is string => typeof value === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value));
+    if (!slots.length || slots.length !== body.defaultSlotsKst.length) return json({ error: "invalid_default_slots" }, 400);
+    allowed.default_slots_kst = JSON.stringify([...new Set(slots)].sort());
+  }
+  if (typeof body.autoSchedule === "boolean") allowed.auto_schedule = String(body.autoSchedule);
+  if (!Object.keys(allowed).length) return json({ error: "no_supported_settings" }, 400);
+  const now = new Date().toISOString();
+  await env.DB.batch(Object.entries(allowed).map(([key, value]) => env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,?,?)
+    ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`).bind(key, value, now)));
+  return getSettings(env);
+}
+
+async function listPrompts(env: Env): Promise<Response> {
+  const rows = await env.DB.prepare("SELECT id,prompt_key,version,content,status,created_at_utc,updated_at_utc,activated_at_utc FROM prompt_configs ORDER BY prompt_key,version DESC").all();
+  return json({ items: rows.results, fixedGuardrail: "개인정보·Secret·회사 내부정보 제거, 원문에 없는 사실·수치·성과 생성 금지, 플랫폼 길이 제한 강제" });
+}
+
+async function savePromptDraft(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ promptKey: string; content: string }>(request);
+  if (!body || !["THREADS_WRITE", "THREADS_REWRITE", "THREADS_MERGE"].includes(body.promptKey) || !body.content?.trim()) return json({ error: "invalid_prompt" }, 400);
+  const content = sanitize(body.content).sanitizedContent.trim();
+  if (content.length < 40 || content.length > 6000) return json({ error: "prompt_length_invalid" }, 422);
+  const current = await env.DB.prepare("SELECT COALESCE(MAX(version),0) version FROM prompt_configs WHERE prompt_key=?").bind(body.promptKey).first<{ version: number }>();
+  const version = Number(current?.version ?? 0) + 1; const now = new Date().toISOString();
+  await env.DB.prepare("INSERT INTO prompt_configs(id,prompt_key,version,content,status,created_at_utc,updated_at_utc) VALUES(?,?,?,?, 'Draft',?,?)")
+    .bind(crypto.randomUUID(), body.promptKey, version, content, now, now).run();
+  return json({ promptKey: body.promptKey, version, content, status: "Draft" }, 201);
+}
+
+async function promptActionRoute(promptKey: string, version: number, action: string, request: Request, env: Env): Promise<Response> {
+  const prompt = await env.DB.prepare("SELECT * FROM prompt_configs WHERE prompt_key=? AND version=?").bind(promptKey, version).first<{ content: string; status: string }>();
+  if (!prompt) return json({ error: "prompt_not_found" }, 404);
+  if (action === "activate") {
+    const tested = await env.DB.prepare("SELECT id FROM prompt_test_runs WHERE prompt_key=? AND prompt_version=? LIMIT 1").bind(promptKey, version).first();
+    if (!tested) return json({ error: "prompt_test_required" }, 409);
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE prompt_configs SET status='Archived',updated_at_utc=? WHERE prompt_key=? AND status='Active'").bind(now, promptKey),
+      env.DB.prepare("UPDATE prompt_configs SET status='Active',activated_at_utc=?,updated_at_utc=? WHERE prompt_key=? AND version=?").bind(now, now, promptKey, version),
+    ]);
+    return json({ promptKey, version, status: "Active" });
+  }
+  const body = await readJson<{ inboxId: string }>(request);
+  const input = body?.inboxId ? await getContentInput(body.inboxId, env) : null;
+  if (!input || input.deleted_at_utc) return json({ error: "inbox_item_required" }, 400);
+  const preflight = preflightContent(input.raw_content, await blockedTerms(env));
+  if (!preflight.allowed) return json({ error: "preflight_blocked", reasons: preflight.reasons }, 422);
+  const usage = await aiUsageToday(env); const limits = await aiLimits(env);
+  if (usage.total + 2 > limits.daily) return json({ error: "daily_ai_limit_exceeded", requiredCalls: 2, currentUsage: usage.total, dailyLimit: limits.daily }, 429);
+  const active = await loadPrompt(env, promptKey);
+  const current = await runPromptText(env, input, active, promptKey === "THREADS_REWRITE" ? "REWRITE_TEST_CURRENT" : "PROMPT_TEST_CURRENT");
+  const draft = await runPromptText(env, input, { key: promptKey, version, content: prompt.content }, promptKey === "THREADS_REWRITE" ? "REWRITE_TEST_DRAFT" : "PROMPT_TEST_DRAFT");
+  const id = crypto.randomUUID();
+  await env.DB.prepare("INSERT INTO prompt_test_runs(id,prompt_key,prompt_version,inbox_id,current_result,draft_result,created_at_utc) VALUES(?,?,?,?,?,?,?)")
+    .bind(id, promptKey, version, input.id, current, draft, new Date().toISOString()).run();
+  return json({ id, current: { version: active.version, result: current }, draft: { version, result: draft }, candidateCreated: false });
+}
 async function savePushSubscription(request: Request, env: Env): Promise<Response> {
   const body = await readJson<{ endpoint: string; keys: { p256dh: string; auth: string } }>(request);
-  if (!body?.endpoint?.startsWith("https://") || !body.keys?.p256dh || !body.keys?.auth) {
-    return json({ error: "invalid_subscription" }, 400);
-  }
+  if (!body?.endpoint?.startsWith("https://") || !body.keys?.p256dh || !body.keys?.auth) return json({ error: "invalid_subscription" }, 400);
   const id = await sha256(body.endpoint);
-  await env.DB.prepare(
-    `INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, created_at_utc)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET endpoint = excluded.endpoint, p256dh = excluded.p256dh, auth = excluded.auth`,
-  )
-    .bind(id, body.endpoint, body.keys.p256dh, body.keys.auth, new Date().toISOString())
-    .run();
-  return new Response(null, { status: 204 });
+  await env.DB.prepare(`INSERT INTO push_subscriptions(id,endpoint,p256dh,auth,created_at_utc) VALUES(?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET endpoint=excluded.endpoint,p256dh=excluded.p256dh,auth=excluded.auth`)
+    .bind(id, body.endpoint, body.keys.p256dh, body.keys.auth, new Date().toISOString()).run(); return new Response(null, { status: 204 });
 }
 
 async function curate(env: Env, context: ExecutionContext): Promise<number> {
-  const rows = await env.DB.prepare(
-    "SELECT id, title, content, category, correlation_id FROM activities WHERE processed = 0 AND deleted_at_utc IS NULL ORDER BY created_at_utc LIMIT 200",
-  ).all<ActivityRow>();
-  if (rows.results.length === 0) return 0;
-
+  const rows = await env.DB.prepare("SELECT id,title,content,category,correlation_id FROM activities WHERE processed=0 ORDER BY created_at_utc LIMIT 200").all<ActivityRow>();
+  if (!rows.results.length) return 0;
   const groups = new Map<string, ActivityRow[]>();
-  for (const activity of rows.results) {
-    const key = activity.category || "Learning";
-    groups.set(key, [...(groups.get(key) ?? []), activity]);
-  }
-  const selected = [...groups.entries()].sort((left, right) => right[1].length - left[1].length).slice(0, MAX_DAILY_POSTS);
-  let created = 0;
-  const processed: string[] = [];
-  for (let index = 0; index < selected.length; index++) {
-    const [topic, activities] = selected[index] as [string, ActivityRow[]];
+  for (const activity of rows.results) groups.set(activity.category || "Learning", [...(groups.get(activity.category || "Learning") ?? []), activity]);
+  const selected = [...groups.entries()].sort((left, right) => right[1].length - left[1].length).slice(0, MAX_DAILY_POSTS); let created = 0;
+  for (const [topic, activities] of selected) {
     const cleaned = activities.map((activity) => sanitize(`${activity.title}\n${activity.content}`));
     if (cleaned.some((item) => item.risk === "Sensitive" || item.risk === "Blocked")) continue;
-    const now = new Date();
-    let generated: string;
-    try {
-      generated = await compose(env, cleaned.map((item) => item.sanitizedContent), "POST_GENERATION", "natural", true);
-    } catch (error) {
-      await recordEvent(env, "JOB_FAILED", { job: "curate_ai", topic, error: safeError(error) });
-      continue;
-    }
-    const resultCheck = sanitize(generated);
-    if (resultCheck.risk === "Sensitive" || resultCheck.risk === "Blocked") continue;
-    const candidate: Candidate = {
-      id: crypto.randomUUID(),
-      topic,
-      content: resultCheck.sanitizedContent,
-      scheduledAtUtc: now.toISOString(), // Pending has no actual reservation until approval.
-      status: "Pending",
-      risk: maxRisk(cleaned.map((item) => item.risk)),
-      contentScore: 70,
-      privacyScore: Math.max(...cleaned.map((item) => item.privacyScore)),
-      sourceActivityIds: activities.map((activity) => activity.id),
-      generationType: "Original",
-      parentCandidateIds: [],
-      createdAtUtc: now.toISOString(),
-      updatedAtUtc: now.toISOString(),
-      promptOption: null,
-      lastPublishResult: null,
-      correlationId: activities[0]?.correlation_id ?? crypto.randomUUID(),
-    };
-    await upsertCandidate(candidate, env);
-    processed.push(...activities.map((activity) => activity.id));
-    created++;
+    const now = new Date(); const content = await compose(env, cleaned.map((item) => item.sanitizedContent), "POST_GENERATION");
+    const candidate: UiCandidate = { id: crypto.randomUUID(), topic, title: topic, content,
+      rawContent: cleaned.map((item) => item.sanitizedContent).join("\n\n"), sourceType: "Collector", contentType: "Learning", contentInputId: null,
+      scheduledAtUtc: nextAvailableKstSlot(now, new Set()), scheduleType: "Auto", status: "Pending",
+      risk: maxRisk(cleaned.map((item) => item.risk)), contentScore: 70, privacyScore: Math.max(...cleaned.map((item) => item.privacyScore)),
+      sourceActivityIds: activities.map((activity) => activity.id), generationType: "Original", parentCandidateIds: [], createdAtUtc: now.toISOString(),
+      updatedAtUtc: now.toISOString(), promptOption: null, lastPublishResult: null, correlationId: activities[0]?.correlation_id ?? crypto.randomUUID(),
+      deletedAtUtc: null, archivedAtUtc: null, publicationState: "Idle", externalPostId: null, publishedAtUtc: null, version: 1 };
+    await upsertCandidate(candidate, env); created++;
   }
-
-  const statements = processed.map((id) => env.DB.prepare("UPDATE activities SET processed = 1 WHERE id = ?").bind(id));
-  if (statements.length > 0) await env.DB.batch(statements);
-  if (created > 0) context.waitUntil(notify(env, `candidate-${kstDate(new Date())}`, "게시 후보가 준비됐습니다", `오늘 확인할 글 ${created}개가 있습니다.`, "/#today"));
+  const statements = rows.results.map((activity) => env.DB.prepare("UPDATE activities SET processed=1,processing_status='Processed' WHERE id=?").bind(activity.id));
+  if (statements.length) await env.DB.batch(statements);
+  if (created) context.waitUntil(notify(env, `candidate-${kstDate(new Date())}`, "게시 후보가 준비됐습니다", `오늘 확인할 글 ${created}개가 있습니다.`, "/#candidates", null, "CANDIDATES_READY", "info"));
   return created;
 }
 
-async function publishDue(env: Env, context: ExecutionContext, onlyId?: string): Promise<number> {
-  const rows = await env.DB.prepare(
-    `SELECT * FROM candidates WHERE status = 'Approved' AND risk IN ('Safe', 'Review') AND deleted_at_utc IS NULL
-     AND scheduled_at_utc <= ?
-     AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ('publish:threads:' || candidates.id))
-     ${onlyId ? "AND id = ?" : ""}
-     ORDER BY scheduled_at_utc LIMIT ${onlyId ? 1 : 4}`,
-  )
-    .bind(...(onlyId ? [new Date().toISOString(), onlyId] : [new Date().toISOString()]))
-    .all<CandidateRow>();
-  let published = 0;
-  for (const row of rows.results) {
-    const candidate = toCandidate(row);
-    if (!isPublishEligible(candidate)) continue;
-    const mode = publishMode(env);
-    if (mode !== "LIVE") {
-      // Dry runs are observations, not publishes. Never advance state or claim the durable lock.
-      await env.DB.prepare(
-        "INSERT OR IGNORE INTO system_events (id, event_type, created_at_utc, details) VALUES (?, 'DRY_RUN', ?, ?)",
-      ).bind(`dryrun:${candidate.id}:${candidate.scheduledAtUtc}`, new Date().toISOString(), JSON.stringify({ candidateId: candidate.id })).run();
-      continue;
-    }
-
-    const day = kstDate(new Date());
-    const start = new Date(`${day}T00:00:00+09:00`).toISOString();
-    const end = new Date(new Date(`${day}T00:00:00+09:00`).getTime() + 86400000).toISOString();
-    const count = await env.DB.prepare(
-      `SELECT COUNT(*) AS count FROM candidates WHERE status = 'Published'
-         AND updated_at_utc >= ? AND updated_at_utc < ? AND (last_publish_result IS NULL OR last_publish_result != 'DRY_RUN')`,
-    ).bind(start, end).first<{count:number}>();
-    if ((count?.count ?? 0) >= MAX_DAILY_POSTS) break;
-
-    const lockId = `publish:threads:${candidate.id}`;
-    const lock = await env.DB.prepare(
-      `INSERT OR IGNORE INTO system_events (id, event_type, created_at_utc)
-       SELECT ?, 'PUBLISH_LOCK', ? WHERE EXISTS
-         (SELECT 1 FROM candidates WHERE id = ? AND status = 'Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc <= ?)`,
-    )
-      .bind(lockId, new Date().toISOString(), candidate.id, new Date().toISOString())
-      .run();
-    if ((lock.meta.changes ?? 0) === 0) continue;
-
-    try {
-      // Do not retry an uncertain HTTP publish: it may already exist on Threads.
-      const result = await publishThreads(candidate.content, env);
-      const update = await env.DB.prepare(
-        `UPDATE candidates SET status = 'Published', last_publish_result = ?, updated_at_utc = ?
-         WHERE id = ? AND status = 'Approved' AND deleted_at_utc IS NULL`,
-      )
-        .bind(result, new Date().toISOString(), candidate.id)
-        .run();
-      if (!(update.meta.changes ?? 0)) {
-        await recordEvent(env, "PUBLISH_UNKNOWN", { candidateId: candidate.id, cause: "external_published_database_write_failed" });
-        throw new Error("External publish succeeded, but candidate status update did not complete");
-      }
-      context.waitUntil(notify(env, `published-${candidate.id}`, "Threads 게시 완료", candidate.topic, "/#history"));
-      published++;
-      break; // At most one real post per cron tick; overdue jobs catch up gradually.
-    } catch (error) {
-      const detail = publicationFailure(error);
-      // Preserve lock for ambiguous outcomes. Never automatically duplicate a possibly published post.
-      const knownFailure = error instanceof HttpStatusError && [400, 401, 403, 404, 422].includes(error.status);
-      if (knownFailure) await env.DB.prepare("DELETE FROM system_events WHERE id = ?").bind(lockId).run();
-      await env.DB.prepare(
-        "UPDATE candidates SET status = 'Failed', last_publish_result = ?, updated_at_utc = ? WHERE id = ? AND status = 'Approved'",
-      ).bind(detail, new Date().toISOString(), candidate.id).run();
-      await recordEvent(env, knownFailure ? "PUBLISH_FAILED" : "PUBLISH_UNKNOWN", { candidateId: candidate.id, topic: candidate.topic, reason: detail, knownFailure });
-      context.waitUntil(notify(env, `failed-${candidate.id}-${Date.now()}`, "Threads 게시 실패", `${candidate.topic}: ${detail}`, "/#history"));
-    }
-  }
-  return published;
-}
-
 async function publishNow(id: string, request: Request, env: Env, context: ExecutionContext): Promise<Response> {
-  const body = await readJson<{ confirm?: boolean }>(request);
-  if (body?.confirm !== true) return json({ error: "explicit_confirmation_required" }, 400);
-  if (publishMode(env) !== "LIVE") return json({ error: "live_mode_required" }, 409);
-  const candidate = await getCandidate(id, env);
-  if (!candidate || !["Pending", "Approved"].includes(candidate.status)) return json({ error: "candidate_not_publishable" }, 409);
-  if (candidate.risk !== "Safe" && candidate.risk !== "Review") return json({ error: "unsafe_candidate" }, 422);
-  if (candidate.content.length > 500) return json({ error: "content_too_long" }, 422);
-  const now = new Date().toISOString();
-  if (!await availableDailyCapacity(env, now, id)) return json({ error: "daily_post_limit_four" }, 409);
-  const [dayStart, dayEnd] = kstDayRange(now);
-  const updated = await env.DB.prepare(
-    `UPDATE candidates SET status = 'Approved', scheduled_at_utc = ?, updated_at_utc = ?
-     WHERE id = ? AND status IN ('Pending','Approved') AND deleted_at_utc IS NULL
-     AND NOT EXISTS(SELECT 1 FROM system_events WHERE id = ?)
-     AND (SELECT COUNT(*) FROM candidates booked WHERE booked.id != ?
-       AND booked.deleted_at_utc IS NULL AND booked.status IN ('Approved','Published')
-       AND booked.scheduled_at_utc >= ? AND booked.scheduled_at_utc < ?
-       AND (booked.last_publish_result IS NULL OR booked.last_publish_result != 'DRY_RUN')) < ?`,
-  ).bind(now, now, id, `publish:threads:${id}`, id, dayStart, dayEnd, MAX_DAILY_POSTS).run();
-  if (!(updated.meta.changes ?? 0)) return json({ error: "candidate_changed_or_daily_limit_reached" }, 409);
-  if (candidate.status === "Pending") await addHistory(env, id, "Pending", "Approved");
-  const count = await publishDue(env, context, id);
-  const latest = await getCandidate(id, env);
-  return json({ published: count > 0, status: latest?.status ?? "Unknown", result: latest?.lastPublishResult ?? null });
-}
-
-async function compose(env: Env, source: string[], purpose: string, style = "natural", strict = false): Promise<string> {
-  const fallback = source.map((item) => item.trim()).filter(Boolean).join("\n\n").slice(0, 480);
-  const usageDate = kstDate(new Date());
-  const usage = await env.DB.prepare("SELECT COUNT(*) AS count FROM ai_usage WHERE usage_date = ?").bind(usageDate).first<{ count: number }>();
-  if ((usage?.count ?? 0) >= MAX_AI_CALLS_PER_DAY) {
-    if (strict) throw new Error("AI 일일 사용 제한에 도달했습니다. 원재료는 보관됐습니다.");
-    return fallback;
+  const body = await readJson<{ confirm?: boolean }>(request); if (!body?.confirm) return json({ error: "explicit_confirmation_required" }, 400);
+  let candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (candidate.status === "Pending") {
+    const approved = await approveCandidate(id, jsonRequest(request, {}), env); if (!approved.ok) return approved;
+    candidate = await getCandidate(id, env) as UiCandidate;
   }
-
-  try {
-    await env.DB.prepare(
-      "INSERT INTO ai_usage (id, usage_date, model, purpose, created_at_utc) VALUES (?, ?, ?, ?, ?)",
-    )
-      .bind(crypto.randomUUID(), usageDate, env.AI_MODEL, purpose, new Date().toISOString())
-      .run();
-    const prompt = [
-      purpose === "SPLIT"
-        ? "다음 근거에서 독립적인 기술 주제 2~4개를 골라 각각 500자 이하 한국어 Threads 글로 작성한다. 글과 글 사이에는 정확히 줄바꿈 ===POST=== 줄바꿈을 넣는다. 해당 구분 문자열 외의 설명은 쓰지 않는다."
-        : "다음 근거에만 기반해 한국어 Threads 글을 작성한다.",
-      "회사명, 서비스명, 내부 URL, DB/프로시저명, 사람 이름, 수치 성과를 만들거나 노출하지 않는다.",
-      "허위·과장·클릭베이트 없이 살짝 관심을 끄는 자연스러운 문체를 사용한다.",
-      purpose === "SPLIT" ? "각 글은 500자 이내이며 독립적으로 이해 가능해야 한다." : "500자 이내이며 결과만 출력한다.",
-      `작업=${purpose}, 스타일=${style}`,
-      ...source.map((item, index) => `[근거 ${index + 1}] ${item}`),
-    ].join("\n");
-    const output = await env.AI.run(env.AI_MODEL, {
-      messages: [{ role: "user", content: prompt }],
-      max_tokens: purpose === "SPLIT" ? 700 : 240,
-      temperature: 0.5,
-    });
-    const response = readAiText(output)?.trim();
-    if (!response) {
-      if (strict) throw new Error("AI 응답이 비어 있습니다.");
-      return fallback;
-    }
-    const cleaned = sanitize(response);
-    if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") {
-      if (strict) throw new Error("AI 결과에서 민감정보가 감지됐습니다.");
-      return fallback;
-    }
-    return cleaned.sanitizedContent.slice(0, purpose === "SPLIT" ? 1900 : 500);
-  } catch (error) {
-    console.warn("Workers AI fallback used", safeError(error));
-    if (strict) throw error;
-    return fallback;
-  }
-}
-async function logThreadsApiError(
-  response: Response,
-  stage: string,
-  token: string
-): Promise<void> {
-  const data = await response.json().catch(() => null) as {
-    error?: {
-      code?: number;
-      error_subcode?: number;
-      type?: string;
-      message?: string;
-    };
-  } | null;
-
-  const error = data?.error;
-
-  console.error("THREADS_API_ERROR", {
-    stage,
-    httpStatus: response.status,
-    code: error?.code ?? null,
-    subcode: error?.error_subcode ?? null,
-    type: error?.type ?? null,
-    message: (error?.message ?? "No error details")
-      .replaceAll(token, "[REDACTED]")
-      .slice(0, 300)
-  });
+  const result = await publishCandidate(candidate, env, context, true);
+  return json(result, result.state === "Failed" || result.state === "Uncertain" ? 502 : 200);
 }
 
-async function publishThreads(text: string, env: Env): Promise<string> {
-  if (!env.THREADS_ACCESS_TOKEN) throw new Error("Threads token is not configured");
-  const containerResponse = await fetch("https://graph.threads.net/me/threads", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ media_type: "TEXT", text, access_token: env.THREADS_ACCESS_TOKEN }),
-  });
-  if (!containerResponse.ok) {
-  await logThreadsApiError(
-    containerResponse,
-    "CREATE_CONTAINER",
-    env.THREADS_ACCESS_TOKEN
-  );
-  throw new HttpStatusError(containerResponse.status);
-}
-  const container = (await containerResponse.json()) as { id?: string };
-  if (!container.id) throw new Error("Threads did not return a container id");
-  const publishResponse = await fetch("https://graph.threads.net/me/threads_publish", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ creation_id: container.id, access_token: env.THREADS_ACCESS_TOKEN }),
-  });
-  if (!publishResponse.ok) {
-  await logThreadsApiError(
-    publishResponse,
-    "PUBLISH_POST",
-    env.THREADS_ACCESS_TOKEN
-  );
-  throw new HttpStatusError(publishResponse.status);
-}
-  const published = (await publishResponse.json()) as { id?: string };
-  return published.id ?? "PUBLISHED";
-}
-
-async function notify(env: Env, eventId: string, title: string, body: string, url: string): Promise<void> {
-  const recorded = await env.DB.prepare(
-    "INSERT OR IGNORE INTO system_events (id, event_type, created_at_utc, details) VALUES (?, 'NOTIFICATION', ?, ?)",
-  )
-    .bind(`notification:${eventId}`, new Date().toISOString(), JSON.stringify({ title, body, url }))
-    .run();
-  if ((recorded.meta.changes ?? 0) === 0) return;
-
-  const pushSucceeded = await sendPush(env, title, body, url);
-  if (!pushSucceeded) await sendTelegram(env, title, body, url);
-}
-
-async function sendPush(env: Env, title: string, body: string, url: string): Promise<boolean> {
-  if (!env.VAPID_SUBJECT || !env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return false;
-  const rows = await env.DB.prepare("SELECT id, endpoint, p256dh, auth FROM push_subscriptions").all<{
-    id: string;
-    endpoint: string;
-    p256dh: string;
-    auth: string;
-  }>();
-  let success = false;
+async function publishDue(env: Env, context: ExecutionContext): Promise<{ published: number; simulated: number; failed: number; uncertain: number }> {
+  const rows = await env.DB.prepare(`SELECT * FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc<=?
+    AND publication_state NOT IN ('Succeeded','Publishing','Uncertain') ORDER BY scheduled_at_utc LIMIT 20`).bind(new Date().toISOString()).all<CandidateRow>();
+  const result = { published: 0, simulated: 0, failed: 0, uncertain: 0 };
   for (const row of rows.results) {
-    try {
-      const subscription: PushSubscription = {
-        endpoint: row.endpoint,
-        expirationTime: null,
-        keys: { p256dh: row.p256dh, auth: row.auth },
-      };
-      const payload = await buildPushPayload(
-        { data: JSON.stringify({ title, body, url }), options: { ttl: 300 } },
-        subscription,
-        { subject: env.VAPID_SUBJECT, publicKey: env.VAPID_PUBLIC_KEY, privateKey: env.VAPID_PRIVATE_KEY },
-      );
-      const response = await fetch(subscription.endpoint, payload);
-      if (response.ok) success = true;
-      if (response.status === 404 || response.status === 410) {
-        await env.DB.prepare("DELETE FROM push_subscriptions WHERE id = ?").bind(row.id).run();
-      }
-    } catch (error) {
-      console.warn("Push delivery failed", row.id, safeError(error));
-    }
-  }
-  return success;
-}
-
-async function sendTelegram(env: Env, title: string, body: string, url: string): Promise<void> {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
-  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: `${title}\n\n${body}\n\n${url}`, disable_web_page_preview: true }),
-  });
-}
-
-function candidateInsertStatement(candidate: Candidate, env: Env): D1PreparedStatement {
-  return env.DB.prepare(
-    `INSERT INTO candidates
-     (id, topic, content, scheduled_at_utc, status, risk, content_score, privacy_score,
-      source_activity_ids, generation_type, parent_candidate_ids, created_at_utc, updated_at_utc,
-      prompt_option, last_publish_result, correlation_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-      topic=excluded.topic, content=excluded.content, scheduled_at_utc=excluded.scheduled_at_utc,
-      status=excluded.status, risk=excluded.risk, content_score=excluded.content_score,
-      privacy_score=excluded.privacy_score, source_activity_ids=excluded.source_activity_ids,
-      generation_type=excluded.generation_type, parent_candidate_ids=excluded.parent_candidate_ids,
-      updated_at_utc=excluded.updated_at_utc, prompt_option=excluded.prompt_option,
-      last_publish_result=excluded.last_publish_result, correlation_id=excluded.correlation_id`,
-  )
-    .bind(
-      candidate.id,
-      candidate.topic,
-      candidate.content,
-      candidate.scheduledAtUtc,
-      candidate.status,
-      candidate.risk,
-      candidate.contentScore,
-      candidate.privacyScore,
-      JSON.stringify(candidate.sourceActivityIds),
-      candidate.generationType,
-      JSON.stringify(candidate.parentCandidateIds),
-      candidate.createdAtUtc,
-      candidate.updatedAtUtc,
-      candidate.promptOption,
-      candidate.lastPublishResult,
-      candidate.correlationId,
-    );
-}
-
-async function upsertCandidate(candidate: Candidate, env: Env): Promise<void> {
-  await candidateInsertStatement(candidate, env).run();
-}
-
-async function getCandidate(id: string, env: Env): Promise<Candidate | null> {
-  const row = await env.DB.prepare("SELECT * FROM candidates WHERE id = ? AND deleted_at_utc IS NULL").bind(id).first<CandidateRow>();
-  return row ? toCandidate(row) : null;
-}
-
-async function loadCandidates(ids: string[], env: Env): Promise<Candidate[]> {
-  const result: Candidate[] = [];
-  for (const id of ids) {
-    const candidate = await getCandidate(id, env);
-    if (candidate) result.push(candidate);
+    const outcome = await publishCandidate(toCandidate(row), env, context, false);
+    if (outcome.state === "Succeeded") result.published++; else if (outcome.state === "DryRunSimulated") result.simulated++;
+    else if (outcome.state === "Uncertain") result.uncertain++; else if (outcome.state === "Failed") result.failed++;
   }
   return result;
 }
 
-function toCandidate(row: CandidateRow): Candidate {
-  return {
-    id: row.id,
-    topic: row.topic,
-    content: row.content,
-    scheduledAtUtc: row.scheduled_at_utc,
-    status: row.status,
-    risk: row.risk,
-    contentScore: row.content_score,
-    privacyScore: row.privacy_score,
-    sourceActivityIds: parseStringArray(row.source_activity_ids),
-    generationType: row.generation_type,
-    parentCandidateIds: parseStringArray(row.parent_candidate_ids),
-    createdAtUtc: row.created_at_utc,
-    updatedAtUtc: row.updated_at_utc,
-    promptOption: row.prompt_option,
-    lastPublishResult: row.last_publish_result,
-    correlationId: row.correlation_id,
-    sourceTypes: row.source_types ?? null,
-  };
-}
-
-async function authorize(request: Request, env: Env, collectorAllowed: boolean): Promise<boolean> {
-  const supplied = request.headers.get("X-SocialAI-Key") ?? "";
-  if (!supplied) return false;
-  const suppliedHash = await sha256(supplied);
-  const expected = collectorAllowed ? [env.ADMIN_KEY, env.COLLECTOR_KEY] : [env.ADMIN_KEY];
-  for (const value of expected.filter(Boolean)) {
-    if ((await sha256(value)) === suppliedHash) return true;
+async function publishCandidate(candidate: UiCandidate, env: Env, context: ExecutionContext, immediate: boolean): Promise<{ state: string; attemptId?: string; externalPostId?: string }> {
+  if (!isPublishEligible(candidate, immediate ? new Date("9999-12-31T00:00:00Z") : new Date())) return { state: "Skipped" };
+  const mode = publishMode(env); const fingerprint = await sha256(candidate.content);
+  const idempotencyKey = `${mode}:${candidate.id}:${candidate.scheduledAtUtc}:${fingerprint}`; const attemptId = crypto.randomUUID(); const now = new Date().toISOString();
+  const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO publication_attempts(id,candidate_id,idempotency_key,mode,state,scheduled_at_utc,started_at_utc,request_fingerprint)
+    VALUES(?,?,?,?,?,?,?,?)`).bind(attemptId, candidate.id, idempotencyKey, mode, mode === "DRY_RUN" ? "DryRunSimulated" : "Claimed", candidate.scheduledAtUtc, now, fingerprint).run();
+  if ((inserted.meta.changes ?? 0) === 0) {
+    const previous = await env.DB.prepare("SELECT id,state,external_post_id FROM publication_attempts WHERE idempotency_key=?").bind(idempotencyKey).first<{ id: string; state: string; external_post_id: string | null }>();
+    return { state: previous?.state ?? "Skipped", attemptId: previous?.id, externalPostId: previous?.external_post_id ?? undefined };
   }
-  return false;
-}
-
-function withAssetSecurity(response: Response): Response {
-  const secured = new Response(response.body, response);
-  secured.headers.set("X-Content-Type-Options", "nosniff");
-  secured.headers.set("X-Frame-Options", "DENY");
-  secured.headers.set("Referrer-Policy", "no-referrer");
-  secured.headers.set(
-    "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-  );
-  return secured;
-}
-
-function maxRisk(risks: RiskLevel[]): RiskLevel {
-  const order: RiskLevel[] = ["Safe", "Review", "Sensitive", "Blocked"];
-  return risks.sort((left, right) => order.indexOf(right) - order.indexOf(left))[0] ?? "Safe";
-}
-
-function readAiText(value: unknown): string | null {
-  if (!value || typeof value !== "object") return null;
-  const candidate = value as { response?: unknown; result?: { response?: unknown } };
-  if (typeof candidate.response === "string") return candidate.response;
-  return typeof candidate.result?.response === "string" ? candidate.result.response : null;
-}
-
-async function readJson<T>(request: Request): Promise<T | null> {
+  if (mode === "DRY_RUN") {
+    await env.DB.batch([
+      env.DB.prepare("UPDATE publication_attempts SET completed_at_utc=? WHERE id=?").bind(now, attemptId),
+      env.DB.prepare("UPDATE candidates SET publication_state='DryRunSimulated',last_publish_result='DRY_RUN_SIMULATED',last_publish_attempt_id=?,updated_at_utc=? WHERE id=? AND status='Approved'").bind(attemptId, now, candidate.id),
+    ]);
+    await recordCandidateEvent(env, candidate.id, "DRY_RUN_SIMULATED", { attemptId, scheduledAtUtc: candidate.scheduledAtUtc });
+    context.waitUntil(notify(env, `dry-run-${attemptId}`, "DRY_RUN 시뮬레이션 완료", `${candidate.title} · 실제 Threads 게시 없음`, "/#history", candidate.id, "DRY_RUN", "info"));
+    return { state: "DryRunSimulated", attemptId };
+  }
+  const claimed = await env.DB.prepare(`UPDATE candidates SET publication_state='Publishing',last_publish_attempt_id=?,updated_at_utc=?
+    WHERE id=? AND status='Approved' AND version=? AND deleted_at_utc IS NULL AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
+    .bind(attemptId, now, candidate.id, candidate.version).run();
+  if ((claimed.meta.changes ?? 0) !== 1) {
+    await env.DB.prepare("UPDATE publication_attempts SET state='Cancelled',completed_at_utc=?,error_category='Concurrency',error_message='Candidate changed before publishing' WHERE id=?").bind(new Date().toISOString(), attemptId).run();
+    return { state: "Cancelled", attemptId };
+  }
   try {
-    return (await request.json()) as T;
-  } catch {
-    return null;
+    const published = await publishThreadsReliable(candidate.content, attemptId, env); const completed = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE publication_attempts SET state='Succeeded',completed_at_utc=?,external_post_id=? WHERE id=?").bind(completed, published.externalPostId, attemptId),
+      env.DB.prepare(`UPDATE candidates SET status='Published',publication_state='Succeeded',external_post_id=?,last_publish_result=?,published_at_utc=?,updated_at_utc=?,version=version+1
+        WHERE id=? AND status='Approved' AND last_publish_attempt_id=?`).bind(published.externalPostId, published.externalPostId, completed, completed, candidate.id, attemptId),
+      env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=?").bind(candidate.id),
+    ]);
+    await recordCandidateEvent(env, candidate.id, "PUBLISHED", { attemptId, externalPostId: published.externalPostId });
+    context.waitUntil(notify(env, `published-${attemptId}`, "Threads 게시 완료", candidate.title, "/#history", candidate.id, "PUBLISH_SUCCEEDED", "success"));
+    return { state: "Succeeded", attemptId, externalPostId: published.externalPostId };
+  } catch (error) {
+    const failure = toPublishFailure(error); const completed = new Date().toISOString(); const state = failure.uncertain ? "Uncertain" : "Failed";
+    await env.DB.batch([
+      env.DB.prepare("UPDATE publication_attempts SET state=?,completed_at_utc=?,http_status=?,error_category=?,error_message=?,retryable=? WHERE id=?")
+        .bind(state, completed, failure.status || null, failure.category, failure.message, failure.retryable ? 1 : 0, attemptId),
+      env.DB.prepare("UPDATE candidates SET status='Failed',publication_state=?,last_publish_result=?,updated_at_utc=?,version=version+1 WHERE id=? AND last_publish_attempt_id=?")
+        .bind(state, `${failure.category}: ${failure.message}`, completed, candidate.id, attemptId),
+      env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=?").bind(candidate.id),
+    ]);
+    await recordCandidateEvent(env, candidate.id, state === "Uncertain" ? "PUBLISH_RESULT_UNCERTAIN" : "PUBLISH_FAILED", { attemptId, category: failure.category, retryable: failure.retryable });
+    context.waitUntil(notify(env, `publish-failed-${attemptId}`, state === "Uncertain" ? "게시 결과 확인 필요" : "Threads 게시 실패",
+      `${candidate.title} · ${failure.category} · ${failure.message}`, `/#candidate/${candidate.id}`, candidate.id,
+      state === "Uncertain" ? "PUBLISH_UNCERTAIN" : "PUBLISH_FAILED", "error"));
+    return { state, attemptId };
   }
 }
 
-function parseStringArray(value: string): string[] {
+async function publishThreadsReliable(text: string, attemptId: string, env: Env): Promise<{ externalPostId: string }> {
+  if (!env.THREADS_ACCESS_TOKEN) throw new PublishFailure("Authentication", "Threads token is not configured", 0, false, false);
+  let containerId = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetchWithTimeout("https://graph.threads.net/me/threads", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ media_type: "TEXT", text, access_token: env.THREADS_ACCESS_TOKEN }) });
+      if (!response.ok) throw await failureFromResponse(response, "create");
+      const result = await response.json() as { id?: string };
+      if (!result.id) throw new PublishFailure("Platform", "Threads did not return a container id", response.status, false, false);
+      containerId = result.id; break;
+    } catch (error) {
+      const failure = toPublishFailure(error, "create"); if (!failure.retryable || attempt === 3) throw failure;
+      await new Promise((resolve) => setTimeout(resolve, 2 ** (attempt - 1) * 500));
+    }
+  }
+  await env.DB.prepare("UPDATE publication_attempts SET state='Publishing',container_id=? WHERE id=?").bind(containerId, attemptId).run();
   try {
-    const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
+    const response = await fetchWithTimeout("https://graph.threads.net/me/threads_publish", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ creation_id: containerId, access_token: env.THREADS_ACCESS_TOKEN }) });
+    if (!response.ok) throw await failureFromResponse(response, "publish");
+    const result = await response.json() as { id?: string };
+    if (!result.id) throw new PublishFailure("UnknownResult", "Threads did not return a published post id", response.status, false, true);
+    return { externalPostId: result.id };
+  } catch (error) { throw toPublishFailure(error, "publish"); }
+}
+
+async function generatePosts(env: Env, input: ContentInputRow, mode: string, style: string, instruction: string): Promise<GeneratedPost[]> {
+  const prompt = await loadPrompt(env, "THREADS_WRITE");
+  const writingStyle = await settingValue(env, "writing_style", "간결하고 자연스러운 개발자 학습 기록");
+  const cacheKey = await sha256(`${input.content_hash}\n${mode}\n${style}\n${instruction}\n${writingStyle}\n${prompt.key}\n${prompt.version}`);
+  const cached = await env.DB.prepare("SELECT output_json FROM ai_cache WHERE cache_key=?").bind(cacheKey).first<{ output_json: string }>();
+  if (cached) return JSON.parse(cached.output_json) as GeneratedPost[];
+  await assertAiQuota(env);
+  const modeInstruction = mode === "Summary" ? "한 개의 짧은 핵심 요약 게시글" : mode === "Split" ? "독립 주제가 있을 때만 2~4개로 분리한 게시글" : "한 개의 자연스러운 Threads 게시글";
+  const instructionText = [FIXED_AI_GUARDRAIL, prompt.content,
+    `코드 사전검사를 통과한 원문이므로 반드시 1개 이상 작성한다. 각 본문은 ${THREADS_TEXT_LIMIT}자 이내다.`,
+    "마크다운 없이 JSON 객체만 출력한다. 형식: {\"posts\":[{\"title\":\"짧은 제목\",\"content\":\"본문\"}]}",
+    `요청=${modeInstruction}`, `기본 스타일=${writingStyle}`, `추가 스타일=${style}; ${input.instructions ?? ""}; ${instruction}`,
+    `[원문]\n${input.raw_content.slice(0, 16_000)}`].join("\n");
+  const text = await callAi(env, `CONTENT_${mode}`, instructionText, { inboxId: input.id, sourceId: input.source_id, promptVersion: prompt.version }, mode === "Split" ? 900 : 360);
+  const parsed = parseGeneratedPosts(text); if (!parsed.length) throw new Error("보완할 내용이 필요합니다. 게시 후보를 만들 충분한 근거가 없습니다.");
+  const validated: GeneratedPost[] = [];
+  for (const post of parsed.slice(0, mode === "Split" ? 4 : 1)) {
+    let cleaned = sanitize(post.content);
+    if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") throw new Error("AI result failed privacy validation");
+    let check = validateThreadsText(cleaned.sanitizedContent);
+    let usedPrompt = prompt;
+    if (!check.valid && check.error === "threads_text_too_long") {
+      const rewrite = await loadPrompt(env, "THREADS_REWRITE");
+      const rewritten = await callAi(env, "CONTENT_REWRITE_LENGTH", [FIXED_AI_GUARDRAIL, rewrite.content,
+        `${THREADS_TEXT_LIMIT}자 이내의 본문만 출력한다.`, `[초안]\n${cleaned.sanitizedContent}`].join("\n"),
+      { inboxId: input.id, sourceId: input.source_id, promptVersion: rewrite.version }, 320);
+      cleaned = sanitize(rewritten.trim()); check = validateThreadsText(cleaned.sanitizedContent); usedPrompt = rewrite;
+    }
+    if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") throw new Error("AI result failed privacy validation");
+    if ([...cleaned.sanitizedContent].length > 800) throw new Error("AI 결과가 제품 최대 길이 800자를 초과했습니다. 원문은 보존되었습니다.");
+    validated.push({ title: sanitize(post.title || input.title).sanitizedContent.slice(0, 160), content: cleaned.sanitizedContent,
+      promptKey: usedPrompt.key, promptVersion: usedPrompt.version, needsReview: !check.valid });
+  }
+  await env.DB.prepare("INSERT OR REPLACE INTO ai_cache(cache_key,purpose,model,output_json,created_at_utc) VALUES(?,?,?,?,?)")
+    .bind(cacheKey, mode, env.AI_MODEL, JSON.stringify(validated), new Date().toISOString()).run(); return validated;
+}
+
+async function compose(env: Env, source: string[], purpose: string, style = "natural"): Promise<string> {
+  await assertAiQuota(env);
+  const key = purpose === "MERGE" ? "THREADS_MERGE" : "THREADS_REWRITE";
+  const prompt = await loadPrompt(env, key);
+  const response = await callAi(env, purpose, [FIXED_AI_GUARDRAIL, prompt.content, `${THREADS_TEXT_LIMIT}자 이내의 본문만 출력한다.`,
+    `작업=${purpose}, 스타일=${style}`, ...source.map((item, index) => `[근거 ${index + 1}] ${item.slice(0, 6000)}`)].join("\n"),
+  { promptVersion: prompt.version }, 320);
+  const cleaned = sanitize(response.trim());
+  if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") throw new Error("AI result failed privacy validation");
+  const check = validateThreadsText(cleaned.sanitizedContent);
+  if (!check.valid) throw new Error("AI 결과가 Threads 길이 제한을 초과했습니다. 자동으로 자르지 않았습니다.");
+  return cleaned.sanitizedContent;
+}
+
+async function notify(env: Env, dedupeKey: string, title: string, body: string, url: string, candidateId: string | null, type: string, severity: string): Promise<void> {
+  const inserted = await env.DB.prepare("INSERT OR IGNORE INTO notifications(id,type,severity,title,body,candidate_id,action_url,dedupe_key,created_at_utc) VALUES(?,?,?,?,?,?,?,?,?)")
+    .bind(crypto.randomUUID(), type, severity, title, body.slice(0, 500), candidateId, url, dedupeKey, new Date().toISOString()).run();
+  if ((inserted.meta.changes ?? 0) === 0) return;
+  if (!(await sendPush(env, title, body, url))) await sendTelegram(env, title, body, url);
+}
+async function sendPush(env: Env, title: string, body: string, url: string): Promise<boolean> {
+  if (!env.VAPID_SUBJECT || !env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return false;
+  const rows = await env.DB.prepare("SELECT id,endpoint,p256dh,auth FROM push_subscriptions").all<{ id: string; endpoint: string; p256dh: string; auth: string }>(); let success = false;
+  for (const row of rows.results) try {
+    const subscription: PushSubscription = { endpoint: row.endpoint, expirationTime: null, keys: { p256dh: row.p256dh, auth: row.auth } };
+    const payload = await buildPushPayload({ data: JSON.stringify({ title, body, url }), options: { ttl: 300 } }, subscription,
+      { subject: env.VAPID_SUBJECT, publicKey: env.VAPID_PUBLIC_KEY, privateKey: env.VAPID_PRIVATE_KEY });
+    const response = await fetch(subscription.endpoint, payload); if (response.ok) success = true;
+    if (response.status === 404 || response.status === 410) await env.DB.prepare("DELETE FROM push_subscriptions WHERE id=?").bind(row.id).run();
+  } catch (error) { console.warn("Push delivery failed", row.id, safeError(error)); }
+  return success;
+}
+async function sendTelegram(env: Env, title: string, body: string, url: string): Promise<void> {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: `${title}\n\n${body}\n\n${url}`, disable_web_page_preview: true }) });
+}
+
+async function collectGitHub(env: Env): Promise<{ collected: number; skipped: boolean; reason?: string }> {
+  if (!env.GITHUB_USERNAME) return { collected: 0, skipped: true, reason: "GITHUB_USERNAME_NOT_CONFIGURED" };
+  const now = new Date().toISOString(); const headers = new Headers({ accept: "application/vnd.github+json", "user-agent": "SocialAI-Collector" });
+  if (env.GITHUB_TOKEN) headers.set("authorization", `Bearer ${env.GITHUB_TOKEN}`);
+  try {
+    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(env.GITHUB_USERNAME)}/events/public?per_page=30`, { headers });
+    if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`);
+    const events = await response.json() as Array<{ id: string; type: string; created_at: string; repo: { name: string }; public?: boolean; payload?: Record<string, unknown> }>;
+    let collected = 0;
+    for (const event of events.filter((item) => item.public !== false && ["PushEvent", "PullRequestEvent", "IssuesEvent"].includes(item.type))) {
+      const title = `${event.type.replace("Event", "")} · ${event.repo.name.split("/").pop()}`; const content = githubEventSummary(event); const hash = await sha256(content);
+      const result = await env.DB.prepare(`INSERT OR IGNORE INTO activities(id,source_type,source_id,created_at_utc,title,content,category,content_hash,synced_at_utc,processing_status)
+        VALUES(?,'GitHub',?,?,?,?, 'Development',?,?,'Received')`).bind(`github:${event.id}`, event.id, new Date(event.created_at).toISOString(), title, content, hash, now).run();
+      collected += (result.meta.changes ?? 0) > 0 ? 1 : 0;
+    }
+    await updateSourceStatus(env, "GitHub", "Cloud API", now, collected, null); return { collected, skipped: false };
+  } catch (error) { await updateSourceStatus(env, "GitHub", "Cloud API", now, 0, safeError(error)); return { collected: 0, skipped: false, reason: safeError(error) }; }
+}
+function githubEventSummary(event: { type: string; repo: { name: string }; payload?: Record<string, unknown> }): string {
+  const repository = event.repo.name.split("/").pop() || "공개 저장소";
+  if (event.type === "PushEvent") { const commits = Array.isArray(event.payload?.commits) ? event.payload.commits as Array<{ message?: string }> : [];
+    return `${repository}에 공개 커밋 ${commits.length}건: ${commits.map((item) => item.message).filter(Boolean).slice(0, 3).join(" / ")}`; }
+  return `${repository}에서 ${event.type.replace("Event", "")} 활동(${typeof event.payload?.action === "string" ? event.payload.action : "updated"})을 진행했다.`;
+}
+
+async function reserveNextSlot(candidateId: string, env: Env): Promise<string> {
+  const slots = await defaultSlots(env);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const rows = await env.DB.prepare("SELECT slot_utc FROM schedule_reservations WHERE slot_utc>? ORDER BY slot_utc LIMIT 200").bind(new Date().toISOString()).all<{ slot_utc: string }>();
+    const slot = nextAvailableKstSlot(new Date(), new Set(rows.results.map((row) => row.slot_utc)), slots);
+    if (await reserveSlot(candidateId, slot, "Auto", env)) return slot;
+  }
+  throw new Error("schedule_conflict_retry");
+}
+async function reserveSlot(candidateId: string, slot: string, type: string, env: Env): Promise<boolean> {
+  const result = await env.DB.prepare("INSERT OR IGNORE INTO schedule_reservations(slot_utc,candidate_id,schedule_type,created_at_utc) VALUES(?,?,?,?)")
+    .bind(slot, candidateId, type, new Date().toISOString()).run(); return (result.meta.changes ?? 0) === 1;
+}
+async function releaseReservation(candidateId: string, env: Env): Promise<void> { await env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=?").bind(candidateId).run(); }
+
+async function createCandidateFromInput(env: Env, input: ContentInputRow, post: GeneratedPost, generationType: GenerationType): Promise<UiCandidate> {
+  const now = new Date(); const candidate: UiCandidate = { id: crypto.randomUUID(), topic: post.title, title: post.title, content: post.content,
+    rawContent: input.raw_content, sourceType: input.source_type, contentType: input.content_type, contentInputId: input.id,
+    scheduledAtUtc: nextAvailableKstSlot(now, new Set()), scheduleType: "Auto", status: "Pending", risk: input.risk, contentScore: 70,
+    privacyScore: input.privacy_score, sourceActivityIds: [], generationType, parentCandidateIds: [], createdAtUtc: now.toISOString(), updatedAtUtc: now.toISOString(),
+    promptOption: input.processing_mode, lastPublishResult: null, correlationId: crypto.randomUUID(), deletedAtUtc: null, archivedAtUtc: null,
+    publicationState: "Idle", externalPostId: null, publishedAtUtc: null, version: 1, promptKey: post.promptKey ?? null,
+    promptVersion: post.promptVersion ?? null, needsReview: Boolean(post.needsReview), duplicateCheckPassed: true };
+  await upsertCandidate(candidate, env); await recordCandidateEvent(env, candidate.id, "CREATED", { contentInputId: input.id, mode: input.processing_mode,
+    promptKey: post.promptKey ?? null, promptVersion: post.promptVersion ?? null, needsReview: Boolean(post.needsReview) }); return candidate;
+}
+
+async function upsertCandidate(candidate: UiCandidate, env: Env): Promise<void> {
+  await env.DB.prepare(`INSERT INTO candidates(id,topic,title,content,raw_content,source_type,content_type,content_input_id,scheduled_at_utc,schedule_type,
+    status,risk,content_score,privacy_score,source_activity_ids,generation_type,parent_candidate_ids,created_at_utc,updated_at_utc,prompt_option,last_publish_result,correlation_id,publication_state,version,
+    prompt_key,prompt_version,needs_review,duplicate_check_passed)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET topic=excluded.topic,title=excluded.title,content=excluded.content,
+    raw_content=excluded.raw_content,source_type=excluded.source_type,content_type=excluded.content_type,content_input_id=excluded.content_input_id,
+    scheduled_at_utc=excluded.scheduled_at_utc,schedule_type=excluded.schedule_type,status=excluded.status,risk=excluded.risk,content_score=excluded.content_score,
+    privacy_score=excluded.privacy_score,source_activity_ids=excluded.source_activity_ids,generation_type=excluded.generation_type,parent_candidate_ids=excluded.parent_candidate_ids,
+    updated_at_utc=excluded.updated_at_utc,prompt_option=excluded.prompt_option,last_publish_result=excluded.last_publish_result,correlation_id=excluded.correlation_id,
+    publication_state=excluded.publication_state,version=excluded.version,prompt_key=excluded.prompt_key,prompt_version=excluded.prompt_version,
+    needs_review=excluded.needs_review,duplicate_check_passed=excluded.duplicate_check_passed`).bind(candidate.id, candidate.topic, candidate.title, candidate.content, candidate.rawContent,
+      candidate.sourceType, candidate.contentType, candidate.contentInputId, candidate.scheduledAtUtc, candidate.scheduleType, candidate.status, candidate.risk,
+      candidate.contentScore, candidate.privacyScore, JSON.stringify(candidate.sourceActivityIds), candidate.generationType, JSON.stringify(candidate.parentCandidateIds),
+      candidate.createdAtUtc, candidate.updatedAtUtc, candidate.promptOption, candidate.lastPublishResult, candidate.correlationId, candidate.publicationState, candidate.version,
+      candidate.promptKey ?? null, candidate.promptVersion ?? null, candidate.needsReview ? 1 : 0, candidate.duplicateCheckPassed === false ? 0 : 1).run();
+}
+async function getCandidate(id: string, env: Env, includeDeleted = false): Promise<UiCandidate | null> {
+  const row = await env.DB.prepare(`SELECT * FROM candidates WHERE id=?${includeDeleted ? "" : " AND deleted_at_utc IS NULL"}`).bind(id).first<CandidateRow>();
+  return row ? toCandidate(row) : null;
+}
+async function loadCandidates(ids: string[], env: Env): Promise<UiCandidate[]> {
+  const result: UiCandidate[] = []; for (const id of ids) { const candidate = await getCandidate(id, env); if (candidate) result.push(candidate); } return result;
+}
+function toCandidate(row: CandidateRow): UiCandidate { return { id: row.id, topic: row.topic, title: row.title || row.topic, content: row.content,
+  rawContent: row.raw_content, sourceType: row.source_type, contentType: row.content_type, contentInputId: row.content_input_id,
+  scheduledAtUtc: row.scheduled_at_utc, scheduleType: row.schedule_type, status: row.status, risk: row.risk, contentScore: row.content_score,
+  privacyScore: row.privacy_score, sourceActivityIds: parseStringArray(row.source_activity_ids), generationType: row.generation_type,
+  parentCandidateIds: parseStringArray(row.parent_candidate_ids), createdAtUtc: row.created_at_utc, updatedAtUtc: row.updated_at_utc,
+  promptOption: row.prompt_option, lastPublishResult: row.last_publish_result, correlationId: row.correlation_id, deletedAtUtc: row.deleted_at_utc,
+  archivedAtUtc: row.archived_at_utc, publicationState: row.publication_state, externalPostId: row.external_post_id, publishedAtUtc: row.published_at_utc,
+  version: row.version, promptKey: row.prompt_key, promptVersion: row.prompt_version, needsReview: Boolean(row.needs_review),
+  duplicateCheckPassed: Boolean(row.duplicate_check_passed) } }
+async function getContentInput(id: string, env: Env): Promise<ContentInputRow | null> { return env.DB.prepare("SELECT * FROM content_inputs WHERE id=?").bind(id).first<ContentInputRow>(); }
+function toContentInput(row: ContentInputRow): Record<string, unknown> { return { id: row.id, title: row.title, preview: row.raw_content.slice(0, 220),
+  sourceType: row.source_type, contentType: row.content_type, processingMode: row.processing_mode, processingStatus: row.processing_status,
+  sourceId: row.source_id, tags: parseStringArray(row.tags_json), metadata: parseObject(row.metadata_json), candidateCount: row.candidate_count,
+  risk: row.risk, privacyReasons: parseStringArray(row.privacy_reasons), lastError: row.last_error, createdAtUtc: row.created_at_utc,
+  updatedAtUtc: row.updated_at_utc, processedAtUtc: row.processed_at_utc, deletedAtUtc: row.deleted_at_utc }; }
+
+async function saveCandidateVersion(candidate: UiCandidate, changeType: string, env: Env): Promise<void> {
+  await env.DB.prepare("INSERT OR IGNORE INTO candidate_versions(id,candidate_id,version,title,content,change_type,created_at_utc) VALUES(?,?,?,?,?,?,?)")
+    .bind(crypto.randomUUID(), candidate.id, candidate.version, candidate.title, candidate.content, changeType, new Date().toISOString()).run();
+}
+async function recordCandidateEvent(env: Env, candidateId: string, action: string, details: unknown): Promise<void> {
+  await env.DB.prepare("INSERT INTO candidate_events(id,candidate_id,action,details,created_at_utc) VALUES(?,?,?,?,?)")
+    .bind(crypto.randomUUID(), candidateId, action, details == null ? null : JSON.stringify(details), new Date().toISOString()).run();
+}
+async function recordInputEvent(env: Env, inputId: string, action: string, details: unknown): Promise<void> {
+  await env.DB.prepare("INSERT INTO system_events(id,event_type,created_at_utc,details) VALUES(?,?,?,?)")
+    .bind(crypto.randomUUID(), action, new Date().toISOString(), JSON.stringify({ inputId, ...(details as object) })).run();
+}
+async function recordApproval(env: Env, candidateId: string, from: string, to: string): Promise<void> {
+  await env.DB.prepare("INSERT INTO approval_history(id,candidate_id,previous_status,new_status,channel,actor,created_at_utc) VALUES(?,?,?,?, 'PWA','owner',?)")
+    .bind(crypto.randomUUID(), candidateId, from, to, new Date().toISOString()).run();
+}
+async function recordHeartbeat(env: Env): Promise<void> {
+  const now = new Date().toISOString(); await env.DB.prepare(`INSERT INTO system_events(id,event_type,created_at_utc,details)
+    VALUES('scheduler-heartbeat','SCHEDULER_HEARTBEAT',?,?) ON CONFLICT(id) DO UPDATE SET created_at_utc=excluded.created_at_utc,details=excluded.details`)
+    .bind(now, JSON.stringify({ mode: publishMode(env) })).run();
+}
+async function updateSourceStatus(env: Env, sourceType: string, executionMode: string, now: string, count: number, error: string | null, pendingCount = 0): Promise<void> {
+  await env.DB.prepare(`INSERT INTO source_status(source_type,execution_mode,last_attempt_at_utc,last_success_at_utc,last_item_count,pending_count,last_error,manual_sync_available,updated_at_utc)
+    VALUES(?,?,?,?,?,?,?,1,?) ON CONFLICT(source_type) DO UPDATE SET execution_mode=excluded.execution_mode,last_attempt_at_utc=excluded.last_attempt_at_utc,
+    last_success_at_utc=excluded.last_success_at_utc,last_item_count=excluded.last_item_count,last_error=excluded.last_error,
+    pending_count=?,updated_at_utc=excluded.updated_at_utc`)
+    .bind(sourceType, executionMode, now, error ? null : now, count, pendingCount, error, now, pendingCount).run();
+}
+
+async function assertAiQuota(env: Env): Promise<void> {
+  const usage = await aiUsageToday(env); const limits = await aiLimits(env);
+  if (usage.total >= limits.daily) throw new QuotaError("오늘의 AI 안전 한도에 도달했습니다. 원문은 보존되었습니다.");
+}
+
+async function aiLimits(env: Env): Promise<{ daily: number; batch: number }> {
+  const rows = await env.DB.prepare("SELECT setting_key,setting_value FROM system_settings WHERE setting_key IN ('daily_ai_limit','batch_ai_limit')").all<{ setting_key: string; setting_value: string }>();
+  const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, Number(row.setting_value)]));
+  const daily = values.daily_ai_limit ?? Number.NaN; const batch = values.batch_ai_limit ?? Number.NaN;
+  return { daily: Number.isFinite(daily) ? Math.max(1, Math.min(100, daily)) : 12,
+    batch: Number.isFinite(batch) ? Math.max(1, Math.min(20, batch)) : 4 };
+}
+
+async function aiUsageToday(env: Env): Promise<{ total: number; success: number; failed: number }> {
+  const row = await env.DB.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) success,
+    SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) failed FROM ai_usage WHERE usage_date=?`).bind(kstDate(new Date()))
+    .first<{ total: number; success: number; failed: number }>();
+  return { total: Number(row?.total ?? 0), success: Number(row?.success ?? 0), failed: Number(row?.failed ?? 0) };
+}
+
+async function callAi(
+  env: Env,
+  action: string,
+  prompt: string,
+  context: { sourceId?: string | null; inboxId?: string | null; candidateId?: string | null; promptVersion?: number | null },
+  maxTokens: number,
+): Promise<string> {
+  await assertAiQuota(env);
+  const id = crypto.randomUUID(); const now = new Date().toISOString(); const correlationId = crypto.randomUUID();
+  await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,candidate_id,prompt_version,success,error,correlation_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,0,NULL,?)`).bind(id, kstDate(new Date()), env.AI_MODEL, action, now, now, action, context.sourceId ?? null,
+      context.inboxId ?? null, context.candidateId ?? null, context.promptVersion ?? null, correlationId).run();
+  try {
+    const output = await env.AI.run(env.AI_MODEL, { messages: [{ role: "user", content: prompt }], max_tokens: maxTokens, temperature: .45 });
+    const text = readAiText(output);
+    if (!text) throw new Error("AI returned no text");
+    await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL WHERE id=?").bind(id).run();
+    return text;
+  } catch (error) {
+    await env.DB.prepare("UPDATE ai_usage SET success=0,error=? WHERE id=?").bind(safeError(error), id).run();
+    throw error;
   }
 }
 
-function kstDate(date: Date): string {
-  return new Date(date.getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+async function loadPrompt(env: Env, key: string): Promise<{ key: string; version: number; content: string }> {
+  const row = await env.DB.prepare("SELECT prompt_key,version,content FROM prompt_configs WHERE prompt_key=? AND status='Active' ORDER BY version DESC LIMIT 1")
+    .bind(key).first<{ prompt_key: string; version: number; content: string }>();
+  if (!row) throw new Error(`active_prompt_missing:${key}`);
+  return { key: row.prompt_key, version: Number(row.version), content: row.content };
 }
 
-function publishMode(env: Env): "DRY_RUN" | "LIVE" {
-  return env.PUBLISH_MODE?.toUpperCase() === "LIVE" ? "LIVE" : "DRY_RUN";
+async function runPromptText(env: Env, input: ContentInputRow, prompt: { key: string; version: number; content: string }, action: string): Promise<string> {
+  return callAi(env, action, [FIXED_AI_GUARDRAIL, prompt.content, `${THREADS_TEXT_LIMIT}자 이내의 결과 본문만 출력한다.`,
+    `[원문]\n${input.raw_content.slice(0, 16_000)}`].join("\n"), { sourceId: input.source_id, inboxId: input.id, promptVersion: prompt.version }, 360);
 }
 
-function safeError(error: unknown): string {
-  if (error instanceof HttpStatusError) return `HTTP ${error.status}`;
-  if (error instanceof Error) return error.message.slice(0, 300);
-  return "Unknown error";
+async function blockedTerms(env: Env): Promise<string[]> {
+  const row = await env.DB.prepare("SELECT setting_value FROM system_settings WHERE setting_key='blocked_terms'").first<{ setting_value: string }>();
+  if (!row?.setting_value) return [];
+  try { const parsed = JSON.parse(row.setting_value) as unknown; return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string").slice(0, 100) : []; }
+  catch { return row.setting_value.split(",").map((item) => item.trim()).filter(Boolean).slice(0, 100); }
 }
-
-function publicationFailure(error: unknown): string {
-  if (error instanceof HttpStatusError) {
-    if (error.status === 401 || error.status === 403) return `HTTP ${error.status}: Threads 접근 토큰 또는 권한을 확인하세요.`;
-    if (error.status === 429) return "HTTP 429: API 요청 제한. 자동 재시도하지 않았습니다.";
-    if (error.status >= 500) return `HTTP ${error.status}: Threads 서비스 오류. 실제 게시 여부를 확인하세요.`;
-    return `HTTP ${error.status}: 게시 내용 또는 API 요청을 확인하세요.`;
-  }
-  return "게시 성공 여부를 확신할 수 없습니다. Threads 계정에서 실제 게시 여부를 먼저 확인하세요.";
+function topicRelatedness(values: string[]): number { const sets = values.map((value) => new Set(value.toLowerCase().match(/[a-z0-9가-힣]{2,}/g) ?? []));
+  if (sets.length < 2) return 0; const union = new Set(sets.flatMap((set) => [...set]));
+  return union.size ? [...union].filter((token) => sets.filter((set) => set.has(token)).length >= 2).length / union.size : 0; }
+function inferTitle(content: string): string { return content.split(/\r?\n|[.!?。]/).map((item) => item.trim()).find(Boolean)?.slice(0, 80) || "새 콘텐츠"; }
+function cleanLabel(value: string, fallback: string): string { return sanitize(value).sanitizedContent.replace(/[^a-zA-Z0-9가-힣 _.-]/g, "").trim().slice(0, 60) || fallback; }
+function canonicalSourceType(value: string): string { const source = value.trim().toUpperCase(); if (source === "CODEX") return "Codex"; if (source === "CHATGPT_EXPORT" || source === "CHATGPT") return "ChatGPT"; if (source === "GITHUB") return "GitHub"; if (source === "DIRECT" || source === "MANUAL" || source === "직접 작성") return "Manual"; return cleanLabel(value, "Other"); }
+function normalizeMode(value?: string): "Summary" | "Threads" | "Split" | "Direct" | null { const mode = (value || "Threads").toLowerCase();
+  if (mode === "summary") return "Summary"; if (mode === "threads") return "Threads"; if (mode === "split") return "Split"; if (mode === "direct") return "Direct"; return null; }
+function positiveInt(value: string | null, fallback: number): number { const parsed = Number.parseInt(value || "", 10); return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback; }
+async function authorize(request: Request, env: Env, collectorAllowed: boolean): Promise<boolean> { const supplied = request.headers.get("X-SocialAI-Key") ?? "";
+  if (!supplied) return false; const suppliedHash = await sha256(supplied); const expected = collectorAllowed ? [env.ADMIN_KEY, env.COLLECTOR_KEY] : [env.ADMIN_KEY];
+  for (const value of expected.filter(Boolean)) if ((await sha256(value)) === suppliedHash) return true; return false; }
+function sameOriginOrNonBrowser(request: Request, url: URL): boolean { const origin = request.headers.get("origin"); return !origin || origin === url.origin; }
+function withAssetSecurity(response: Response): Response { const secured = new Response(response.body, response); secured.headers.set("X-Content-Type-Options", "nosniff");
+  secured.headers.set("X-Frame-Options", "DENY"); secured.headers.set("Referrer-Policy", "no-referrer"); secured.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  secured.headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"); return secured; }
+function maxRisk(risks: RiskLevel[]): RiskLevel { const order: RiskLevel[] = ["Safe", "Review", "Sensitive", "Blocked"]; return risks.sort((a, b) => order.indexOf(b) - order.indexOf(a))[0] ?? "Safe"; }
+function readAiText(value: unknown): string | null { if (!value || typeof value !== "object") return null; const result = value as { response?: unknown; result?: { response?: unknown } };
+  if (typeof result.response === "string") return result.response; return typeof result.result?.response === "string" ? result.result.response : null; }
+async function readJson<T>(request: Request): Promise<T | null> { try { return await request.clone().json() as T; } catch { return null; } }
+function jsonRequest(request: Request, body: unknown): Request { return new Request(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(body) }); }
+function parseStringArray(value: string): string[] { try { const parsed = JSON.parse(value) as unknown; return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []; } catch { return []; } }
+function parseObject(value: string): Record<string, unknown> { try { const parsed = JSON.parse(value) as unknown; return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}; } catch { return {}; } }
+async function defaultSlots(env: Env): Promise<string[]> { const row = await env.DB.prepare("SELECT setting_value FROM system_settings WHERE setting_key='default_slots_kst'").first<{ setting_value: string }>();
+  const values = row?.setting_value ? parseStringArray(row.setting_value) : []; return values.length ? values : [...DEFAULT_KST_SLOTS]; }
+async function booleanSetting(env: Env, key: string, fallback: boolean): Promise<boolean> { const row = await env.DB.prepare("SELECT setting_value FROM system_settings WHERE setting_key=?").bind(key).first<{ setting_value: string }>();
+  return row ? row.setting_value.toLowerCase() === "true" : fallback; }
+async function settingValue(env: Env, key: string, fallback: string): Promise<string> { const row = await env.DB.prepare("SELECT setting_value FROM system_settings WHERE setting_key=?").bind(key).first<{ setting_value: string }>();
+  return row?.setting_value ?? fallback; }
+function kstDate(date: Date): string { return new Date(date.getTime() + 9 * 3600000).toISOString().slice(0, 10); }
+function publishMode(env: Env): "DRY_RUN" | "LIVE" { return env.PUBLISH_MODE?.toUpperCase() === "LIVE" ? "LIVE" : "DRY_RUN"; }
+function safeError(error: unknown): string { return error instanceof Error ? error.message.slice(0, 300) : "Unknown error"; }
+async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs = 20000): Promise<Response> { const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try { return await fetch(input, { ...init, signal: controller.signal }); } catch (error) { if (error instanceof DOMException && error.name === "AbortError") throw new PublishFailure("Network", "Threads request timed out", 0, false, true); throw error; } finally { clearTimeout(timeout); } }
+async function failureFromResponse(response: Response, phase: "create" | "publish"): Promise<PublishFailure> {
+  const result = classifyPublishError(response.status, phase);
+  let detail = "";
+  try {
+    const raw = (await response.text()).slice(0, 2500);
+    const parsed = JSON.parse(raw) as { error?: { message?: string; type?: string; code?: number; error_subcode?: number } };
+    const error = parsed.error;
+    detail = [error?.type, error?.code ? `code ${error.code}` : "", error?.error_subcode ? `subcode ${error.error_subcode}` : "", error?.message]
+      .filter(Boolean).join(" · ");
+  } catch { detail = "응답 본문을 해석할 수 없습니다."; }
+  const cleaned = sanitize(detail).sanitizedContent.replace(/(access_token|token)=[^\s&]+/gi, "$1=[SECRET]").slice(0, 1200);
+  const phaseLabel = phase === "create" ? "Container 생성" : "Publish";
+  return new PublishFailure(result.category, `${phaseLabel} 실패 · HTTP ${response.status}${cleaned ? ` · ${cleaned}` : ""}`, response.status, result.retryable, result.uncertain);
 }
-
-class HttpStatusError extends Error {
-  constructor(readonly status: number) {
-    super(`HTTP ${status}`);
-  }
-}
+function toPublishFailure(error: unknown, phase: "create" | "publish" = "create"): PublishFailure { if (error instanceof PublishFailure) return error;
+  const timedOut = error instanceof DOMException && error.name === "AbortError"; const result = classifyPublishError(0, phase, timedOut); return new PublishFailure(result.category, safeError(error), 0, result.retryable, result.uncertain); }
+class PublishFailure extends Error { constructor(readonly category: string, message: string, readonly status: number, readonly retryable: boolean, readonly uncertain: boolean) { super(message); } }
+class QuotaError extends Error {}

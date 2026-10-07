@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS activities (
     content_hash TEXT NOT NULL,
     synced_at_utc TEXT NOT NULL,
     processed INTEGER NOT NULL DEFAULT 0,
-    correlation_id TEXT
+    correlation_id TEXT,
+    deleted_at_utc TEXT
 );
 
 CREATE INDEX IF NOT EXISTS ix_activities_processed_created
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS candidates (
     updated_at_utc TEXT NOT NULL,
     prompt_option TEXT,
     last_publish_result TEXT,
-    correlation_id TEXT
+    correlation_id TEXT,
+    deleted_at_utc TEXT
 );
 
 CREATE INDEX IF NOT EXISTS ix_candidates_status_schedule

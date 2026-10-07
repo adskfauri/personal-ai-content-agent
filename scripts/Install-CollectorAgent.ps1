@@ -12,7 +12,9 @@ param(
     [int]$IntervalMinutes = 30,
 
     [ValidateRange(1, 30)]
-    [int]$RecentDays = 2
+    [int]$RecentDays = 2,
+
+    [switch]$EnableAutoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -68,32 +70,22 @@ if ($LASTEXITCODE -ne 0) {
 
 $startupFolder = [Environment]::GetFolderPath('Startup')
 $shortcutPath = Join-Path $startupFolder 'SocialAI Local Collector.lnk'
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($shortcutPath)
-$shortcut.TargetPath = $powershellPath
-$shortcut.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtimeAgent`" -SettingsPath `"$settingsPath`""
-$shortcut.WorkingDirectory = $runtimeRoot
-$shortcut.WindowStyle = 7
-$shortcut.Description = 'SocialAI local Codex and ChatGPT export collector'
-$shortcut.Save()
+if ($EnableAutoStart) {
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($shortcutPath)
+    $shortcut.TargetPath = $powershellPath
+    $shortcut.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtimeAgent`" -SettingsPath `"$settingsPath`""
+    $shortcut.WorkingDirectory = $runtimeRoot
+    $shortcut.WindowStyle = 7
+    $shortcut.Description = 'SocialAI optional local Codex and ChatGPT export collector'
+    $shortcut.Save()
 
-if (Get-ScheduledTask -TaskName 'SocialAI Local Collector' -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskName 'SocialAI Local Collector' -Confirm:$false
+    $arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtimeAgent`" -SettingsPath `"$settingsPath`""
+    Start-Process -FilePath $powershellPath -ArgumentList $arguments -WindowStyle Hidden
 }
-
-$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtimeAgent`" -SettingsPath `"$settingsPath`""
-$runningAgents = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" |
-    Where-Object { $_.CommandLine -like "*$runtimeAgent*" }
-foreach ($process in $runningAgents) {
-    Stop-Process -Id $process.ProcessId -Force
-}
-if ($runningAgents) {
-    Start-Sleep -Seconds 1
-}
-Start-Process -FilePath $powershellPath -ArgumentList $arguments -WindowStyle Hidden
 
 Write-Host "Collector agent installed for Windows user $env:USERNAME."
-Write-Host "Schedule: every $IntervalMinutes minute(s), starting automatically at sign-in."
+Write-Host $(if ($EnableAutoStart) { "Automatic collection enabled: every $IntervalMinutes minute(s), starting at sign-in." } else { 'Automatic collection remains OFF. Re-run with -EnableAutoStart to opt in.' })
 Write-Host "Settings: $settingsPath"
-Write-Host "Startup shortcut: $shortcutPath"
+if ($EnableAutoStart) { Write-Host "Startup shortcut: $shortcutPath" }
 Write-Host 'Threads publishing remains DRY_RUN/LIVE independently on Cloudflare.'

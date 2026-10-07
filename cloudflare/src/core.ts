@@ -1,6 +1,9 @@
 export type CandidateStatus = "Draft" | "Pending" | "Approved" | "Rejected" | "Published" | "Failed";
 export type RiskLevel = "Safe" | "Review" | "Sensitive" | "Blocked";
 export type GenerationType = "Original" | "Merged" | "Rewrite";
+export type PublicationState = "Idle" | "DryRunSimulated" | "Publishing" | "Succeeded" | "Failed" | "Uncertain" | "UnverifiedLegacy";
+export const THREADS_TEXT_LIMIT = 500;
+export const DEFAULT_KST_SLOTS = ["18:00", "19:00", "20:00", "21:00"] as const;
 
 export interface Candidate {
   id: string;
@@ -27,6 +30,73 @@ export interface SanitizationResult {
   risk: RiskLevel;
   privacyScore: number;
   reasons: string[];
+}
+
+export interface ParsedMarkdown {
+  raw: string;
+  body: string;
+  metadata: Record<string, string | string[]>;
+  sourceType: string;
+  contentType: string;
+  title: string;
+  tags: string[];
+}
+
+export interface ContentPreflight {
+  allowed: boolean;
+  reasons: string[];
+  sanitizedContent: string;
+  risk: RiskLevel;
+  privacyScore: number;
+}
+
+export interface ParsedGeneratedPost {
+  title: string;
+  content: string;
+}
+
+export function parseGeneratedPosts(value: string): ParsedGeneratedPost[] {
+  const cleaned = value.trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  if (!cleaned) return [];
+
+  const normalize = (items: unknown[]): ParsedGeneratedPost[] => items
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+    .map((item) => ({
+      title: typeof item.title === "string" ? item.title.trim() : "",
+      content: typeof item.content === "string" ? item.content.trim() : "",
+    }))
+    .filter((item) => item.content.length > 0);
+
+  const candidates = [cleaned, cleaned.match(/\{[\s\S]*\}/)?.[0], cleaned.match(/\[[\s\S]*\]/)?.[0]]
+    .filter((item): item is string => Boolean(item));
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (Array.isArray(parsed)) return normalize(parsed);
+      if (parsed && typeof parsed === "object") {
+        const object = parsed as Record<string, unknown>;
+        for (const key of ["posts", "items", "candidates"]) {
+          if (Array.isArray(object[key])) return normalize(object[key] as unknown[]);
+        }
+        const single = normalize([object]);
+        if (single.length) return single;
+      }
+    } catch {
+      // Some small instruction models add prose around otherwise usable output.
+    }
+  }
+
+  const plain = cleaned
+    .replace(/^(?:본문|content)\s*[:：]\s*/i, "")
+    .trim();
+  if (plain.length >= 40 && !/[\[{][\s\S]*[\]}]/.test(plain)
+    && !/(?:작성할 수 없|정보가 부족|제공할 수 없|cannot|insufficient information)/i.test(plain)) {
+    return [{ title: "", content: plain }];
+  }
+  return [];
 }
 
 const rules: ReadonlyArray<{ reason: string; expression: RegExp }> = [
@@ -99,6 +169,119 @@ export function resolveKstSlotUtc(now: Date, slot: string): string {
   const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
   const date = kst.toISOString().slice(0, 10);
   return new Date(`${date}T${slot}:00+09:00`).toISOString();
+}
+
+export function nextAvailableKstSlot(now: Date, occupiedUtc: ReadonlySet<string>, slots: readonly string[] = DEFAULT_KST_SLOTS): string {
+  for (let dayOffset = 0; dayOffset < 366; dayOffset++) {
+    const probe = new Date(now.getTime() + dayOffset * 24 * 60 * 60 * 1000);
+    for (const slot of slots) {
+      const value = resolveKstSlotUtc(probe, slot);
+      if (Date.parse(value) <= now.getTime()) continue;
+      if (!occupiedUtc.has(value)) return value;
+    }
+  }
+  throw new Error("No available schedule slot");
+}
+
+export function validateManualSchedule(value: string, now = new Date()): string {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) throw new Error("invalid_schedule");
+  if (parsed.getTime() <= now.getTime()) throw new Error("schedule_must_be_future");
+  return parsed.toISOString();
+}
+
+export function stripMarkdownMetadata(value: string): string {
+  let result = value.replace(/^\uFEFF/, "");
+  result = result.replace(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/, "");
+  result = result
+    .replace(/^\s*(?:source|date|tags|출처|날짜|태그)\s*:\s*.*$/gim, "")
+    .replace(/^#{1,6}\s+(?:배경|핵심 내용|배운 점)\s*$/gim, "")
+    .replace(/```(?:json|yaml|yml)?\s*[\s\S]*?```/gi, (block) => block.length > 1200 ? "" : block)
+    .replace(/\n{3,}/g, "\n\n");
+  return result.trim();
+}
+
+export function parseMarkdown(value: string): ParsedMarkdown {
+  const raw = value.replace(/^\uFEFF/, "").trim();
+  const metadata: Record<string, string | string[]> = {};
+  let body = raw;
+  const match = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/);
+  if (match) {
+    body = raw.slice(match[0].length).trim();
+    const lines = match[1]!.split(/\r?\n/);
+    let listKey: string | null = null;
+    for (const line of lines) {
+      const item = line.match(/^\s*-\s+(.+)$/);
+      if (item && listKey) {
+        const current = Array.isArray(metadata[listKey]) ? metadata[listKey] as string[] : [];
+        metadata[listKey] = [...current, item[1]!.trim()];
+        continue;
+      }
+      const pair = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+      if (!pair) { listKey = null; continue; }
+      const key = pair[1]!.toLowerCase();
+      const text = pair[2]!.trim();
+      listKey = key;
+      if (/^\[.*\]$/.test(text)) {
+        metadata[key] = text.slice(1, -1).split(",").map((part) => part.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+      } else {
+        metadata[key] = text;
+      }
+    }
+  }
+  const tagsValue = metadata.tags;
+  const tags = Array.isArray(tagsValue) ? tagsValue : typeof tagsValue === "string" ? tagsValue.split(",").map((tag) => tag.trim()).filter(Boolean) : [];
+  const heading = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+  const titleValue = typeof metadata.title === "string" ? metadata.title.trim() : "";
+  const source = typeof metadata.source === "string" ? metadata.source.trim() : "manual";
+  const type = typeof metadata.type === "string" ? metadata.type.trim() : "Learning";
+  return {
+    raw,
+    body,
+    metadata,
+    sourceType: source || "manual",
+    contentType: type || "Learning",
+    title: titleValue || heading || body.split(/\r?\n|[.!?。]/).map((item) => item.trim()).find(Boolean)?.slice(0, 80) || "새 원재료",
+    tags,
+  };
+}
+
+export function preflightContent(value: string, blockedTerms: string[] = []): ContentPreflight {
+  const cleaned = sanitize(value, blockedTerms);
+  const plain = stripMarkdownMetadata(cleaned.sanitizedContent)
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#>*_`\-[\]()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const reasons = [...cleaned.reasons];
+  if (plain.length < 80) reasons.push("too_short");
+  if (/^(?:npm|pnpm|yarn|dotnet|msbuild|git)\s|(?:error|warning)\s+[A-Z]{1,5}\d+|^at\s+\S+\s+\(/gim.test(value)) reasons.push("log_like_content");
+  if (/(?:node_modules|\bbin[\\/]|\bobj[\\/]|TestResults|dist[\\/]|build[\\/])/i.test(value)) reasons.push("generated_or_build_output");
+  const blocked = cleaned.risk === "Sensitive" || cleaned.risk === "Blocked" || reasons.some((reason) => ["too_short", "log_like_content", "generated_or_build_output"].includes(reason));
+  return { allowed: !blocked, reasons: [...new Set(reasons)], sanitizedContent: cleaned.sanitizedContent, risk: cleaned.risk, privacyScore: cleaned.privacyScore };
+}
+
+export function validateThreadsText(value: string): { valid: boolean; length: number; error?: string } {
+  const length = [...value.trim()].length;
+  if (length === 0) return { valid: false, length, error: "content_required" };
+  if (length > THREADS_TEXT_LIMIT) return { valid: false, length, error: "threads_text_too_long" };
+  return { valid: true, length };
+}
+
+export type PublishErrorCategory = "Authentication" | "RateLimit" | "Content" | "Network" | "Platform" | "UnknownResult" | "Unknown";
+
+export function classifyPublishError(status: number, phase: "create" | "publish", timedOut = false): {
+  category: PublishErrorCategory;
+  retryable: boolean;
+  uncertain: boolean;
+} {
+  if (timedOut && phase === "publish") return { category: "UnknownResult", retryable: false, uncertain: true };
+  if (timedOut || status === 0 || status === 408) return { category: "Network", retryable: phase === "create", uncertain: false };
+  if (status === 401 || status === 403) return { category: "Authentication", retryable: false, uncertain: false };
+  if (status === 429) return { category: "RateLimit", retryable: true, uncertain: false };
+  if (status === 400 || status === 422) return { category: "Content", retryable: false, uncertain: false };
+  if (status >= 500) return { category: "Platform", retryable: phase === "create", uncertain: phase === "publish" };
+  return { category: "Unknown", retryable: false, uncertain: phase === "publish" };
 }
 
 export async function sha256(value: string): Promise<string> {

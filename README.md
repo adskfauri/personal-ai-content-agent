@@ -1,8 +1,8 @@
 # SocialAI
 
-> Cloudflare management v2 development/deployment checklist: [docs/OPERATIONS_V2.md](docs/OPERATIONS_V2.md). Apply D1 migration 0002 before deploying code that uses soft-delete fields. Keep LIVE disabled until old approved reservations and actual Threads behavior are verified.
+공유할 가치가 있다고 고른 ChatGPT/Codex 내용을 Markdown으로 등록하고, 필요한 원재료만 AI로 Threads 글로 가공해 승인·예약·게시하는 개인용 콘텐츠 앱입니다. 운영 경로는 Cloudflare Workers + D1 + Workers AI + PWA이며 다중 사용자 SaaS, 결제, 유료 VM은 사용하지 않습니다.
 
-ChatGPT/Codex 대화 기록과 개발 활동에서 공유할 만한 근거를 찾고, 모바일에서 승인한 글만 Threads에 예약 게시하는 개인용 AI 콘텐츠 에이전트입니다. 기존 .NET Worker는 그대로 유지하고, PC가 꺼져 있어도 동작하는 Cloud API/Jobs, 설치형 PWA, 로컬 증분 수집기를 추가했습니다. 다중 사용자 SaaS, 결제, 조직 권한은 범위에 포함하지 않습니다.
+주 운영 방식은 `Markdown 업로드 → Inbox 선택 → AI 가공 → 후보 승인`입니다. 업로드·체크만으로는 AI가 호출되지 않으며 실행 전 오늘 사용량과 예상 사용량을 확인합니다. Codex JSONL/ChatGPT export 자동 수집은 보조 기능이고 기본 OFF입니다.
 
 기본 설정은 Threads 게시 `DRY_RUN`이므로 실행만으로 외부 게시가 발생하지 않습니다. Cloud에서는 `APPROVED`이고 예약 시각이 지난 후보만 게시 경로에 들어가며, `PENDING`과 `REJECTED`는 절대 게시하지 않습니다. 로컬 수집기의 `UPLOAD`는 게시가 아니라 마스킹된 활동을 D1으로 전송하는 모드입니다.
 
@@ -10,16 +10,16 @@ ChatGPT/Codex 대화 기록과 개발 활동에서 공유할 만한 근거를 �
 
 ```mermaid
 flowchart LR
-    CG[ChatGPT 공식 export] --> LC[Local Collector]
-    CX[Codex JSONL] --> LC
-    LC -->|마스킹 후 증분 sync| API[Cloud API]
-    API --> D1[(Cloudflare D1)]
-    D1 --> CURATE[17:30 KST Cron]
-    CURATE --> PWA[모바일 PWA<br/>후보·합치기·수정]
-    PWA -->|OK / Edit / NO| D1
-    D1 --> PUB[18/19/20/21 KST Cron]
+    CG[ChatGPT / Codex] --> MD[공통 Markdown]
+    MD --> PWA[모바일 PWA 업로드]
+    PWA --> INBOX[(D1 Inbox)]
+    INBOX -->|선택 + 명시적 확인만| AI[Workers AI]
+    AI --> CAND[게시 후보]
+    CAND -->|OK / Edit / NO| PWA
+    PWA --> D1[(D1 예약/이력)]
+    D1 --> PUB[매분 예약 복구 Cron]
     PUB -->|APPROVED only| TH[Threads 공식 API]
-    API --> PUSH[Web Push<br/>Telegram fallback]
+    PUB --> PUSH[Web Push<br/>Telegram fallback]
 ```
 
 서버 구성과 계정 연결은 [배포 가이드](docs/DEPLOYMENT.md), 비용 경계는 [비용 가이드](docs/COST.md)를 따릅니다.
@@ -70,9 +70,9 @@ SocialAI.sln
    └─ 중복, 전처리, 길이, Secret, 시간대, Retry, API 실패 테스트
 ```
 
-운영 기본 경로는 `cloudflare/`만 배포하면 되는 단일 Worker입니다. PWA 파일도 `cloudflare/public` 안에 있어 다른 프로젝트 폴더를 참조하지 않습니다. 같은 Worker가 API와 PWA를 제공하고, D1에 상태를 저장하며, Workers AI와 다섯 개의 Cron Trigger로 큐레이션·게시를 수행합니다. 유료 플랜이나 체험 크레딧은 사용하지 않습니다. 기존 `SocialAI.Cloud` .NET 구현은 로컬 실행과 다른 호스팅으로 이동할 때 사용할 수 있도록 유지하지만 운영 배포 대상은 아닙니다.
+운영 기본 경로는 `cloudflare/`만 배포하면 되는 단일 Worker입니다. 같은 Worker가 API와 PWA를 제공하고 D1에 상태를 저장합니다. 매분 Cron은 승인된 예약 글만 처리하며 원재료를 자동으로 AI에 보내지 않습니다. 유료 플랜이나 체험 크레딧은 사용하지 않습니다. 기존 `SocialAI.Cloud` .NET 구현은 대체 구현으로 유지하지만 운영 배포 대상은 아닙니다.
 
-Cloudflare는 로컬 C드라이브에 접근하지 않습니다. Windows의 `SocialAI.Collector`가 `%USERPROFILE%\.codex\sessions`와 선택한 ChatGPT export를 읽고, 먼저 개인정보를 제거한 결과만 HTTPS로 Worker에 전송합니다. `scripts/Install-CollectorAgent.ps1`가 로그인 시 숨김 실행되는 로컬 에이전트를 설치하고, 에이전트가 30분 간격으로 수집합니다.
+Cloudflare는 로컬 C드라이브에 접근하지 않습니다. 선택 기능인 `SocialAI.Collector`만 `%USERPROFILE%\.codex\sessions`를 증분 읽고 로컬에서 민감정보를 마스킹한 뒤 전송합니다. 설치 스크립트의 기본값은 자동 실행 OFF이며 `-EnableAutoStart`를 명시했을 때만 로그인 시 실행됩니다. 수집 결과도 곧바로 AI 처리되지 않습니다.
 
 ## Cloud/PWA 빠른 로컬 실행
 

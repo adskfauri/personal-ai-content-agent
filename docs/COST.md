@@ -5,7 +5,7 @@
 - Cloudflare Workers Free: API, PWA 정적 파일, Threads 호출
 - Cloudflare D1 Free: 활동, 후보, 승인 이력, 게시 잠금, Push 구독
 - Workers AI Free: 근거 기반 글 작성
-- Workers Cron Triggers: 17:30 큐레이션과 18/19/20/21시 게시 확인
+- Workers Cron Triggers: 매분 예약 확인과 17:30 상태 점검(자동 AI 큐레이션 없음)
 - Web Push 우선, Telegram Bot fallback
 - GitHub Actions 무료 제공량 안에서 수동 배포
 
@@ -31,9 +31,10 @@ Azure 체험 크레딧, Azure 구독, 유료 VM, 유료 DB, 유료 컨테이너 
 
 ## 애플리케이션 자체 가드레일
 
-- AI 호출 최대 12회/일, 기본 글 생성 최대 4건/일
-- Cron 정확히 5개만 사용
+- AI 호출 기본 최대 12회/일, 배치 최대 4건이며 D1 설정에서 조정
+- 업로드/선택/중복·민감정보 사전검사는 AI 호출 0회
+- Cron 2개만 사용하고 Cron에서는 원재료 AI 가공 금지
 - D1 query는 index와 제한된 조회 건수 사용
 - 기본 `DRY_RUN`; 명시적으로 설정을 바꾸기 전에는 Threads 실게시 안 함
-- AI 무료 한도/장애 시 근거 문장을 그대로 사용하는 fallback
+- AI 길이 초과 결과는 rewrite 한 번 후에도 초과하면 NeedsReview로 두며 substring 절단 금지
 - D1 무료 한도 초과 시 다른 유료 서비스로 자동 fallback하지 않음
