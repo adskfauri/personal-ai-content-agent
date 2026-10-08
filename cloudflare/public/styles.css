@@ -12,3 +12,4 @@
 @supports(height:100dvh){#candidate-dialog{height:min(88dvh,850px);max-height:88dvh}}
 @media(max-width:480px){#candidate-dialog{height:92vh;max-height:92vh}.content-submit-actions{grid-template-columns:1fr}.content-submit-actions button{width:100%}}
 @supports(height:100dvh){@media(max-width:480px){#candidate-dialog{height:92dvh;max-height:92dvh}}}
+.mode-banner{display:flex;align-items:center;justify-content:space-between;gap:12px}.mode-banner>div{display:grid;gap:4px}.mode-banner .muted{margin:0}.advanced-details>summary,.detail-section>summary{cursor:pointer;color:var(--accent2);font-weight:750;padding:4px 0}.advanced-details[open]{display:grid;gap:12px}.check-setting{display:flex;align-items:center;gap:10px;margin:12px 0}.check-setting input{width:20px;height:20px;margin:0;accent-color:var(--accent)}.weekly-report p{margin:5px 0}

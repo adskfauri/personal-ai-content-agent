@@ -55,16 +55,30 @@ async function switchTab(tab, updateHash = true) {
 
 async function loadHome() {
   const config = await fetch('/api/config').then(response => response.json()); state.config = config; const mode = $('#mode-banner');
-  mode.className = `mode-banner ${config.publishMode === 'LIVE' ? 'live' : ''}`;
-  mode.textContent = config.publishMode === 'LIVE' ? 'LIVE · 승인된 예약 글은 실제 Threads에 게시됩니다.' : 'DRY_RUN · 실제 Threads 게시 없이 안전하게 시뮬레이션합니다.';
   const [dashboard, sources] = await Promise.all([api('/api/dashboard'), api('/api/sources')]); state.dashboard = dashboard;
+  const stopped = dashboard.operations.emergencyStopped;
+  mode.className = `mode-banner ${stopped ? 'live' : ''}`;
+  $('#auto-mode-indicator').textContent = stopped ? 'AUTO MODE · 오늘 중지됨' : dashboard.operations.autoModeEnabled ? 'AUTO MODE · ON' : 'AUTO MODE · OFF';
+  $('#publish-mode-note').textContent = config.publishMode === 'LIVE' ? '예약 시각에 실제 Threads 게시' : 'DRY_RUN · 실제 Threads 게시 없이 시뮬레이션';
+  $('#emergency-stop-button').textContent = stopped ? '자동 게시 다시 켜기' : '오늘 자동 게시 중지';
   const summary = $('#summary'); summary.replaceChildren();
-  [['Inbox', dashboard.counts.inbox], ['확인 필요', dashboard.counts.pending], ['승인', dashboard.counts.approved], ['예약', dashboard.counts.scheduled], ['게시 성공', dashboard.counts.published], ['실패', dashboard.counts.failed]].forEach(([label, value]) => {
+  [['게시 완료', dashboard.today?.published], ['게시 예정', dashboard.today?.scheduled], ['문제', dashboard.today?.issueCount]].forEach(([label, value]) => {
     const item = el('div', 'summary-item'); item.append(el('strong', '', String(value ?? 0)), el('span', '', label)); summary.append(item);
   });
   const next = $('#next-post'); next.replaceChildren();
-  if (dashboard.nextPost) next.append(el('strong', '', dashboard.nextPost.title), el('time', '', fmt(dashboard.nextPost.scheduledAtUtc)));
-  else next.append(el('p', 'muted', '예약된 게시글이 없습니다. 후보를 승인하면 다음 빈 슬롯에 자동 배정됩니다.'));
+  if (dashboard.nextPost) {
+    next.append(el('strong', '', dashboard.nextPost.title), el('time', '', fmt(dashboard.nextPost.scheduledAtUtc)));
+    const actions = el('div', 'card-actions');
+    actions.append(button('게시', () => quickPublish(dashboard.nextPost), 'approve'), button('건너뛰기', () => candidateAction(dashboard.nextPost.id, 'skip')));
+    next.append(actions);
+  } else next.append(el('p', 'muted', dashboard.emptyReason === 'NO_NEW_MATERIAL' ? '오늘 게시할 좋은 콘텐츠가 없습니다.' : '다음 게시 후보를 준비하고 있습니다.'));
+  const weekly = dashboard.today?.weekly || {}; const report = $('#weekly-report'); report.replaceChildren();
+  if (!weekly.metricsAvailable) report.append(el('p', 'muted', '성과 데이터가 모이면 주간 요약을 표시합니다.'));
+  else {
+    report.append(el('p', '', `게시 ${weekly.posts}개 · 조회 ${weekly.metrics.views ?? '수집 불가'} · 좋아요 ${weekly.metrics.likes ?? '수집 불가'} · 댓글 ${weekly.metrics.replies ?? '수집 불가'}`));
+    report.append(el('p', 'muted', `리포스트 ${weekly.metrics.reposts ?? '수집 불가'} · 인용 ${weekly.metrics.quotes ?? '수집 불가'} · 공유 ${weekly.metrics.shares ?? '수집 불가'}`));
+    if (weekly.topTopics?.length) report.append(el('p', 'muted', `반응이 좋았던 주제: ${weekly.topTopics.map(item => item.topic).join(' · ')}`));
+  }
   const operations = $('#operation-grid'); operations.replaceChildren();
   [['예약 실행', dashboard.operations.schedulerHealthy ? '정상' : '확인 필요', dashboard.operations.schedulerHealthy], ['최근 실행', fmt(dashboard.operations.schedulerLastRunUtc), dashboard.operations.schedulerHealthy], ['최근 AI', fmt(dashboard.operations.lastAiUtc), true], ['최근 게시', fmt(dashboard.operations.lastPublishedUtc), true]].forEach(([label, value, good]) => {
     const item = el('div', 'operation-item'); const small = el('small', '', label); const line = el('div'); line.append(el('span', `status-dot ${good ? '' : 'bad'}`), document.createTextNode(value)); item.append(small, line); operations.append(item);
@@ -73,7 +87,7 @@ async function loadHome() {
   const cloudflareUsage = usage.byProvider?.CLOUDFLARE_WORKERS_AI?.total || 0; const selfHostedUsage = usage.byProvider?.SELF_HOSTED?.total || 0;
   $('#ai-usage-total').textContent = `${usage.total} / ${usage.dailyLimit}`; $('#ai-usage-detail').textContent = `Cloudflare ${cloudflareUsage} · Self-hosted ${selfHostedUsage} · 실패 ${usage.failed} · 배치 최대 ${usage.batchLimit}`;
   $('#ai-usage-bar').style.width = `${Math.min(100, usage.total / Math.max(1, usage.dailyLimit) * 100)}%`;
-  renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${config.publishMode} · ${fmt(new Date().toISOString())} 갱신`;
+  renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : dashboard.operations.schedulerHealthy ? '자동 운영 정상' : '자동 운영 확인 필요'} · ${fmt(new Date().toISOString())} 갱신`;
 }
 function renderSources(sources) { const target = $('#source-list'); target.replaceChildren(); sources.forEach(source => { const item = el('div', 'compact-item'); item.append(el('strong', '', source.source_type), el('p', '', `${source.execution_mode} · 마지막 성공 ${fmt(source.last_success_at_utc)} · 최근 ${source.last_item_count || 0}건${source.last_error ? ` · 오류: ${source.last_error}` : ''}`)); target.append(item); }); }
 function updateNotificationBadge(count) { const badge = $('#notification-badge'); badge.hidden = !count; badge.textContent = count > 99 ? '99+' : String(count || ''); }
@@ -245,7 +259,7 @@ function renderCandidateFilters() { const target = $('#candidate-filters'); targ
 function renderCandidates() { const target = $('#candidate-list'); target.replaceChildren(); $('#candidate-empty').hidden = state.candidates.length > 0;
   state.candidates.forEach(candidate => { const card = el('article', `candidate-card ${state.selected.has(candidate.id) ? 'selected' : ''}`); const header = document.createElement('header'); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.className = 'checkbox'; checkbox.checked = state.selected.has(candidate.id); checkbox.disabled = candidate.status === 'Published'; checkbox.addEventListener('change', () => { checkbox.checked ? state.selected.add(candidate.id) : state.selected.delete(candidate.id); renderCandidates(); updateSelection(); });
     const meta = el('div', 'candidate-meta'); meta.append(el('span', `chip ${candidate.risk.toLowerCase()}`, candidate.risk), el('span', 'chip', candidate.status), el('span', 'chip', candidate.sourceType)); header.append(meta, checkbox);
-    const quality = `${[...candidate.content].length}/${state.config?.threadsTextLimit || 800}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk === 'Safe' ? 'Safe' : candidate.risk}${candidate.needsReview ? ' · 길이 검토 필요' : ''}`;
+    const quality = `품질 ${candidate.contentScore ?? 0}/100 · ${[...candidate.content].length}/${state.config?.threadsTextLimit || 800}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk} · ${candidate.duplicateCheckPassed === false ? '유사 글 검토 필요' : '중복 검사 통과'}${candidate.needsReview ? ' · 길이 검토 필요' : ''}`;
     card.append(header, el('h3', '', candidate.title), el('p', 'candidate-preview', candidate.content), el('p', 'tiny-status', quality), el('p', 'candidate-time', candidate.status === 'Approved' ? `예약 ${fmt(candidate.scheduledAtUtc)}` : `${candidate.contentType} · ${fmt(candidate.createdAtUtc)}`));
     const actions = el('div', 'card-actions'); actions.append(button('상세', () => openCandidate(candidate.id)));
     if (candidate.status === 'Pending') actions.append(button('NO', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
@@ -255,7 +269,7 @@ function renderCandidates() { const target = $('#candidate-list'); target.replac
     card.append(actions); card.addEventListener('dblclick', () => openCandidate(candidate.id)); target.append(card); }); updateSelection(); }
 function updateSelection() { $('#selection-count').textContent = state.selected.size; $('#selection-bar').hidden = state.selected.size < 1; $('#merge-button').disabled = state.selected.size < 2 || state.selected.size > 6; $('#select-all').checked = state.candidates.length > 0 && state.candidates.every(item => state.selected.has(item.id)); }
 function renderPagination(target, page, totalPages, change) { target.replaceChildren(); if (totalPages <= 1) return; const previous = button('이전', () => change(page - 1)); previous.disabled = page <= 1; const next = button('다음', () => change(page + 1)); next.disabled = page >= totalPages; target.append(previous, el('span', 'muted', `${page} / ${totalPages}`), next); }
-async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : action === 'skip' ? '이번 게시를 건너뛰었습니다.' : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else if (state.tab === 'home') await loadHome(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 
 async function openCandidate(id) { try { const detail = await api(`/api/candidates/${id}`); renderCandidateDetail(detail); $('#candidate-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 function renderCandidateDetail(detail) { const candidate = detail.candidate; $('#candidate-dialog-title').textContent = candidate.title; const target = $('#candidate-detail'); target.replaceChildren();
@@ -266,7 +280,7 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   const actions = el('div', 'detail-actions');
   if (candidate.status === 'Pending') actions.append(button('수정', () => editCandidatePrompt(candidate)), button('거절', () => candidateAction(candidate.id, 'reject'), 'danger'), button('승인·자동 예약', () => candidateAction(candidate.id, 'approve'), 'primary'));
   if (candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => editCandidatePrompt(candidate)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'primary'));
-  if (candidate.status === 'Approved') actions.append(button('시간 변경', () => schedulePrompt(candidate)), button('승인 취소', () => candidateAction(candidate.id, 'cancel-approval')), button('지금 게시', () => publishNow(candidate), 'primary'));
+  if (candidate.status === 'Approved') actions.append(button('시간 변경', () => schedulePrompt(candidate)), button('건너뛰기', () => candidateAction(candidate.id, 'skip')), button('지금 게시', () => publishNow(candidate), 'primary'));
   if (!candidate.deletedAtUtc && candidate.publicationState !== 'Publishing') actions.append(button('삭제', () => confirm('휴지통으로 이동할까요?') && candidateAction(candidate.id, 'delete'), 'danger'));
   if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'primary'));
   target.append(final, meta, raw, history, actions);
@@ -274,6 +288,8 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
 async function editCandidatePrompt(candidate) { const content = prompt('게시글을 수정하세요. (800자 이내)', candidate.content); if (content === null) return; try { await api(`/api/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ title: candidate.title, content }) }); toast('수정 내용을 저장했습니다.', 'success'); $('#candidate-dialog').close(); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 async function schedulePrompt(candidate) { const value = prompt('한국시간 예약 시각을 입력하세요. (YYYY-MM-DDTHH:mm)', localInputValue(candidate.scheduledAtUtc)); if (!value) return; await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
 async function publishNow(candidate) { const mode = state.config?.publishMode || 'DRY_RUN'; const message = mode === 'LIVE' ? `"${candidate.title}"을 지금 실제 Threads에 게시합니다. 계속할까요?` : `DRY_RUN 시뮬레이션만 실행합니다. 실제 Threads에는 게시되지 않습니다. 계속할까요?`; if (!confirm(message)) return; await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
+async function quickPublish(candidate) { await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
+async function toggleEmergencyStop() { const stopped = state.dashboard?.operations?.emergencyStopped; try { await api(`/api/automation/${stopped ? 'resume' : 'stop'}`, { method: 'POST', body: '{}' }); toast(stopped ? '오늘 자동 게시를 다시 켰습니다.' : '오늘 자동 게시를 중지했습니다.', 'success'); await loadHome(); } catch (error) { toast(error.message, 'danger'); } }
 
 async function openMerge() { state.mergeIds = [...state.selected]; renderMergeSources(); $('#merge-dialog').showModal(); await regenerateMerge(); }
 function renderMergeSources() { const target = $('#merge-sources'); target.replaceChildren(); state.mergeIds.forEach((id, index) => { const candidate = state.candidates.find(item => item.id === id); const item = el('div', 'sortable-item'); item.append(button('↑', () => moveMerge(index, -1)), button('↓', () => moveMerge(index, 1)), el('span', '', candidate?.title || id), button('×', () => { state.mergeIds.splice(index, 1); renderMergeSources(); })); target.append(item); }); }
@@ -290,9 +306,44 @@ async function loadHistory(page = 1) { const data = await api(`/api/publish-hist
   data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${item.state} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id) { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `게시 시도 ${data.total}건`;
 }
 async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); if (item.action_url) location.hash = item.action_url.replace('/#', ''); row.classList.remove('unread'); }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
-async function openSettings() { $('#admin-key').value = state.apiKey; renderAuthPanel(); try { const [settings, prompts] = await Promise.all([api('/api/settings'), api('/api/prompts')]); $('#writing-style').value = settings.writing_style || ''; $('#daily-ai-limit').value = settings.daily_ai_limit || 12; $('#batch-ai-limit').value = settings.batch_ai_limit || 4; $('#default-slots').value = JSON.parse(settings.default_slots_kst || '["18:00","19:00","20:00","21:00"]').join(','); $('#ai-provider').value = settings.aiProvider || 'CLOUDFLARE_WORKERS_AI'; $('#ai-model').value = settings.aiModel || ''; $('#self-hosted-endpoint').value = settings.selfHostedEndpoint || ''; $('#ai-fallback-provider').value = settings.fallbackProvider || 'CLOUDFLARE_WORKERS_AI'; $('#ai-fallback-model').value = settings.fallbackModel || ''; $('#ai-fallback-enabled').checked = Boolean(settings.fallbackEnabled); $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`; state.prompts = prompts.items; loadPromptEditor(); } catch {} $('#settings-dialog').showModal(); }
+async function openSettings() {
+  $('#admin-key').value = state.apiKey; renderAuthPanel();
+  try {
+    const [settings, prompts] = await Promise.all([api('/api/settings'), api('/api/prompts')]);
+    $('#writing-style').value = settings.writing_style || ''; $('#daily-ai-limit').value = settings.daily_ai_limit || 12;
+    $('#batch-ai-limit').value = settings.batch_ai_limit || 4;
+    $('#default-slots').value = JSON.parse(settings.default_slots_kst || '["18:00","19:00","20:00","21:00"]').join(',');
+    $('#auto-mode-enabled').checked = settings.auto_mode_enabled !== 'false'; $('#gap-filler-enabled').checked = settings.gap_filler_enabled !== 'false';
+    $('#github-collection-enabled').checked = settings.automatic_github_collection !== 'false'; $('#web-search-enabled').checked = settings.web_search_enabled !== 'false';
+    $('#no-response-publish-enabled').checked = settings.auto_publish_no_response !== 'false'; $('#auto-max-posts').value = settings.auto_max_posts_per_day || 4;
+    let blocked = []; try { blocked = JSON.parse(settings.blocked_terms || '[]'); } catch { blocked = (settings.blocked_terms || '').split(',').map(value => value.trim()).filter(Boolean); }
+    $('#blocked-terms').value = Array.isArray(blocked) ? blocked.join(', ') : '';
+    $('#web-search-status').textContent = settings.web_search_configured ? 'Brave Search API가 연결되어 있으면 공식 출처만 검색합니다.' : 'BRAVE_SEARCH_API_KEY가 설정되지 않아 검색 fallback은 현재 대기 상태입니다.';
+    $('#ai-provider').value = settings.aiProvider || 'CLOUDFLARE_WORKERS_AI'; $('#ai-model').value = settings.aiModel || '';
+    $('#self-hosted-endpoint').value = settings.selfHostedEndpoint || ''; $('#ai-fallback-provider').value = settings.fallbackProvider || 'CLOUDFLARE_WORKERS_AI';
+    $('#ai-fallback-model').value = settings.fallbackModel || ''; $('#ai-fallback-enabled').checked = Boolean(settings.fallbackEnabled);
+    $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
+    state.prompts = prompts.items; loadPromptEditor();
+  } catch {}
+  $('#settings-dialog').showModal();
+}
 function renderAuthPanel() { const auth = state.auth || {}; $('#auth-status').textContent = auth.authenticated ? `${auth.email} 로그인됨` : auth.googleEnabled ? 'Google 로그인이 필요합니다.' : 'Google 인증 미설정 · 로컬/이전 키 모드'; $('#google-login').hidden = !auth.googleEnabled || auth.authenticated; $('#logout-button').hidden = !auth.authenticated; $('#legacy-key-field').hidden = auth.googleEnabled && !auth.localDevelopment; }
-async function saveSettings() { if (!state.auth?.googleEnabled || state.auth.localDevelopment) { state.apiKey = $('#admin-key').value.trim(); localStorage.setItem('socialai-key', state.apiKey); } try { await api('/api/settings', { method: 'PUT', body: JSON.stringify({ writingStyle: $('#writing-style').value, dailyAiLimit: Number($('#daily-ai-limit').value), batchAiLimit: Number($('#batch-ai-limit').value), defaultSlotsKst: $('#default-slots').value.split(',').map(value => value.trim()).filter(Boolean), aiProvider: $('#ai-provider').value, aiModel: $('#ai-model').value.trim(), selfHostedEndpoint: $('#self-hosted-endpoint').value.trim(), fallbackProvider: $('#ai-fallback-provider').value, fallbackModel: $('#ai-fallback-model').value.trim(), fallbackEnabled: $('#ai-fallback-enabled').checked }) }); $('#settings-dialog').close(); toast('설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false); } catch (error) { toast(error.message, 'danger'); } }
+async function saveSettings() {
+  if (!state.auth?.googleEnabled || state.auth.localDevelopment) { state.apiKey = $('#admin-key').value.trim(); localStorage.setItem('socialai-key', state.apiKey); }
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify({
+      writingStyle: $('#writing-style').value, dailyAiLimit: Number($('#daily-ai-limit').value), batchAiLimit: Number($('#batch-ai-limit').value),
+      defaultSlotsKst: $('#default-slots').value.split(',').map(value => value.trim()).filter(Boolean),
+      aiProvider: $('#ai-provider').value, aiModel: $('#ai-model').value.trim(), selfHostedEndpoint: $('#self-hosted-endpoint').value.trim(),
+      fallbackProvider: $('#ai-fallback-provider').value, fallbackModel: $('#ai-fallback-model').value.trim(), fallbackEnabled: $('#ai-fallback-enabled').checked,
+      autoModeEnabled: $('#auto-mode-enabled').checked, gapFillerEnabled: $('#gap-filler-enabled').checked,
+      automaticGithubCollection: $('#github-collection-enabled').checked, webSearchEnabled: $('#web-search-enabled').checked,
+      autoPublishNoResponse: $('#no-response-publish-enabled').checked, autoMaxPostsPerDay: Number($('#auto-max-posts').value),
+      blockedTerms: $('#blocked-terms').value.split(',').map(value => value.trim()).filter(Boolean)
+    }) });
+    $('#settings-dialog').close(); toast('설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
+  } catch (error) { toast(error.message, 'danger'); }
+}
 async function testAiConnection() { const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted'; try { const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider: $('#ai-provider').value, model: $('#ai-model').value.trim(), endpoint: $('#self-hosted-endpoint').value.trim() }) }); target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome(); } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; } }
 function loadPromptEditor() { const key = $('#prompt-key').value; const prompt = (state.prompts || []).find(item => item.prompt_key === key && item.status === 'Active') || (state.prompts || []).find(item => item.prompt_key === key); $('#prompt-content').value = prompt?.content || ''; state.promptDraftVersion = prompt?.status === 'Draft' ? prompt.version : null; $('#prompt-test-result').hidden = true; }
 async function savePromptDraft() { try { const result = await api('/api/prompts', { method: 'POST', body: JSON.stringify({ promptKey: $('#prompt-key').value, content: $('#prompt-content').value }) }); state.promptDraftVersion = result.version; toast(`Prompt v${result.version} 초안을 저장했습니다. 아직 운영에는 적용되지 않았습니다.`, 'success'); } catch (error) { toast(error.message, 'danger'); } }
@@ -312,9 +363,12 @@ $('#candidate-search').addEventListener('input', () => { clearTimeout(loadCandid
 $('#select-all').addEventListener('change', event => { state.candidates.forEach(item => { if (item.status !== 'Published') event.target.checked ? state.selected.add(item.id) : state.selected.delete(item.id); }); renderCandidates(); });
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
+$('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
+document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
 window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0] || 'home', false));
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
+navigator.serviceWorker?.addEventListener('message', event => { if (event.data?.type === 'refresh') switchTab(state.tab, false); });
 const shared = new URLSearchParams(location.search); if (shared.has('text') || shared.has('url')) { $('#input-title').value = shared.get('title') || ''; $('#input-content').value = [shared.get('text'), shared.get('url')].filter(Boolean).join('\n'); state.tab = 'content'; }
 async function initialize() { try { state.auth = await fetch('/api/auth/config').then(response => response.json()); renderAuthPanel(); const authError = shared.get('authError'); if (authError) toast(authError, 'danger'); } catch {} await switchTab(state.tab, false); }
 initialize();

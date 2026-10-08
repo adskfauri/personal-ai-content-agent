@@ -9,6 +9,93 @@ export const THREADS_MAIN_TEXT_LIMIT = 500;
 export const THREADS_ATTACHMENT_TEXT_LIMIT = 10_000;
 export const DEFAULT_KST_SLOTS = ["18:00", "19:00", "20:00", "21:00"] as const;
 
+export interface ContentScoreBreakdown {
+  quality: number;
+  interest: number;
+  hook: number;
+  personalRelevance: number;
+  freshness: number;
+  safety: number;
+  duplicate: number;
+  total: number;
+}
+
+export interface ScoredQueueItem { contentScore: number; risk: RiskLevel; duplicateCheckPassed: boolean; }
+
+const meaningfulTechWords = /\b(?:AI|LLM|Cloudflare|Worker|Docker|Git|OAuth|ASP\.NET|JavaScript|TypeScript|Cloud|Linux|Network|Automation|API|Architecture|D1|Threads|OAuth|인증|자동화|성능|보안|리팩터링|장애|오류|문제|해결|배포|구조|설계|비용|개선|학습|트러블슈팅)\b/i;
+const lowValueGithubActivity = /(?:\b(?:readme|typo|spelling|version bump|bump version|formatting|format only|lint|chore|lockfile|package-lock|pnpm-lock|yarn\.lock|dependabot)\b|오타|맞춤법|버전만|버전 숫자|공백 정리|포맷만|README만|문서 오타)/i;
+
+export function isMeaningfulGithubActivity(title: string, content: string): boolean {
+  const material = `${title}\n${content}`.trim();
+  if (material.length < 18 || lowValueGithubActivity.test(material)) return false;
+  return meaningfulTechWords.test(material) || /\b(?:fix|bug|feature|implement|refactor|perf|security|auth|migrat|automation|release|deploy|error|incident)\b/i.test(material);
+}
+
+export function scoreCandidateContent(input: {
+  title: string;
+  content: string;
+  sourceType: string;
+  privacyScore?: number;
+  duplicateSimilarity?: number;
+  freshnessDays?: number;
+}): ContentScoreBreakdown {
+  const content = input.content.trim();
+  const length = [...content].length;
+  const sentenceCount = content.split(/[.!?。！？\n]+/).filter((part) => part.trim().length >= 8).length;
+  const quality = clamp(Math.round(35 + Math.min(28, length / 12) + Math.min(20, sentenceCount * 5) - (length > THREADS_TEXT_LIMIT ? 40 : 0)), 0, 100);
+  const interest = meaningfulTechWords.test(`${input.title} ${content}`) ? 82 : 55;
+  const firstLine = content.split(/\r?\n/)[0] ?? "";
+  const hook = clamp(52 + (firstLine.length >= 12 && firstLine.length <= 70 ? 20 : 0) + (/[?？！!]|왜|문제|생각보다|결론/.test(firstLine) ? 18 : 0), 0, 100);
+  const source = input.sourceType.toLowerCase();
+  const personalRelevance = source === "manual" || source === "github" || source === "evergreen" || source === "performance" ? 92 : 58;
+  const freshness = clamp(100 - Math.max(0, input.freshnessDays ?? 0) * 2, 25, 100);
+  const safety = clamp(100 - (input.privacyScore ?? 0) * 2, 0, 100);
+  const similarity = input.duplicateSimilarity ?? 0;
+  const duplicate = clamp(Math.round(100 * (1 - similarity)), 0, 100);
+  const total = Math.round(quality * 0.26 + interest * 0.18 + hook * 0.12 + personalRelevance * 0.18 + freshness * 0.10 + safety * 0.10 + duplicate * 0.06);
+  return { quality, interest, hook, personalRelevance, freshness, safety, duplicate, total };
+}
+
+export function semanticSimilarity(left: string, right: string): number {
+  const a = similarityTokens(left);
+  const b = similarityTokens(right);
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared++;
+  return shared / (a.size + b.size - shared);
+}
+
+export function pickWeighted<T extends ScoredQueueItem>(items: readonly T[], random = Math.random): T | null {
+  const eligible = items.filter((item) => item.risk === "Safe" || item.risk === "Review")
+    .filter((item) => item.duplicateCheckPassed && item.contentScore >= 60);
+  if (!eligible.length) return null;
+  const weights = eligible.map((item) => Math.exp((item.contentScore - 60) / 18));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  let cursor = Math.min(0.999999999, Math.max(0, random())) * total;
+  for (let index = 0; index < eligible.length; index++) {
+    cursor -= weights[index] ?? 0;
+    if (cursor < 0) return eligible[index] ?? null;
+  }
+  return eligible.at(-1) ?? null;
+}
+
+function similarityTokens(value: string): Set<string> {
+  const normalized = value.toLowerCase().normalize("NFKC").replace(/https?:\/\/\S+/g, " ");
+  const tokens = new Set(normalized.match(/[a-z0-9]+|[가-힣]+/g) ?? []);
+  const stopWords = new Set(["그리고", "하지만", "그래서", "정말", "이제", "그냥", "위해", "대한", "에서", "으로", "하는", "있는", "했다", "한다", "있다", "없다", "the", "and", "with", "that", "this", "from", "have", "into"]);
+  const result = new Set<string>();
+  for (const token of tokens) {
+    if (token.length < 2 || stopWords.has(token)) continue;
+    result.add(token);
+    if (/[가-힣]/.test(token)) {
+      for (let index = 0; index + 1 < token.length; index++) result.add(token.slice(index, index + 2));
+    }
+  }
+  return result;
+}
+
+function clamp(value: number, minimum: number, maximum: number): number { return Math.min(maximum, Math.max(minimum, value)); }
+
 export interface Candidate {
   id: string;
   topic: string;
@@ -142,7 +229,7 @@ export function sanitize(value: string, blockedTerms: string[] = []): Sanitizati
   const privacyScore = Math.min(100, uniqueReasons.length * 50);
   const risk: RiskLevel = uniqueReasons.includes("blocked_term")
     ? "Blocked"
-    : privacyScore >= 40
+    : uniqueReasons.includes("secret") || privacyScore >= 100
       ? "Sensitive"
       : privacyScore > 0
         ? "Review"
@@ -250,7 +337,7 @@ export function parseMarkdown(value: string): ParsedMarkdown {
   };
 }
 
-export function preflightContent(value: string, blockedTerms: string[] = []): ContentPreflight {
+export function preflightContent(value: string, blockedTerms: string[] = [], sourceRisk: RiskLevel = "Safe"): ContentPreflight {
   const cleaned = sanitize(value, blockedTerms);
   const plain = stripMarkdownMetadata(cleaned.sanitizedContent)
     .replace(/```[\s\S]*?```/g, " ")
@@ -258,11 +345,15 @@ export function preflightContent(value: string, blockedTerms: string[] = []): Co
     .replace(/\s+/g, " ")
     .trim();
   const reasons = [...cleaned.reasons];
+  if (sourceRisk === "Sensitive" || sourceRisk === "Blocked") reasons.push("source_privacy_requires_review");
   if (plain.length < 80) reasons.push("too_short");
   if (/^(?:npm|pnpm|yarn|dotnet|msbuild|git)\s|(?:error|warning)\s+[A-Z]{1,5}\d+|^at\s+\S+\s+\(/gim.test(value)) reasons.push("log_like_content");
   if (/(?:node_modules|\bbin[\\/]|\bobj[\\/]|TestResults|dist[\\/]|build[\\/])/i.test(value)) reasons.push("generated_or_build_output");
-  const blocked = cleaned.risk === "Sensitive" || cleaned.risk === "Blocked" || reasons.some((reason) => ["too_short", "log_like_content", "generated_or_build_output"].includes(reason));
-  return { allowed: !blocked, reasons: [...new Set(reasons)], sanitizedContent: cleaned.sanitizedContent, risk: cleaned.risk, privacyScore: cleaned.privacyScore };
+  const blocked = sourceRisk === "Sensitive" || sourceRisk === "Blocked" || cleaned.risk === "Sensitive" || cleaned.risk === "Blocked"
+    || reasons.some((reason) => ["too_short", "log_like_content", "generated_or_build_output"].includes(reason));
+  const riskOrder: RiskLevel[] = ["Safe", "Review", "Sensitive", "Blocked"];
+  const risk = riskOrder.indexOf(sourceRisk) > riskOrder.indexOf(cleaned.risk) ? sourceRisk : cleaned.risk;
+  return { allowed: !blocked, reasons: [...new Set(reasons)], sanitizedContent: cleaned.sanitizedContent, risk, privacyScore: cleaned.privacyScore };
 }
 
 export function validateThreadsText(value: string): { valid: boolean; length: number; error?: string } {

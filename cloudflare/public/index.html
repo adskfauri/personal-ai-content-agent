@@ -21,12 +21,15 @@
 
   <main id="app" class="content">
     <section class="view active" data-view="home">
-      <div id="mode-banner" class="mode-banner"></div>
+      <div id="mode-banner" class="mode-banner"><div><strong id="auto-mode-indicator"></strong><span id="publish-mode-note" class="muted"></span></div><button id="emergency-stop-button" class="secondary" type="button">오늘 자동 게시 중지</button></div>
       <section id="summary" class="summary-grid" aria-label="운영 상태"></section>
-      <section class="panel"><div class="section-heading"><div><p class="kicker">AI BUDGET</p><h2>오늘 AI 사용</h2></div><strong id="ai-usage-total">0 / 12</strong></div><div id="ai-usage-detail" class="muted">성공 0 · 실패 0</div><div class="progress"><span id="ai-usage-bar"></span></div></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">NEXT</p><h2>다음 게시</h2></div></div><div id="next-post" class="next-post"></div></section>
-      <section class="panel"><div class="section-heading"><div><p class="kicker">OPERATIONS</p><h2>자동화 상태</h2></div><button class="text-button" data-action="refresh">새로고침</button></div><div id="operation-grid" class="operation-grid"></div></section>
-      <section class="panel"><div class="section-heading"><div><p class="kicker">SOURCES</p><h2>수집 상태</h2></div></div><div id="source-list" class="compact-list"></div></section>
+      <section class="panel"><div class="section-heading"><div><p class="kicker">WEEKLY</p><h2>이번 주 성과</h2></div></div><div id="weekly-report" class="compact-list"></div></section>
+      <details class="panel advanced-details"><summary>운영 세부 정보</summary>
+        <section class="detail-section"><div class="section-heading"><div><p class="kicker">AI BUDGET</p><h2>오늘 AI 사용</h2></div><strong id="ai-usage-total">0 / 12</strong></div><div id="ai-usage-detail" class="muted">성공 0 · 실패 0</div><div class="progress"><span id="ai-usage-bar"></span></div></section>
+        <section class="detail-section"><div class="section-heading"><div><p class="kicker">OPERATIONS</p><h2>자동화 상태</h2></div><button class="text-button" data-action="refresh">새로고침</button></div><div id="operation-grid" class="operation-grid"></div></section>
+        <section class="detail-section"><div class="section-heading"><div><p class="kicker">SOURCES</p><h2>수집 상태</h2></div></div><div id="source-list" class="compact-list"></div></section>
+      </details>
     </section>
 
     <section class="view" data-view="content">
@@ -37,7 +40,7 @@
         <label>원문<textarea id="input-content" rows="11" maxlength="50000" placeholder="ChatGPT/Codex 내용을 붙여넣거나 Markdown 파일을 올려주세요."></textarea></label>
         <div class="file-drop"><input id="markdown-files" type="file" accept=".md,.markdown,text/markdown,text/plain" multiple><p><strong>Markdown 파일 선택</strong><br><span>여러 파일을 한 번에 등록할 수 있어요.</span></p></div>
         <label>추가 메모 <input id="input-instruction" maxlength="500" placeholder="AI 가공 때 참고할 내용 (선택)"></label>
-        <p class="notice">AI는 선택할 때만 실행됩니다. Inbox 보관은 원재료만 저장하고, AI 없이 후보 등록은 입력한 글을 바로 후보로 만듭니다. 민감정보는 차단되고 800자를 넘는 글은 길이 확인이 필요합니다.</p>
+        <p class="notice">등록할 때 AI는 호출하지 않습니다. Inbox에만 보관하거나, AI 없이 바로 후보로 만들 수 있습니다. 자동 운영 설정이 켜져 있으면 등록한 원재료가 다음 예약 작업에서 처리될 수 있으며, 직접 후보 등록은 AI 호출 0회입니다. 민감정보는 차단하고 800자를 넘는 후보는 길이 확인이 필요합니다.</p>
         <div id="upload-preview" class="preview-list" hidden></div>
         <div class="button-row content-submit-actions"><button id="process-content" class="secondary">Inbox에만 보관</button><button id="direct-candidate-content" class="primary">AI 없이 후보 등록</button></div>
         <p id="content-submit-result" class="notice" role="status" hidden></p>
@@ -82,7 +85,51 @@
   <dialog id="merge-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="kicker">AI MERGE</p><h2>게시글 합치기</h2></div><button value="cancel" class="close-button">×</button></div><div id="merge-sources" class="sortable-list"></div><p id="merge-warning" class="warning" hidden></p><label>합친 결과<textarea id="merge-content" rows="10" maxlength="800"></textarea></label><label>원본 처리<select id="merge-disposition"><option value="keep">원본 유지</option><option value="archive">원본 보관</option><option value="exclude">검토 대상에서 제외</option></select></label><div class="button-row"><button type="button" id="regenerate-merge" class="secondary">다시 생성</button><button type="button" id="save-merge" class="primary">새 후보로 저장</button></div></form></dialog>
   <dialog id="notifications-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2>알림함</h2><button value="cancel" class="close-button">×</button></div><div id="notification-list" class="dialog-scroll compact-list"></div></form></dialog>
   <dialog id="ai-confirm-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2>AI 가공 확인</h2><button value="cancel" class="close-button">×</button></div><div id="ai-confirm-summary" class="dialog-scroll"></div><div class="button-row"><button value="cancel" class="secondary">취소</button><button type="button" id="confirm-inbox-ai" class="primary">AI 처리 실행</button></div></form></dialog>
-  <dialog id="settings-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2>설정</h2><button value="cancel" class="close-button">×</button></div><div id="auth-panel" class="detail-section"><strong id="auth-status">로그인 상태 확인 중</strong><div class="button-row"><a id="google-login" class="button primary" href="/api/auth/login">Google 로그인</a><button type="button" id="logout-button" class="secondary">로그아웃</button></div><label id="legacy-key-field">로컬 개발 API 키<input id="admin-key" type="password" autocomplete="off" placeholder="로컬 개발에서만 사용"></label></div><label>기본 글쓰기 스타일<textarea id="writing-style" rows="4" maxlength="500"></textarea></label><div class="field-grid"><label>하루 AI 최대 호출<input id="daily-ai-limit" type="number" min="1" max="100"></label><label>한 번에 최대 처리<input id="batch-ai-limit" type="number" min="1" max="20"></label></div><label>기본 게시 슬롯 (쉼표 구분)<input id="default-slots" placeholder="18:00,19:00,20:00,21:00"></label><section class="detail-section"><h3>AI Provider</h3><div class="field-grid"><label>기본 Provider<select id="ai-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="SELF_HOSTED">Self-hosted (OpenAI-compatible)</option></select></label><label>기본 Model<input id="ai-model" maxlength="200" placeholder="예: qwen2.5:7b"></label></div><label>Self-hosted HTTPS Endpoint<input id="self-hosted-endpoint" type="url" placeholder="https://ai.example.com"></label><p id="ai-secret-status" class="notice">인증키는 D1에 저장하지 않습니다. 필요하면 SELF_HOSTED_AI_API_KEY를 Cloudflare Worker Secret으로 등록하세요. Ollama 11434 포트를 인터넷에 직접 공개하지 마세요.</p><div class="field-grid"><label>Fallback Provider<select id="ai-fallback-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="NONE">사용 안 함</option></select></label><label>Fallback Model<input id="ai-fallback-model" maxlength="200" placeholder="기본 Workers AI 모델"></label></div><label class="inline-check"><input id="ai-fallback-enabled" type="checkbox"> Self-hosted 일시 장애 시 Cloudflare로 전환 (timeout / 연결 실패 / 5xx만)</label><div class="button-row"><button type="button" id="ai-test-connection" class="secondary">연결 테스트</button><span id="ai-test-result" class="muted" role="status"></span></div></section><section class="detail-section"><div class="section-heading"><div><p class="kicker">PROMPT</p><h3>Threads Prompt 관리</h3></div></div><p class="notice">운영 Prompt를 수정·적용하면 재배포 없이 다음 AI 요청부터 반영됩니다. SocialAI는 최대 800자까지 허용하며, 500자를 넘는 본문은 Threads 텍스트 첨부로 이어집니다.</p><label>종류<select id="prompt-key"><option>THREADS_WRITE</option><option>THREADS_REWRITE</option><option>THREADS_MERGE</option></select></label><label>편집 초안<textarea id="prompt-content" rows="10" maxlength="6000"></textarea></label><label>테스트할 Inbox ID<input id="prompt-test-inbox" placeholder="원재료 카드의 ID"></label><div class="button-row"><button type="button" id="save-prompt-draft" class="secondary">초안 저장</button><button type="button" id="test-prompt" class="secondary">비교 테스트</button><button type="button" id="activate-prompt" class="primary">테스트한 버전 적용</button></div><div id="prompt-test-result" class="notice" hidden></div></section><p class="notice">고정 보안 규칙과 Threads 토큰은 이 화면에서 변경하거나 브라우저에 저장하지 않습니다.</p><div class="button-row"><button type="button" id="enable-push" class="secondary">Push 알림 켜기</button><button type="button" id="save-settings" class="primary">설정 저장</button></div></form></dialog>
+  <dialog id="settings-dialog">
+    <form method="dialog" class="dialog-card">
+      <div class="dialog-heading"><h2>설정</h2><button value="cancel" class="close-button">×</button></div>
+      <div id="auth-panel" class="detail-section">
+        <strong id="auth-status">로그인 상태 확인 중</strong>
+        <div class="button-row"><a id="google-login" class="button primary" href="/api/auth/login">Google 로그인</a><button type="button" id="logout-button" class="secondary">로그아웃</button></div>
+        <label id="legacy-key-field">로컬 개발 API 키<input id="admin-key" type="password" autocomplete="off" placeholder="로컬 개발에서만 사용"></label>
+      </div>
+      <label>기본 글쓰기 스타일<textarea id="writing-style" rows="4" maxlength="500"></textarea></label>
+      <div class="field-grid"><label>하루 AI 최대 호출<input id="daily-ai-limit" type="number" min="1" max="100"></label><label>한 번에 최대 처리<input id="batch-ai-limit" type="number" min="1" max="20"></label></div>
+      <label>기본 게시 슬롯 (쉼표 구분)<input id="default-slots" placeholder="18:00,19:00,20:00,21:00"></label>
+      <details class="detail-section">
+        <summary>고급 자동화 설정</summary>
+        <label class="check-setting"><input id="auto-mode-enabled" type="checkbox"> 자동 운영</label>
+        <label class="check-setting"><input id="gap-filler-enabled" type="checkbox"> 입력 공백 자동 보충</label>
+        <label class="check-setting"><input id="github-collection-enabled" type="checkbox"> GitHub 활동 수집</label>
+        <label class="check-setting"><input id="web-search-enabled" type="checkbox"> 공식 출처 Web Search</label>
+        <label class="check-setting"><input id="no-response-publish-enabled" type="checkbox"> 무응답 자동 게시</label>
+        <label>하루 자동 게시 상한<input id="auto-max-posts" type="number" min="1" max="4"></label>
+        <label>숨길 회사·고객·내부 서비스 이름<textarea id="blocked-terms" rows="3" placeholder="회사명,고객명,내부 서비스명"></textarea></label>
+        <p class="muted">민감한 이름은 쉼표로 구분합니다. 등록된 용어는 Inbox, GitHub, Web, AI 결과에 적용됩니다.</p>
+        <p id="web-search-status" class="muted">Web Search는 API 자격 증명이 설정된 경우에만 동작합니다.</p>
+      </details>
+      <section class="detail-section">
+        <h3>AI Provider</h3>
+        <div class="field-grid"><label>기본 Provider<select id="ai-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="SELF_HOSTED">Self-hosted (OpenAI-compatible)</option></select></label><label>기본 Model<input id="ai-model" maxlength="200" placeholder="예: qwen2.5:7b"></label></div>
+        <label>Self-hosted HTTPS Endpoint<input id="self-hosted-endpoint" type="url" placeholder="https://ai.example.com"></label>
+        <p id="ai-secret-status" class="notice">인증키는 D1에 저장하지 않습니다. 필요하면 SELF_HOSTED_AI_API_KEY를 Cloudflare Worker Secret으로 등록하세요. Ollama 11434 포트를 인터넷에 직접 공개하지 마세요.</p>
+        <div class="field-grid"><label>Fallback Provider<select id="ai-fallback-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="NONE">사용 안 함</option></select></label><label>Fallback Model<input id="ai-fallback-model" maxlength="200" placeholder="기본 Workers AI 모델"></label></div>
+        <label class="inline-check"><input id="ai-fallback-enabled" type="checkbox"> Self-hosted 일시 장애 시 Cloudflare로 전환 (timeout / 연결 실패 / 5xx만)</label>
+        <div class="button-row"><button type="button" id="ai-test-connection" class="secondary">연결 테스트</button><span id="ai-test-result" class="muted" role="status"></span></div>
+      </section>
+      <section class="detail-section">
+        <div class="section-heading"><div><p class="kicker">PROMPT</p><h3>Threads Prompt 관리</h3></div></div>
+        <p class="notice">운영 Prompt를 수정·적용하면 재배포 없이 다음 AI 요청부터 반영됩니다. SocialAI는 최대 800자까지 허용하며, 500자를 넘는 본문은 Threads 텍스트 첨부로 이어집니다.</p>
+        <label>종류<select id="prompt-key"><option>THREADS_WRITE</option><option>THREADS_REWRITE</option><option>THREADS_MERGE</option></select></label>
+        <label>편집 초안<textarea id="prompt-content" rows="10" maxlength="6000"></textarea></label>
+        <label>테스트할 Inbox ID<input id="prompt-test-inbox" placeholder="원재료 카드의 ID"></label>
+        <div class="button-row"><button type="button" id="save-prompt-draft" class="secondary">초안 저장</button><button type="button" id="test-prompt" class="secondary">비교 테스트</button><button type="button" id="activate-prompt" class="primary">테스트한 버전 적용</button></div>
+        <div id="prompt-test-result" class="notice" hidden></div>
+      </section>
+      <p class="notice">고정 보안 규칙과 Threads 토큰은 이 화면에서 변경하거나 브라우저에 저장하지 않습니다.</p>
+      <div class="button-row"><button type="button" id="enable-push" class="secondary">Push 알림 켜기</button><button type="button" id="save-settings" class="primary">설정 저장</button></div>
+    </form>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <script src="/app.js" defer></script>
 </body>

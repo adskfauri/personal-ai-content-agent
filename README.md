@@ -2,7 +2,7 @@
 
 공유할 가치가 있다고 고른 ChatGPT/Codex 내용을 Markdown으로 등록하고, 필요한 원재료만 AI로 Threads 글로 가공해 승인·예약·게시하는 개인용 콘텐츠 앱입니다. 운영 경로는 Cloudflare Workers + D1 + Workers AI + PWA이며 다중 사용자 SaaS, 결제, 유료 VM은 사용하지 않습니다.
 
-주 운영 방식은 `Markdown 업로드 → Inbox 선택 → AI 가공 → 후보 승인`입니다. 업로드·체크만으로는 AI가 호출되지 않으며 실행 전 오늘 사용량과 예상 사용량을 확인합니다. Codex JSONL/ChatGPT export 자동 수집은 보조 기능이고 기본 OFF입니다.
+일상 운영은 ChatGPT와 Codex의 자연어 요청으로 할 수 있습니다. 두 어댑터는 `POST /api/commands` 하나를 호출해 같은 Inbox·Safety·Smart Queue·Threads 흐름을 사용합니다. 대시보드와 Markdown Inbox도 고급 확인·수정 경로로 유지합니다. 자동화가 켜져 있으면 새 Inbox 원재료는 다음 자동 처리 주기에 AI로 가공될 수 있습니다.
 
 기본 설정은 Threads 게시 `DRY_RUN`이므로 실행만으로 외부 게시가 발생하지 않습니다. Cloud에서는 `APPROVED`이고 예약 시각이 지난 후보만 게시 경로에 들어가며, `PENDING`과 `REJECTED`는 절대 게시하지 않습니다. 로컬 수집기의 `UPLOAD`는 게시가 아니라 마스킹된 활동을 D1으로 전송하는 모드입니다.
 
@@ -10,11 +10,15 @@
 
 ```mermaid
 flowchart LR
-    CG[ChatGPT / Codex] --> MD[공통 Markdown]
+    CG[ChatGPT / Codex 자연어] --> CMD[/POST /api/commands/]
+    CG --> MD[공통 Markdown]
     MD --> PWA[모바일 PWA 업로드]
-    PWA --> INBOX[(D1 Inbox)]
-    INBOX -->|선택 + 명시적 확인만| AI[Workers AI]
-    AI --> CAND[게시 후보]
+    CMD --> CORE[공통 Content Agent]
+    PWA --> CORE
+    CORE --> INBOX[(D1 Inbox / 원재료)]
+    CORE --> SAFETY[마스킹·Safety·중복 검사]
+    SAFETY -->|허용된 생성 Intent| AI[Workers AI]
+    AI --> CAND[게시 후보 / Queue]
     CAND -->|OK / Edit / NO| PWA
     PWA --> D1[(D1 예약/이력)]
     D1 --> PUB[매분 예약 복구 Cron]
@@ -23,6 +27,15 @@ flowchart LR
 ```
 
 서버 구성과 계정 연결은 [배포 가이드](docs/DEPLOYMENT.md), 비용 경계는 [비용 가이드](docs/COST.md)를 따릅니다.
+
+## ChatGPT + Codex 공통 자연어 명령
+
+- 자연어와 Intent, 기본 시간·안전 동작: [docs/COMMANDS.md](docs/COMMANDS.md)
+- ChatGPT GPT Action 가져오기: [docs/commands.openapi.yaml](docs/commands.openapi.yaml)
+- ChatGPT GPT Instructions: [docs/CHATGPT_ACTION_INSTRUCTIONS.md](docs/CHATGPT_ACTION_INSTRUCTIONS.md)
+- Codex 저장소 어댑터: [AGENTS.md](AGENTS.md)와 `scripts/command-api.mjs`
+
+외부에서 호출할 때는 Worker에 `PERSONAL_API_KEY`를 Secret으로 등록하고 ChatGPT Action 인증에 사용합니다. Codex CLI는 환경변수 또는 무시되는 `cloudflare/.dev.vars`에서 이 키를 읽습니다. 실제 키 값은 Git·문서·대화에 기록하지 않습니다. ChatGPT Action의 실제 Worker URL과 인증 설정은 계정에서 한 번 연결해야 합니다.
 
 ## 아키텍처
 
@@ -70,7 +83,7 @@ SocialAI.sln
    └─ 중복, 전처리, 길이, Secret, 시간대, Retry, API 실패 테스트
 ```
 
-운영 기본 경로는 `cloudflare/`만 배포하면 되는 단일 Worker입니다. 같은 Worker가 API와 PWA를 제공하고 D1에 상태를 저장합니다. 매분 Cron은 승인된 예약 글만 처리하며 원재료를 자동으로 AI에 보내지 않습니다. 유료 플랜이나 체험 크레딧은 사용하지 않습니다. 기존 `SocialAI.Cloud` .NET 구현은 대체 구현으로 유지하지만 운영 배포 대상은 아닙니다.
+운영 기본 경로는 `cloudflare/`만 배포하면 되는 단일 Worker입니다. 같은 Worker가 API와 PWA를 제공하고 D1에 상태를 저장합니다. 자동 운영은 새 Inbox를 우선 처리하고, 없을 때 의미 있는 GitHub 활동과 미사용 자료를 확인해 안전·중복·품질 검사를 통과한 후보만 예약합니다. 검색 fallback은 선택 Secret `BRAVE_SEARCH_API_KEY`가 설정된 경우 신뢰 출처 allowlist를 사용합니다. 예약 게시에는 기존처럼 `PUBLISH_MODE=LIVE`가 필요하며 기본값은 DRY_RUN입니다. 기존 `SocialAI.Cloud` .NET 구현은 대체 구현으로 유지하지만 운영 배포 대상은 아닙니다.
 
 Cloudflare는 로컬 C드라이브에 접근하지 않습니다. 선택 기능인 `SocialAI.Collector`만 `%USERPROFILE%\.codex\sessions`를 증분 읽고 로컬에서 민감정보를 마스킹한 뒤 전송합니다. 설치 스크립트의 기본값은 자동 실행 OFF이며 `-EnableAutoStart`를 명시했을 때만 로그인 시 실행됩니다. 수집 결과도 곧바로 AI 처리되지 않습니다.
 
@@ -183,7 +196,7 @@ Get-ChildItem .\output\$(Get-Date -Format yyyy-MM-dd)
 
 환경변수는 .NET의 `__` 구분자를 사용합니다. 예: `GitHub__Token`, `AI__ApiKey`. `.env.example`은 이름만 보여주는 샘플이며 Worker가 `.env` 파일을 직접 읽지는 않습니다.
 
-Secret의 키 이름, 로컬 User Secrets 등록, 클라우드 Secret Manager 이관 절차는 [Secret 관리 가이드](docs/SECRETS_MANAGEMENT.md)를 기준으로 관리합니다. 실제 토큰과 키 값은 Markdown이나 저장소에 기록하지 않습니다.
+저장소 전체 Secret의 중앙 보관 기준과 runtime별 주입 위치는 [Secret 관리 기준](docs/SECRETS.md)을 따릅니다. 사람이 관리하는 원본은 Bitwarden의 `personal-ai-content-agent` 항목이며, 실제 토큰과 키 값은 Markdown이나 Git에 기록하지 않습니다. .NET runtime의 기존 저장 절차는 [호환 안내](docs/SECRETS_MANAGEMENT.md)를 참고하세요.
 
 | 설정 | 용도 | 필수 시점 |
 | --- | --- | --- |

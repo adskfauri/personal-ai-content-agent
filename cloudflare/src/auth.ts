@@ -98,7 +98,7 @@ export async function finishGoogleLogin(request: Request, env: AuthEnv): Promise
   const expires = new Date(now.getTime() + SESSION_SECONDS * 1000);
   await env.DB.prepare(`INSERT INTO auth_sessions(token_hash,email,created_at_utc,expires_at_utc,last_seen_at_utc)
     VALUES(?,?,?,?,?)`).bind(await sha256(sessionToken), claims.email, now.toISOString(), expires.toISOString(), now.toISOString()).run();
-  const response = Response.redirect(`${url.origin}/#home`, 302);
+  const response = new Response(null, { status: 302, headers: { Location: `${url.origin}/#home` } });
   response.headers.append("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_SECONDS}`);
   return response;
 }
@@ -122,6 +122,16 @@ export async function authorizeRequest(request: Request, env: AuthEnv, collector
     if (await sha256(value) === suppliedHash) return true;
   }
   return false;
+}
+
+// The cross-platform command adapter gets its own key scope so a personal
+// integration key can work with Google login enabled without opening every
+// dashboard endpoint to API-key access.
+export async function authorizeCommandRequest(request: Request, env: AuthEnv): Promise<boolean> {
+  if (await readSession(request, env)) return true;
+  const supplied = request.headers.get("X-SocialAI-Key") ?? "";
+  if (!supplied || !env.PERSONAL_API_KEY) return false;
+  return (await sha256(supplied)) === (await sha256(env.PERSONAL_API_KEY));
 }
 
 function googleEnabled(env: AuthEnv): boolean {

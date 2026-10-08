@@ -17,6 +17,7 @@ appsettings.Local.json
 appsettings.Production.json
 secrets.json
 .dev.vars
+cloudflare/.dev.vars
 
 # User-specific IDE files
 *.user

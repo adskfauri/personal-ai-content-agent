@@ -1,10 +1,18 @@
-ADMIN_KEY=generate-a-random-value
-COLLECTOR_KEY=generate-a-different-random-value
+# Local Worker runtime values only. Keep actual values in Bitwarden and in the
+# ignored cloudflare/.dev.vars file when local execution needs them.
+# Never put real values in this example or commit cloudflare/.dev.vars.
+ADMIN_KEY=
+COLLECTOR_KEY=
+PERSONAL_API_KEY=
 AUTH_MODE=LEGACY
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
-ADMIN_GOOGLE_EMAIL=owner@example.com
+ADMIN_GOOGLE_EMAIL=
 PUBLISH_MODE=DRY_RUN
 THREADS_ACCESS_TOKEN=
+VAPID_PUBLIC_KEY=
 VAPID_PRIVATE_KEY=
 TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+GITHUB_TOKEN=
+BRAVE_SEARCH_API_KEY=

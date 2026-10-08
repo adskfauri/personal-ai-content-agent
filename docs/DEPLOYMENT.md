@@ -2,6 +2,8 @@
 
 운영 대상은 `adskfauri/personal-ai-content-agent`의 `cloudflare/` 프로젝트다. 기본 모드는 `DRY_RUN`이고 Cloudflare Workers Free, D1 Free, Workers AI Free만 사용한다.
 
+Secret의 원본 보관소와 로컬/운영 주입 위치는 [Secret 관리 기준](SECRETS.md)을 따른다. 사람이 관리하는 원본은 Bitwarden의 `personal-ai-content-agent` 항목이다.
+
 ## 필요한 계정
 
 1. GitHub `adskfauri` — 이미 비공개 저장소 연결 완료
@@ -38,9 +40,15 @@ npx wrangler d1 migrations apply DB --remote
 
 ## 3. Secret 등록
 
-먼저 `scripts/New-DeploymentSecrets.ps1`로 서로 다른 관리자/수집기 키를 만든다. 값은 저장소나 Markdown에 넣지 않는다.
+먼저 `npx wrangler secret list`로 이름만 확인한다. 이미 등록된 이름의 값이 조회되지 않으면 재발급하거나 덮어쓰지 않는다. 신규 설치에서 `ADMIN_KEY`와 `COLLECTOR_KEY`가 Cloudflare에 없음을 확인한 경우에만 다음 명령으로 로컬 runtime 값을 만든다. 실제 값은 터미널에 출력하지 않고 무시 대상 `cloudflare/.dev.vars`에 기록한다.
 
-Web Push 키는 `cloudflare` 폴더에서 `npm run vapid`로 한 번 생성한다. 출력된 공개키만 `wrangler.jsonc`의 `VAPID_PUBLIC_KEY`에 넣고, 개인키는 아래 secret 입력 창에만 붙여넣는다.
+```powershell
+.\scripts\New-DeploymentSecrets.ps1 -ConfirmedMissingInCloudflare
+```
+
+값을 Bitwarden의 프로젝트 항목에 직접 저장한 뒤 필요한 Cloudflare Secret에도 등록한다. `npx wrangler secret put NAME` 명령은 값 입력 프롬프트에서 Bitwarden 값을 붙여넣는다. 값을 명령 인수로 전달하지 않는다.
+
+VAPID 키가 신규로 필요한 경우에만 Cloudflare에서 기존 등록 이름이 없는지 먼저 확인한 뒤 `cloudflare` 폴더에서 `npm run vapid`를 실행한다. 생성기는 값을 출력하지 않고 로컬 개발용 `cloudflare/.dev.vars`에 기록한다. 생성된 값은 Bitwarden 항목에 저장하고, 필요한 운영 binding을 Cloudflare에 등록한다. 기존 VAPID 값이 로컬 또는 운영에 이미 있으면 이 생성기를 실행하지 않는다.
 
 ```powershell
 npx wrangler secret put ADMIN_KEY
@@ -51,10 +59,11 @@ npx wrangler secret put VAPID_PRIVATE_KEY
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put ADMIN_GOOGLE_EMAIL
-npx wrangler secret put AUTH_MODE
+# Web Search fallback을 사용할 때만 등록
+npx wrangler secret put BRAVE_SEARCH_API_KEY
 ```
 
-`PUBLISH_MODE`에는 첫 배포 시 `DRY_RUN`을 입력한다. 이 값은 저장소 파일이 아니라 Cloudflare secret이므로 나중에 `npx wrangler secret put PUBLISH_MODE`를 다시 실행해 `LIVE` 또는 `DRY_RUN`으로 바꿀 수 있다. 코드 수정이나 Git commit은 필요 없다. 값이 없거나 오타가 나면 항상 `DRY_RUN`으로 동작한다.
+`BRAVE_SEARCH_API_KEY`는 새 기능에서 처음 사용하는 선택 Secret이다. 사용하려면 발급값을 Bitwarden의 `personal-ai-content-agent` 항목에 저장한 뒤 Worker Secret으로 등록한다. 등록 전에는 Web Search fallback만 건너뛰며 나머지 자동화는 계속 동작한다.
 
 `SELF_HOSTED_AI_API_KEY`는 Self-hosted OpenAI-compatible endpoint가 인증을 요구할 때만 Cloudflare Worker Secret으로 등록한다. API 키와 endpoint 인증정보는 D1 설정이나 브라우저에 저장되지 않는다. 대시보드 설정에서 기본 Provider/Model, 공개 HTTPS endpoint, Cloudflare fallback Provider/Model을 저장하고 연결 테스트를 실행한다. Endpoint는 `/v1` 또는 OpenAI-compatible base URL을 입력한다. Ollama 11434 포트를 인터넷에 직접 공개하지 말고, TLS를 제공하는 공개 HTTPS reverse proxy/gateway를 사용한다. Qwen/Gemma 등 실제 서버에 설치된 모델의 모델 ID를 대시보드 Model 입력란에 지정한다. Self-hosted 연결 timeout, 네트워크 실패, HTTP 5xx에만 Cloudflare fallback을 수행하며 인증/기타 4xx에는 fallback하지 않는다.
 
@@ -64,9 +73,11 @@ Self-hosted endpoint가 인증을 요구할 때만 별도로 실행한다.
 npx wrangler secret put SELF_HOSTED_AI_API_KEY
 ```
 
-Google OAuth 웹 애플리케이션의 승인된 리디렉션 URI는 정확히 `https://<Worker 도메인>/api/auth/callback`로 등록한다. `ADMIN_GOOGLE_EMAIL`에는 허용할 단일 계정 `whktem@gmail.com`, `AUTH_MODE`에는 검증 후 `GOOGLE`을 넣는다. Worker는 Google ID Token의 서명과 issuer, audience, expiration, email, email_verified를 검증한 뒤 HttpOnly/Secure/SameSite 세션을 만든다. 운영에서 `AUTH_MODE=GOOGLE`이면 ADMIN_KEY 인증은 차단되고 Collector만 별도 `COLLECTOR_KEY`를 사용한다.
+`AUTH_MODE`는 `wrangler.jsonc`의 비밀이 아닌 runtime 설정이다. `PUBLISH_MODE`는 현재 Worker의 게시 모드 설정이며, 바꿀 때는 기존 운영 값을 확인한 뒤 Cloudflare runtime 설정만 갱신한다. 실제 값은 채팅이나 로그에 출력하지 않는다.
 
-Telegram을 쓸 때만 `TELEGRAM_BOT_TOKEN`을 추가한다. VAPID 공개키/subject와 Telegram chat ID는 secret이 아니며 `wrangler.jsonc`의 vars로 관리할 수 있다.
+Google OAuth 웹 애플리케이션의 승인된 리디렉션 URI는 정확히 `https://<Worker 도메인>/api/auth/callback`로 등록한다. `ADMIN_GOOGLE_EMAIL`에는 관리자 계정 `whktem@gmail.com`을 사용한다. Worker는 Google ID Token의 서명과 issuer, audience, expiration, email, email_verified를 검증한 뒤 HttpOnly/Secure/SameSite 세션을 만든다. 운영에서 `AUTH_MODE=GOOGLE`이면 ADMIN_KEY 인증은 차단되고 Collector만 별도 `COLLECTOR_KEY`를 사용한다.
+
+Telegram을 쓸 때만 `TELEGRAM_BOT_TOKEN`과 `TELEGRAM_CHAT_ID`를 설정한다. VAPID 공개키, VAPID subject, Telegram chat ID는 공개 설정 값이지만 요청에 따라 Bitwarden 항목에도 기록한다. 현재 Cloudflare binding이 Secret인지 variable인지는 이름만 확인하고 기존 값을 변경하지 않는다.
 
 ## 4. 첫 배포
 
@@ -76,10 +87,11 @@ npx wrangler deploy
 
 배포 결과의 `workers.dev` URL에서 PWA를 연다. 현재 Cron은 다음과 같다.
 
-- `* * * * *` = 매분 승인·예약된 후보 확인과 누락 복구
-- `30 8 * * *` = 17:30 KST 상태 점검(자동 AI 큐레이션 없음)
+- `* * * * *` = 매분 예약 게시, STOP 확인, 게시 30분 전 알림
+- 매시 `:00` / `:30` = 자동 운영이 켜진 경우 Inbox 우선 처리와 GitHub Gap Filler
+- `25 8 * * *` = 17:25 KST Threads 인사이트 수집 (토큰 scope/지원 metric에 따라 생략될 수 있음)
 
-AI는 Inbox의 `선택 항목 AI 가공` 버튼에서 예상 사용량을 확인하고 최종 실행한 경우에만 호출한다. Prompt 초안 저장은 AI를 쓰지 않지만 비교 테스트는 현재/초안 결과를 각각 생성하므로 기본적으로 2회 사용량이 기록된다.
+자동 운영이 켜져 있으면 새 Inbox를 먼저 AI 처리하고, 없을 때 GitHub와 미사용 자료를 확인한다. Web Search는 `BRAVE_SEARCH_API_KEY`가 등록되어 있을 때만 작동한다. 수동 Prompt 비교 테스트는 현재/초안 결과를 각각 생성하므로 기본적으로 2회 사용량이 기록된다.
 
 ## 5. GitHub Actions 배포
 
@@ -89,6 +101,8 @@ Cloudflare Dashboard에서 Workers Scripts Edit, D1 Edit 권한만 가진 API to
 - `CLOUDFLARE_ACCOUNT_ID`
 
 그 뒤 `deploy-cloudflare` workflow를 수동 실행한다. Workflow는 타입 검사, 테스트, D1 migration, Worker/PWA/Cron 배포를 순서대로 수행한다.
+
+`CLOUDFLARE_API_TOKEN`과 `CLOUDFLARE_ACCOUNT_ID`는 GitHub Actions 배포용이며 Worker runtime Secret이 아니다. Bitwarden을 원본으로 삼고, 로컬에서 API Token을 사용할 때는 프로젝트 파일 대신 현재 셸 환경에만 주입한다.
 
 ## 6. Collector 연결
 
