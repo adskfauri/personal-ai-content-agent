@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   THREADS_TEXT_LIMIT,
+  THREADS_MAIN_TEXT_LIMIT,
   canTransition,
   classifyPublishError,
   isPublishEligible,
@@ -11,6 +12,7 @@ import {
   resolveKstSlotUtc,
   sanitize,
   stripMarkdownMetadata,
+  splitThreadsTextForPublish,
   validateManualSchedule,
   validateThreadsText,
   type Candidate,
@@ -134,6 +136,16 @@ describe("content preparation", () => {
   it("counts Unicode code points and enforces the Threads text limit", () => {
     expect(validateThreadsText("가".repeat(THREADS_TEXT_LIMIT))).toMatchObject({ valid: true, length: THREADS_TEXT_LIMIT });
     expect(validateThreadsText("가".repeat(THREADS_TEXT_LIMIT + 1))).toMatchObject({ valid: false, error: "threads_text_too_long" });
+    expect(validateThreadsText("가".repeat(THREADS_MAIN_TEXT_LIMIT + 1))).toMatchObject({ valid: true, length: THREADS_MAIN_TEXT_LIMIT + 1 });
+  });
+
+  it("keeps posts up to 800 characters publishable with a 500-character main text and attachment", () => {
+    const source = `${"첫 문장입니다. ".repeat(55)}\n\n${"이어지는 설명입니다. ".repeat(15)}`;
+    const split = splitThreadsTextForPublish(source);
+    expect([...split.text].length).toBeLessThanOrEqual(THREADS_MAIN_TEXT_LIMIT);
+    expect(split.textAttachment).toBeTruthy();
+    expect(`${split.text}${split.textAttachment}`).toBe(source.trim());
+    expect(validateThreadsText("가".repeat(800))).toMatchObject({ valid: true, length: 800 });
   });
 
   it("rejects empty final content", () => {

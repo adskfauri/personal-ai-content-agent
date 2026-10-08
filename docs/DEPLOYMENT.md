@@ -56,6 +56,14 @@ npx wrangler secret put AUTH_MODE
 
 `PUBLISH_MODE`에는 첫 배포 시 `DRY_RUN`을 입력한다. 이 값은 저장소 파일이 아니라 Cloudflare secret이므로 나중에 `npx wrangler secret put PUBLISH_MODE`를 다시 실행해 `LIVE` 또는 `DRY_RUN`으로 바꿀 수 있다. 코드 수정이나 Git commit은 필요 없다. 값이 없거나 오타가 나면 항상 `DRY_RUN`으로 동작한다.
 
+`SELF_HOSTED_AI_API_KEY`는 Self-hosted OpenAI-compatible endpoint가 인증을 요구할 때만 Cloudflare Worker Secret으로 등록한다. API 키와 endpoint 인증정보는 D1 설정이나 브라우저에 저장되지 않는다. 대시보드 설정에서 기본 Provider/Model, 공개 HTTPS endpoint, Cloudflare fallback Provider/Model을 저장하고 연결 테스트를 실행한다. Endpoint는 `/v1` 또는 OpenAI-compatible base URL을 입력한다. Ollama 11434 포트를 인터넷에 직접 공개하지 말고, TLS를 제공하는 공개 HTTPS reverse proxy/gateway를 사용한다. Qwen/Gemma 등 실제 서버에 설치된 모델의 모델 ID를 대시보드 Model 입력란에 지정한다. Self-hosted 연결 timeout, 네트워크 실패, HTTP 5xx에만 Cloudflare fallback을 수행하며 인증/기타 4xx에는 fallback하지 않는다.
+
+Self-hosted endpoint가 인증을 요구할 때만 별도로 실행한다.
+
+```powershell
+npx wrangler secret put SELF_HOSTED_AI_API_KEY
+```
+
 Google OAuth 웹 애플리케이션의 승인된 리디렉션 URI는 정확히 `https://<Worker 도메인>/api/auth/callback`로 등록한다. `ADMIN_GOOGLE_EMAIL`에는 허용할 단일 계정 `whktem@gmail.com`, `AUTH_MODE`에는 검증 후 `GOOGLE`을 넣는다. Worker는 Google ID Token의 서명과 issuer, audience, expiration, email, email_verified를 검증한 뒤 HttpOnly/Secure/SameSite 세션을 만든다. 운영에서 `AUTH_MODE=GOOGLE`이면 ADMIN_KEY 인증은 차단되고 Collector만 별도 `COLLECTOR_KEY`를 사용한다.
 
 Telegram을 쓸 때만 `TELEGRAM_BOT_TOKEN`을 추가한다. VAPID 공개키/subject와 Telegram chat ID는 secret이 아니며 `wrangler.jsonc`의 vars로 관리할 수 있다.

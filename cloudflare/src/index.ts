@@ -1,16 +1,21 @@
 import { buildPushPayload, type PushSubscription } from "@block65/webcrypto-web-push";
 import {
-  DEFAULT_KST_SLOTS, THREADS_TEXT_LIMIT, canTransition, classifyPublishError, isPublishEligible, json,
+  AiProviderError, CloudflareAiProvider, SelfHostedAiProvider, openAiCompatibleEndpoint, runWithAiFallback,
+  type AiBinding, type AiProvider, type AiProviderConfig, type AiProviderId,
+} from "./ai-provider";
+import {
+  DEFAULT_KST_SLOTS, THREADS_ATTACHMENT_TEXT_LIMIT, THREADS_MAIN_TEXT_LIMIT, THREADS_TEXT_LIMIT,
+  canTransition, classifyPublishError, isPublishEligible, json, splitThreadsTextForPublish,
   nextAvailableKstSlot, parseGeneratedPosts, parseMarkdown, preflightContent, resolveKstSlotUtc, sanitize, sha256, stripMarkdownMetadata,
   validateManualSchedule, validateThreadsText, type Candidate, type CandidateStatus,
   type GenerationType, type RiskLevel,
 } from "./core";
 import { authConfig, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 
-interface AiBinding { run(model: string, input: Record<string, unknown>): Promise<unknown>; }
 interface Env extends AuthEnv {
   DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
   THREADS_ACCESS_TOKEN?: string; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string;
+  SELF_HOSTED_AI_API_KEY?: string;
   VAPID_SUBJECT?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string;
   PUBLISH_MODE?: string; AI_MODEL: string; GITHUB_USERNAME?: string; GITHUB_TOKEN?: string;
   AUTH_MODE?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_GOOGLE_EMAIL?: string;
@@ -64,7 +69,9 @@ export default {
       if (url.pathname === "/api/auth/logout" && request.method === "POST") return logout(request, env);
       if (url.pathname === "/api/config" && request.method === "GET") {
         return json({ pushPublicKey: env.VAPID_PUBLIC_KEY ?? "", publishMode: publishMode(env), timezone: "Asia/Seoul",
-          threadsTextLimit: THREADS_TEXT_LIMIT, scheduleDelayNotice: "예약 시각 이후 다음 1분 Cron에서 처리되며 실행 지연이 있을 수 있습니다." });
+          threadsTextLimit: THREADS_TEXT_LIMIT, threadsMainTextLimit: THREADS_MAIN_TEXT_LIMIT,
+          threadsAttachmentLimit: THREADS_ATTACHMENT_TEXT_LIMIT,
+          scheduleDelayNotice: "예약 시각 이후 다음 1분 Cron에서 처리되며 실행 지연이 있을 수 있습니다." });
       }
       if (url.pathname.startsWith("/api/")) {
         const collectorRoute = url.pathname === "/api/activities" || url.pathname === "/api/sources/report";
@@ -104,6 +111,7 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/sources" && request.method === "GET") return sourceStatuses(env);
   if (url.pathname === "/api/settings" && request.method === "GET") return getSettings(env);
   if (url.pathname === "/api/settings" && request.method === "PUT") return updateSettings(request, env);
+  if (url.pathname === "/api/ai/test-connection" && request.method === "POST") return testAiConnection(request, env);
   if (url.pathname === "/api/candidates/merge-preview" && request.method === "POST") return mergePreview(request, env);
   if (url.pathname === "/api/candidates/merge" && request.method === "POST") return saveMerge(request, env);
   if (url.pathname === "/api/candidates/bulk" && request.method === "POST") return bulkCandidates(request, env);
@@ -181,9 +189,82 @@ async function addContentInput(request: Request, env: Env): Promise<Response> {
   const title = sanitize(body.title || parsed.title || inferTitle(parsed.body)).sanitizedContent.slice(0, 160);
   const instructions = sanitize(body.instructions || "").sanitizedContent.slice(0, 500) || null;
   const hash = await sha256(cleaned.sanitizedContent.replace(/\r\n/g, "\n").trim());
-  const existing = await env.DB.prepare("SELECT id,processing_status FROM content_inputs WHERE content_hash=?").bind(hash).first<{ id: string; processing_status: string }>();
-  if (existing) return json({ id: existing.id, duplicate: true, processingStatus: existing.processing_status });
-  const id = crypto.randomUUID(); const now = new Date().toISOString();
+  const now = new Date().toISOString();
+
+  const existing = await env.DB.prepare(
+    "SELECT id,processing_status,deleted_at_utc FROM content_inputs WHERE content_hash=?"
+  ).bind(hash).first<{
+    id: string;
+    processing_status: string;
+    deleted_at_utc: string | null;
+  }>();
+
+  if (existing) {
+    if (!existing.deleted_at_utc) {
+      return json({
+        id: existing.id,
+        duplicate: true,
+        restored: false,
+        processingStatus: existing.processing_status
+      });
+    }
+
+    await env.DB.prepare(`
+      UPDATE content_inputs
+      SET title=?,
+          raw_content=?,
+          source_type=?,
+          content_type=?,
+          instructions=?,
+          processing_mode=?,
+          processing_status='New',
+          privacy_score=?,
+          risk=?,
+          privacy_reasons=?,
+          updated_at_utc=?,
+          deleted_at_utc=NULL,
+          source_id=?,
+          tags_json=?,
+          metadata_json=?,
+          selected_at_utc=NULL,
+          processed_at_utc=NULL,
+          last_error=NULL
+      WHERE id=?
+    `).bind(
+      title,
+      cleaned.sanitizedContent,
+      sourceType,
+      contentType,
+      instructions,
+      normalizeMode(body.mode) || "Threads",
+      cleaned.privacyScore,
+      cleaned.risk,
+      JSON.stringify(cleaned.reasons),
+      now,
+      body.sourceId ?? null,
+      JSON.stringify(parsed.tags),
+      JSON.stringify(parsed.metadata),
+      existing.id
+    ).run();
+
+    await recordInputEvent(env, existing.id, "INBOX_REREGISTERED", {
+      sourceType,
+      aiCalled: false,
+      restored: true,
+      privacyReasons: cleaned.reasons
+    });
+
+    return json({
+      id: existing.id,
+      duplicate: false,
+      restored: true,
+      processingStatus: "New",
+      aiCalled: false,
+      warnings: cleaned.reasons
+    });
+  }
+
+  const id = crypto.randomUUID();
   await env.DB.prepare(`INSERT INTO content_inputs(id,title,raw_content,source_type,content_type,instructions,processing_mode,
     processing_status,content_hash,privacy_score,risk,privacy_reasons,created_at_utc,updated_at_utc,source_id,tags_json,metadata_json)
     VALUES(?,?,?,?,?,?,?,'New',?,?,?,?,?,?,?,?,?)`).bind(id, title, cleaned.sanitizedContent, sourceType, contentType, instructions, normalizeMode(body.mode) || "Threads",
@@ -254,7 +335,7 @@ async function processInboxEstimate(request: Request, env: Env): Promise<Respons
     const input = await getContentInput(id, env);
     if (!input || input.deleted_at_utc) { assessments.push({ id, allowed: false, reasons: ["not_found"], alreadyProcessed: false }); continue; }
     const preflight = preflightContent(input.raw_content, await blockedTerms(env));
-    const alreadyProcessed = input.candidate_count > 0 || input.processing_status === "Processed";
+    const alreadyProcessed = input.processing_status === "Processed";
     assessments.push({ id, allowed: preflight.allowed && !alreadyProcessed, reasons: [...preflight.reasons, ...(alreadyProcessed ? ["already_processed"] : [])], alreadyProcessed });
   }
   const executable = assessments.filter((item) => item.allowed).length;
@@ -278,7 +359,7 @@ async function processInboxItems(request: Request, env: Env, context: ExecutionC
   for (const id of ids) {
     const input = await getContentInput(id, env);
     if (!input || input.deleted_at_utc) { results.push({ id, status: "Skipped", reasons: ["not_found"] }); continue; }
-    if (input.candidate_count > 0 || input.processing_status === "Processed") { results.push({ id, status: "Skipped", reasons: ["already_processed"] }); continue; }
+    if (input.processing_status === "Processed") { results.push({ id, status: "Skipped", reasons: ["already_processed"] }); continue; }
     const preflight = preflightContent(input.raw_content, await blockedTerms(env));
     if (!preflight.allowed) {
       await env.DB.prepare("UPDATE content_inputs SET processing_status='Error',last_error=?,updated_at_utc=? WHERE id=?")
@@ -314,12 +395,17 @@ async function updateInboxItem(id: string, action: string, env: Env): Promise<Re
   else if (action === "delete") await env.DB.prepare("UPDATE content_inputs SET deleted_at_utc=?,updated_at_utc=? WHERE id=? AND deleted_at_utc IS NULL").bind(now, now, id).run();
   else if (action === "restore") await env.DB.prepare("UPDATE content_inputs SET deleted_at_utc=NULL,processing_status=CASE WHEN candidate_count>0 THEN 'Processed' ELSE 'New' END,updated_at_utc=? WHERE id=?").bind(now, id).run();
   else if (action === "direct-candidate") {
-    const cleaned = sanitize(stripMarkdownMetadata(input.raw_content));
-    const check = validateThreadsText(cleaned.sanitizedContent);
-    if (!check.valid) return json({ error: check.error, length: check.length }, 422);
+    if (input.deleted_at_utc) return json({ error: "not_found" }, 404);
+    if (input.processing_status === "Processed") {
+      return json({ error: "already_processed", candidateCount: input.candidate_count }, 409);
+    }
+    const cleaned = sanitize(input.raw_content);
+    if (!cleaned.sanitizedContent.trim()) return json({ error: "content_required" }, 422);
     if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") return json({ error: "sensitive_content", reasons: cleaned.reasons }, 422);
-    const candidate = await createCandidateFromInput(env, input, { title: input.title, content: cleaned.sanitizedContent }, "Original");
+    const needsReview = [...cleaned.sanitizedContent.trim()].length > THREADS_TEXT_LIMIT;
+    const candidate = await createCandidateFromInput(env, input, { title: input.title, content: cleaned.sanitizedContent, needsReview }, "Original");
     await env.DB.prepare("UPDATE content_inputs SET processing_status='Processed',processed_at_utc=?,candidate_count=candidate_count+1,updated_at_utc=? WHERE id=?").bind(now, now, id).run();
+    await recordInputEvent(env, id, "INBOX_DIRECT_CANDIDATE", { candidateId: candidate.id, aiCalled: false });
     return json({ candidate }, 201);
   } else return json({ error: "invalid_inbox_action" }, 400);
   await recordInputEvent(env, id, `INBOX_${action.toUpperCase()}`, null);
@@ -505,7 +591,7 @@ async function restoreCandidate(id: string, env: Env): Promise<Response> {
 async function bulkCandidates(request: Request, env: Env): Promise<Response> {
   const body = await readJson<{ ids: string[]; action: string; scheduledAtUtc?: string }>(request);
   const ids = [...new Set(body?.ids ?? [])].slice(0, 50); if (!ids.length) return json({ error: "candidate_ids_required" }, 400);
-  const results: Array<{ id: string; ok: boolean; status: number }> = [];
+  const results: Array<{ id: string; ok: boolean; status: number; reason?: string }> = [];
   for (const id of ids) {
     const synthetic = jsonRequest(request, { scheduledAtUtc: body?.scheduledAtUtc }); let response: Response;
     if (body?.action === "approve") response = await approveCandidate(id, synthetic, env);
@@ -513,7 +599,14 @@ async function bulkCandidates(request: Request, env: Env): Promise<Response> {
     else if (body?.action === "delete") response = await softDeleteCandidate(id, env);
     else if (body?.action === "schedule") response = await changeSchedule(id, synthetic, env);
     else return json({ error: "invalid_bulk_action" }, 400);
-    results.push({ id, ok: response.ok, status: response.status });
+    let reason: string | undefined;
+    if (!response.ok) {
+      try {
+        const errorBody = await response.clone().json() as { error?: string; detail?: string };
+        reason = errorBody.detail || errorBody.error || `HTTP ${response.status}`;
+      } catch { reason = `HTTP ${response.status}`; }
+    }
+    results.push({ id, ok: response.ok, status: response.status, ...(reason ? { reason } : {}) });
   }
   return json({ results, succeeded: results.filter((item) => item.ok).length, failed: results.filter((item) => !item.ok).length });
 }
@@ -591,11 +684,20 @@ async function markNotificationRead(id: string, env: Env): Promise<Response> {
 async function sourceStatuses(env: Env): Promise<Response> { return json((await env.DB.prepare("SELECT * FROM source_status ORDER BY source_type").all()).results); }
 async function getSettings(env: Env): Promise<Response> {
   const rows = await env.DB.prepare("SELECT setting_key,setting_value FROM system_settings").all<{ setting_key: string; setting_value: string }>();
-  return json({ ...Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value])), effective_threads_limit: THREADS_TEXT_LIMIT });
+  const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value]));
+  return json({ ...values, effective_threads_limit: THREADS_TEXT_LIMIT,
+    aiProvider: validProvider(values.ai_provider) ? values.ai_provider : "CLOUDFLARE_WORKERS_AI",
+    aiModel: values.ai_model || env.AI_MODEL,
+    selfHostedEndpoint: values.self_hosted_endpoint || "",
+    selfHostedApiKeyConfigured: Boolean(env.SELF_HOSTED_AI_API_KEY),
+    fallbackEnabled: values.ai_fallback_enabled === "true",
+    fallbackProvider: values.ai_fallback_provider || "CLOUDFLARE_WORKERS_AI",
+    fallbackModel: values.ai_fallback_model || env.AI_MODEL });
 }
 async function updateSettings(request: Request, env: Env): Promise<Response> {
   const body = await readJson<Record<string, unknown>>(request);
   if (!body) return json({ error: "invalid_settings" }, 400);
+  if (Object.hasOwn(body, "selfHostedApiKey") || Object.hasOwn(body, "apiKey")) return json({ error: "secret_must_be_worker_secret" }, 400);
   const allowed: Record<string, string> = {};
   if (typeof body.writingStyle === "string") allowed.writing_style = sanitize(body.writingStyle).sanitizedContent.slice(0, 500);
   for (const [requestKey, settingKey, minimum, maximum] of [
@@ -613,11 +715,63 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
     allowed.default_slots_kst = JSON.stringify([...new Set(slots)].sort());
   }
   if (typeof body.autoSchedule === "boolean") allowed.auto_schedule = String(body.autoSchedule);
+  if (body.aiProvider !== undefined) {
+    if (!validProvider(body.aiProvider)) return json({ error: "invalid_ai_provider" }, 400);
+    allowed.ai_provider = body.aiProvider;
+  }
+  for (const [requestKey, settingKey] of [["aiModel", "ai_model"], ["fallbackModel", "ai_fallback_model"]] as const) {
+    if (body[requestKey] !== undefined) {
+      const model = validateModelName(body[requestKey]);
+      if (!model) return json({ error: `invalid_${settingKey}` }, 400);
+      allowed[settingKey] = model;
+    }
+  }
+  if (body.selfHostedEndpoint !== undefined) {
+    if (typeof body.selfHostedEndpoint !== "string") return json({ error: "invalid_self_hosted_endpoint" }, 400);
+    const endpoint = body.selfHostedEndpoint.trim().replace(/\/+$/, "");
+    if (endpoint) {
+      try { openAiCompatibleEndpoint(endpoint); } catch { return json({ error: "invalid_self_hosted_endpoint" }, 400); }
+    }
+    allowed.self_hosted_endpoint = endpoint;
+  }
+  if (body.fallbackEnabled !== undefined) {
+    if (typeof body.fallbackEnabled !== "boolean") return json({ error: "invalid_ai_fallback_enabled" }, 400);
+    allowed.ai_fallback_enabled = String(body.fallbackEnabled);
+  }
+  if (body.fallbackProvider !== undefined) {
+    if (body.fallbackProvider !== "NONE" && body.fallbackProvider !== "CLOUDFLARE_WORKERS_AI") return json({ error: "invalid_ai_fallback_provider" }, 400);
+    allowed.ai_fallback_provider = body.fallbackProvider;
+  }
+  const selectedProvider = allowed.ai_provider || await settingValue(env, "ai_provider", "CLOUDFLARE_WORKERS_AI");
+  const selectedEndpoint = allowed.self_hosted_endpoint ?? await settingValue(env, "self_hosted_endpoint", "");
+  if (selectedProvider === "SELF_HOSTED" && !selectedEndpoint) return json({ error: "self_hosted_endpoint_required" }, 400);
   if (!Object.keys(allowed).length) return json({ error: "no_supported_settings" }, 400);
   const now = new Date().toISOString();
   await env.DB.batch(Object.entries(allowed).map(([key, value]) => env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,?,?)
     ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`).bind(key, value, now)));
   return getSettings(env);
+}
+
+async function testAiConnection(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ provider?: AiProviderId; model?: string; endpoint?: string }>(request);
+  const stored = await loadAiConfig(env);
+  const provider = body?.provider ?? stored.primary.provider;
+  if (!validProvider(provider)) return json({ error: "invalid_ai_provider" }, 400);
+  const model = body?.model === undefined ? (provider === stored.primary.provider ? stored.primary.model : env.AI_MODEL) : validateModelName(body.model);
+  if (!model) return json({ error: "invalid_ai_model" }, 400);
+  const endpoint = provider === "SELF_HOSTED" ? (body?.endpoint?.trim() || stored.primary.endpoint || "") : undefined;
+  let config: AiProviderConfig = { provider, model, ...(endpoint ? { endpoint } : {}) };
+  if (provider === "SELF_HOSTED") {
+    try { openAiCompatibleEndpoint(endpoint || ""); } catch { return json({ error: "self_hosted_endpoint_required" }, 400); }
+  }
+  const correlationId = crypto.randomUUID();
+  try {
+    await executeAiAttempt(env, config, "CONNECTION_TEST", "Reply with only: OK", { promptKey: "CONNECTION_TEST" },
+      (selected) => selected.testConnection(config.model), correlationId);
+    return json({ ok: true, provider, model, endpoint: provider === "SELF_HOSTED" ? endpoint : undefined });
+  } catch (error) {
+    return json({ ok: false, provider, model, error: safeError(error) }, error instanceof AiProviderError && error.status && error.status < 500 ? 400 : 502);
+  }
 }
 
 async function listPrompts(env: Env): Promise<Response> {
@@ -778,11 +932,18 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
 
 async function publishThreadsReliable(text: string, attemptId: string, env: Env): Promise<{ externalPostId: string }> {
   if (!env.THREADS_ACCESS_TOKEN) throw new PublishFailure("Authentication", "Threads token is not configured", 0, false, false);
+  const split = splitThreadsTextForPublish(text);
+  if ([...text.trim()].length > THREADS_TEXT_LIMIT
+      || (split.textAttachment && [...split.textAttachment].length > THREADS_ATTACHMENT_TEXT_LIMIT)) {
+    throw new PublishFailure("Content", "Threads content exceeds SocialAI's 800 character limit", 0, false, false);
+  }
+  const createParams = new URLSearchParams({ media_type: "TEXT", text: split.text, access_token: env.THREADS_ACCESS_TOKEN });
+  if (split.textAttachment) createParams.set("text_attachment", JSON.stringify({ plaintext: split.textAttachment }));
   let containerId = "";
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const response = await fetchWithTimeout("https://graph.threads.net/me/threads", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ media_type: "TEXT", text, access_token: env.THREADS_ACCESS_TOKEN }) });
+        body: createParams });
       if (!response.ok) throw await failureFromResponse(response, "create");
       const result = await response.json() as { id?: string };
       if (!result.id) throw new PublishFailure("Platform", "Threads did not return a container id", response.status, false, false);
@@ -816,7 +977,7 @@ async function generatePosts(env: Env, input: ContentInputRow, mode: string, sty
     "마크다운 없이 JSON 객체만 출력한다. 형식: {\"posts\":[{\"title\":\"짧은 제목\",\"content\":\"본문\"}]}",
     `요청=${modeInstruction}`, `기본 스타일=${writingStyle}`, `추가 스타일=${style}; ${input.instructions ?? ""}; ${instruction}`,
     `[원문]\n${input.raw_content.slice(0, 16_000)}`].join("\n");
-  const text = await callAi(env, `CONTENT_${mode}`, instructionText, { inboxId: input.id, sourceId: input.source_id, promptVersion: prompt.version }, mode === "Split" ? 900 : 360);
+  const text = await callAi(env, `CONTENT_${mode}`, instructionText, { inboxId: input.id, sourceId: input.source_id, promptKey: prompt.key, promptVersion: prompt.version }, mode === "Split" ? 900 : 360);
   const parsed = parseGeneratedPosts(text); if (!parsed.length) throw new Error("보완할 내용이 필요합니다. 게시 후보를 만들 충분한 근거가 없습니다.");
   const validated: GeneratedPost[] = [];
   for (const post of parsed.slice(0, mode === "Split" ? 4 : 1)) {
@@ -828,13 +989,13 @@ async function generatePosts(env: Env, input: ContentInputRow, mode: string, sty
       const rewrite = await loadPrompt(env, "THREADS_REWRITE");
       const rewritten = await callAi(env, "CONTENT_REWRITE_LENGTH", [FIXED_AI_GUARDRAIL, rewrite.content,
         `${THREADS_TEXT_LIMIT}자 이내의 본문만 출력한다.`, `[초안]\n${cleaned.sanitizedContent}`].join("\n"),
-      { inboxId: input.id, sourceId: input.source_id, promptVersion: rewrite.version }, 320);
+      { inboxId: input.id, sourceId: input.source_id, promptKey: rewrite.key, promptVersion: rewrite.version }, 320);
       cleaned = sanitize(rewritten.trim()); check = validateThreadsText(cleaned.sanitizedContent); usedPrompt = rewrite;
     }
     if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") throw new Error("AI result failed privacy validation");
-    if ([...cleaned.sanitizedContent].length > 800) throw new Error("AI 결과가 제품 최대 길이 800자를 초과했습니다. 원문은 보존되었습니다.");
     validated.push({ title: sanitize(post.title || input.title).sanitizedContent.slice(0, 160), content: cleaned.sanitizedContent,
-      promptKey: usedPrompt.key, promptVersion: usedPrompt.version, needsReview: !check.valid });
+      promptKey: usedPrompt.key, promptVersion: usedPrompt.version,
+      needsReview: !check.valid || [...cleaned.sanitizedContent.trim()].length > THREADS_TEXT_LIMIT });
   }
   await env.DB.prepare("INSERT OR REPLACE INTO ai_cache(cache_key,purpose,model,output_json,created_at_utc) VALUES(?,?,?,?,?)")
     .bind(cacheKey, mode, env.AI_MODEL, JSON.stringify(validated), new Date().toISOString()).run(); return validated;
@@ -846,7 +1007,7 @@ async function compose(env: Env, source: string[], purpose: string, style = "nat
   const prompt = await loadPrompt(env, key);
   const response = await callAi(env, purpose, [FIXED_AI_GUARDRAIL, prompt.content, `${THREADS_TEXT_LIMIT}자 이내의 본문만 출력한다.`,
     `작업=${purpose}, 스타일=${style}`, ...source.map((item, index) => `[근거 ${index + 1}] ${item.slice(0, 6000)}`)].join("\n"),
-  { promptVersion: prompt.version }, 320);
+    { promptKey: prompt.key, promptVersion: prompt.version }, 320);
   const cleaned = sanitize(response.trim());
   if (cleaned.risk === "Sensitive" || cleaned.risk === "Blocked") throw new Error("AI result failed privacy validation");
   const check = validateThreadsText(cleaned.sanitizedContent);
@@ -1011,35 +1172,77 @@ async function aiLimits(env: Env): Promise<{ daily: number; batch: number }> {
     batch: Number.isFinite(batch) ? Math.max(1, Math.min(20, batch)) : 4 };
 }
 
-async function aiUsageToday(env: Env): Promise<{ total: number; success: number; failed: number }> {
+async function aiUsageToday(env: Env): Promise<{ total: number; success: number; failed: number; byProvider: Record<string, { total: number; success: number; failed: number }> }> {
   const row = await env.DB.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) success,
     SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) failed FROM ai_usage WHERE usage_date=?`).bind(kstDate(new Date()))
     .first<{ total: number; success: number; failed: number }>();
-  return { total: Number(row?.total ?? 0), success: Number(row?.success ?? 0), failed: Number(row?.failed ?? 0) };
+  const providers = await env.DB.prepare(`SELECT provider,COUNT(*) total,SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) success,
+    SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) failed FROM ai_usage WHERE usage_date=? GROUP BY provider`).bind(kstDate(new Date()))
+    .all<{ provider: string; total: number; success: number; failed: number }>();
+  return { total: Number(row?.total ?? 0), success: Number(row?.success ?? 0), failed: Number(row?.failed ?? 0),
+    byProvider: Object.fromEntries(providers.results.map((item) => [item.provider, { total: Number(item.total ?? 0), success: Number(item.success ?? 0), failed: Number(item.failed ?? 0) }])) };
+}
+
+interface AiCallContext { sourceId?: string | null; inboxId?: string | null; candidateId?: string | null; promptKey?: string | null; promptVersion?: number | null; }
+interface LoadedAiConfig { primary: AiProviderConfig; fallback: AiProviderConfig | null; }
+
+async function loadAiConfig(env: Env): Promise<LoadedAiConfig> {
+  const rows = await env.DB.prepare(`SELECT setting_key,setting_value FROM system_settings WHERE setting_key IN
+    ('ai_provider','ai_model','self_hosted_endpoint','ai_fallback_enabled','ai_fallback_provider','ai_fallback_model')`).all<{ setting_key: string; setting_value: string }>();
+  const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value]));
+  const provider: AiProviderId = validProvider(values.ai_provider) ? values.ai_provider : "CLOUDFLARE_WORKERS_AI";
+  const model = values.ai_model || env.AI_MODEL;
+  const endpoint = values.self_hosted_endpoint || undefined;
+  const primary: AiProviderConfig = { provider, model, ...(endpoint ? { endpoint } : {}) };
+  const fallbackProvider = values.ai_fallback_provider || "CLOUDFLARE_WORKERS_AI";
+  const fallbackModel = values.ai_fallback_model || env.AI_MODEL;
+  const fallback: AiProviderConfig | null = values.ai_fallback_enabled === "true"
+    && fallbackProvider === "CLOUDFLARE_WORKERS_AI" && provider !== "CLOUDFLARE_WORKERS_AI"
+    ? { provider: "CLOUDFLARE_WORKERS_AI", model: fallbackModel } : null;
+  return { primary, fallback };
+}
+
+function createAiProvider(config: AiProviderConfig, env: Env): AiProvider {
+  if (config.provider === "CLOUDFLARE_WORKERS_AI") return new CloudflareAiProvider(env.AI);
+  if (!config.endpoint) throw new AiProviderError("Self-hosted AI endpoint is not configured", "SELF_HOSTED", null, false);
+  try { return new SelfHostedAiProvider(config.endpoint, env.SELF_HOSTED_AI_API_KEY); }
+  catch (error) { throw new AiProviderError(safeError(error), "SELF_HOSTED", null, false); }
+}
+
+async function executeAiAttempt<T>(env: Env, config: AiProviderConfig, action: string, prompt: string,
+  context: AiCallContext, operation: (provider: AiProvider) => Promise<T>, correlationId = crypto.randomUUID(), maxTokens = 360): Promise<T> {
+  await assertAiQuota(env);
+  const id = crypto.randomUUID(); const now = new Date().toISOString();
+  await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,
+      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?)`).bind(id, kstDate(new Date()), config.model, action, now, now, action,
+      context.sourceId ?? null, context.inboxId ?? null, context.inboxId ?? null, context.candidateId ?? null,
+      context.promptKey ?? null, context.promptVersion ?? null, config.provider, correlationId).run();
+  try {
+    const provider = createAiProvider(config, env);
+    const result = await operation(provider);
+    await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL WHERE id=?").bind(id).run();
+    return result;
+  } catch (error) {
+    const message = safeError(error);
+    await env.DB.prepare("UPDATE ai_usage SET success=0,error=? WHERE id=?").bind(message, id).run();
+    throw error;
+  }
 }
 
 async function callAi(
   env: Env,
   action: string,
   prompt: string,
-  context: { sourceId?: string | null; inboxId?: string | null; candidateId?: string | null; promptVersion?: number | null },
+  context: AiCallContext,
   maxTokens: number,
 ): Promise<string> {
-  await assertAiQuota(env);
-  const id = crypto.randomUUID(); const now = new Date().toISOString(); const correlationId = crypto.randomUUID();
-  await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,candidate_id,prompt_version,success,error,correlation_id)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,0,NULL,?)`).bind(id, kstDate(new Date()), env.AI_MODEL, action, now, now, action, context.sourceId ?? null,
-      context.inboxId ?? null, context.candidateId ?? null, context.promptVersion ?? null, correlationId).run();
-  try {
-    const output = await env.AI.run(env.AI_MODEL, { messages: [{ role: "user", content: prompt }], max_tokens: maxTokens, temperature: .45 });
-    const text = readAiText(output);
-    if (!text) throw new Error("AI returned no text");
-    await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL WHERE id=?").bind(id).run();
-    return text;
-  } catch (error) {
-    await env.DB.prepare("UPDATE ai_usage SET success=0,error=? WHERE id=?").bind(safeError(error), id).run();
-    throw error;
-  }
+  const config = await loadAiConfig(env); const correlationId = crypto.randomUUID();
+  const result = await runWithAiFallback(config.primary, config.fallback,
+    (providerConfig, operation) => executeAiAttempt(env, providerConfig, action, prompt, context, operation, correlationId, maxTokens),
+    (provider) => provider.generate({ model: provider.id === config.primary.provider ? config.primary.model : config.fallback?.model || env.AI_MODEL,
+      prompt, maxTokens, temperature: .45 }));
+  return result.value;
 }
 
 async function loadPrompt(env: Env, key: string): Promise<{ key: string; version: number; content: string }> {
@@ -1051,7 +1254,7 @@ async function loadPrompt(env: Env, key: string): Promise<{ key: string; version
 
 async function runPromptText(env: Env, input: ContentInputRow, prompt: { key: string; version: number; content: string }, action: string): Promise<string> {
   return callAi(env, action, [FIXED_AI_GUARDRAIL, prompt.content, `${THREADS_TEXT_LIMIT}자 이내의 결과 본문만 출력한다.`,
-    `[원문]\n${input.raw_content.slice(0, 16_000)}`].join("\n"), { sourceId: input.source_id, inboxId: input.id, promptVersion: prompt.version }, 360);
+    `[원문]\n${input.raw_content.slice(0, 16_000)}`].join("\n"), { sourceId: input.source_id, inboxId: input.id, promptKey: prompt.key, promptVersion: prompt.version }, 360);
 }
 
 async function blockedTerms(env: Env): Promise<string[]> {
@@ -1065,6 +1268,12 @@ function topicRelatedness(values: string[]): number { const sets = values.map((v
   return union.size ? [...union].filter((token) => sets.filter((set) => set.has(token)).length >= 2).length / union.size : 0; }
 function inferTitle(content: string): string { return content.split(/\r?\n|[.!?。]/).map((item) => item.trim()).find(Boolean)?.slice(0, 80) || "새 콘텐츠"; }
 function cleanLabel(value: string, fallback: string): string { return sanitize(value).sanitizedContent.replace(/[^a-zA-Z0-9가-힣 _.-]/g, "").trim().slice(0, 60) || fallback; }
+function validProvider(value: unknown): value is AiProviderId { return value === "CLOUDFLARE_WORKERS_AI" || value === "SELF_HOSTED"; }
+function validateModelName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const model = value.trim();
+  return model.length > 0 && model.length <= 200 && /^[A-Za-z0-9_./:@+-]+$/.test(model) ? model : null;
+}
 function canonicalSourceType(value: string): string { const source = value.trim().toUpperCase(); if (source === "CODEX") return "Codex"; if (source === "CHATGPT_EXPORT" || source === "CHATGPT") return "ChatGPT"; if (source === "GITHUB") return "GitHub"; if (source === "DIRECT" || source === "MANUAL" || source === "직접 작성") return "Manual"; return cleanLabel(value, "Other"); }
 function normalizeMode(value?: string): "Summary" | "Threads" | "Split" | "Direct" | null { const mode = (value || "Threads").toLowerCase();
   if (mode === "summary") return "Summary"; if (mode === "threads") return "Threads"; if (mode === "split") return "Split"; if (mode === "direct") return "Direct"; return null; }

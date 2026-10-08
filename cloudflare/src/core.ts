@@ -2,7 +2,11 @@ export type CandidateStatus = "Draft" | "Pending" | "Approved" | "Rejected" | "P
 export type RiskLevel = "Safe" | "Review" | "Sensitive" | "Blocked";
 export type GenerationType = "Original" | "Merged" | "Rewrite";
 export type PublicationState = "Idle" | "DryRunSimulated" | "Publishing" | "Succeeded" | "Failed" | "Uncertain" | "UnverifiedLegacy";
-export const THREADS_TEXT_LIMIT = 500;
+// SocialAI allows up to 800 characters. The Threads API's main text field is
+// 500 characters; longer SocialAI posts use the native text_attachment field.
+export const THREADS_TEXT_LIMIT = 800;
+export const THREADS_MAIN_TEXT_LIMIT = 500;
+export const THREADS_ATTACHMENT_TEXT_LIMIT = 10_000;
 export const DEFAULT_KST_SLOTS = ["18:00", "19:00", "20:00", "21:00"] as const;
 
 export interface Candidate {
@@ -266,6 +270,33 @@ export function validateThreadsText(value: string): { valid: boolean; length: nu
   if (length === 0) return { valid: false, length, error: "content_required" };
   if (length > THREADS_TEXT_LIMIT) return { valid: false, length, error: "threads_text_too_long" };
   return { valid: true, length };
+}
+
+export function splitThreadsTextForPublish(value: string): { text: string; textAttachment?: string } {
+  const characters = [...value.trim()];
+  if (characters.length <= THREADS_MAIN_TEXT_LIMIT) return { text: characters.join("") };
+
+  // Prefer a paragraph, sentence, or word boundary near the main-text limit.
+  // Do not discard or rewrite characters: the remainder becomes an attachment.
+  const lowerBound = THREADS_MAIN_TEXT_LIMIT - 100;
+  let splitAt = THREADS_MAIN_TEXT_LIMIT;
+  let bestPriority = 0;
+  for (let index = lowerBound; index < THREADS_MAIN_TEXT_LIMIT; index++) {
+    const current = characters[index] ?? "";
+    const previous = characters[index - 1] ?? "";
+    const priority = current === "\n" && characters[index + 1] === "\n" ? 3
+      : /[.!?。！？]/u.test(previous) && /\s/u.test(current) ? 2
+        : /\s/u.test(current) ? 1 : 0;
+    if (priority > 0 && priority >= bestPriority) {
+      splitAt = Math.min(THREADS_MAIN_TEXT_LIMIT, index + (priority === 3 ? 2 : 1));
+      bestPriority = priority;
+    }
+    if (bestPriority === 3) break;
+  }
+  return {
+    text: characters.slice(0, splitAt).join(""),
+    textAttachment: characters.slice(splitAt).join(""),
+  };
 }
 
 export type PublishErrorCategory = "Authentication" | "RateLimit" | "Content" | "Network" | "Platform" | "UnknownResult" | "Unknown";
