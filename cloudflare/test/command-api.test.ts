@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 // @ts-expect-error The project typecheck targets Workers; this integration test uses Node 24 built-ins.
 import { DatabaseSync } from "node:sqlite";
@@ -91,7 +91,7 @@ beforeEach(async () => {
   };
 });
 
-afterEach(() => connection.close());
+afterEach(() => { vi.restoreAllMocks(); connection.close(); });
 
 async function call(body: Record<string, unknown>, apiKey = "test-command-key"): Promise<Response> {
   const request = new Request("https://agent.example/api/commands", {
@@ -288,5 +288,157 @@ describe("shared Command API integration", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+async function dashboardCall(path: string, body?: unknown, method = 'POST', cookie = ''): Promise<Response> {
+  return worker.fetch(new Request(`https://agent.example${path}`, {
+    method, headers: { 'content-type': 'application/json', 'X-SocialAI-Key': 'test-command-key', ...(cookie ? { cookie } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  }), env as never, { waitUntil: (p: Promise<unknown>) => background.push(p) } as never);
+}
+async function candidateForQa(risk = 'Safe'): Promise<any> {
+  const result = await bodyOf(await call({ intent: 'REGISTER_CANDIDATE', sourceType: 'Codex', source }));
+  const id = result.candidates[0].candidateId;
+  connection.prepare('UPDATE candidates SET risk=? WHERE id=?').run(risk, id);
+  return connection.prepare('SELECT * FROM candidates WHERE id=?').get(id);
+}
+function mockThreads(mode: 'success' | 'missing-id' | 'network' | 'unauthorized' = 'success') {
+  env.PUBLISH_MODE = 'LIVE'; env.THREADS_ACCESS_TOKEN = 'test-only-token';
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    if (!String(input).includes('graph.threads.net')) throw new Error('unexpected external request');
+    if (String(input).endsWith('threads_publish')) {
+      if (mode === 'network') throw new TypeError('connection interrupted');
+      return new Response(JSON.stringify(mode === 'missing-id' ? {} : { id: 'qa-post-id' }));
+    }
+    return mode === 'unauthorized' ? new Response('{}', { status: 401 }) : new Response(JSON.stringify({ id: 'qa-container-id' }));
+  });
+}
+async function cron() {
+  await worker.scheduled({ scheduledTime: Date.parse('2026-10-07T12:11:00Z'), cron: '* * * * *' } as never,
+    env as never, { waitUntil: (p: Promise<unknown>) => background.push(p) } as never);
+  await Promise.all(background);
+}
+
+describe('publication stability regression', () => {
+  it('runs Command API -> SQLite -> concurrent Cron -> publisher exactly once', async () => {
+    const candidate = await candidateForQa();
+    expect((await call({ intent: 'SCHEDULE_POST', candidateId: candidate.id, scheduledAt: new Date(Date.now() + 600000).toISOString() })).status).toBe(200);
+    connection.prepare('UPDATE candidates SET scheduled_at_utc=? WHERE id=?').run(new Date(Date.now() - 60000).toISOString(), candidate.id);
+    const network = mockThreads();
+    await Promise.all([cron(), cron()]);
+    await cron();
+    expect(network.mock.calls.filter(([url]) => String(url).endsWith('threads_publish'))).toHaveLength(1);
+    expect(connection.prepare('SELECT status,publication_state,external_post_id FROM candidates WHERE id=?').get(candidate.id))
+      .toMatchObject({ status: 'Published', publication_state: 'Succeeded', external_post_id: 'qa-post-id' });
+    expect(connection.prepare('SELECT COUNT(*) count FROM schedule_reservations WHERE candidate_id=?').get(candidate.id)).toMatchObject({ count: 0 });
+  });
+  it('does not simulate the same due candidate every minute', async () => {
+    const candidate = await candidateForQa();
+    await call({ intent: 'SCHEDULE_POST', candidateId: candidate.id, scheduledAt: new Date(Date.now() + 600000).toISOString() });
+    connection.prepare('UPDATE candidates SET scheduled_at_utc=? WHERE id=?').run(new Date(0).toISOString(), candidate.id);
+    await cron(); await cron();
+    expect(connection.prepare('SELECT COUNT(*) count FROM publication_attempts').get()).toMatchObject({ count: 1 });
+    expect(connection.prepare('SELECT status FROM candidates WHERE id=?').get(candidate.id)).toMatchObject({ status: 'Approved' });
+  });
+  it.each(['missing-id', 'network'] as const)('locks an uncertain %s response against edits and retries', async mode => {
+    const candidate = await candidateForQa(); const network = mockThreads(mode);
+    const result = await bodyOf(await call({ intent: 'PUBLISH_NOW', candidateId: candidate.id }));
+    expect(result.result.state).toBe('Uncertain');
+    env.AUTH_MODE = 'LEGACY';
+    expect((await dashboardCall(`/api/candidates/${candidate.id}`, { content: source }, 'PUT')).status).toBe(409);
+    expect((await dashboardCall(`/api/candidates/${candidate.id}/approve`, {})).status).toBe(409);
+    await dashboardCall(`/api/candidates/${candidate.id}/delete`, {});
+    await dashboardCall(`/api/candidates/${candidate.id}/restore`, {});
+    expect((await call({ intent: 'PUBLISH_NOW', candidateId: candidate.id })).status).toBe(409);
+    expect(network.mock.calls.filter(([url]) => String(url).endsWith('threads_publish'))).toHaveLength(1);
+  });
+  it('records authentication failure without a published state or retry', async () => {
+    const candidate = await candidateForQa(); mockThreads('unauthorized');
+    const result = await bodyOf(await call({ intent: 'PUBLISH_NOW', candidateId: candidate.id }));
+    expect(result.result.state).toBe('Failed');
+    expect(connection.prepare('SELECT status,external_post_id FROM candidates WHERE id=?').get(candidate.id)).toMatchObject({ status: 'Failed', external_post_id: null });
+  });
+  it('blocks editing, scheduling and deleting while the external request is in flight', async () => {
+    const candidate = await candidateForQa(); env.AUTH_MODE = 'LEGACY'; env.PUBLISH_MODE = 'LIVE'; env.THREADS_ACCESS_TOKEN = 'test-only-token';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      if (String(input).endsWith('/threads')) {
+        expect((await dashboardCall(`/api/candidates/${candidate.id}`, { content: source }, 'PUT')).status).toBe(409);
+        expect((await dashboardCall(`/api/candidates/${candidate.id}/schedule`, { scheduledAtUtc: new Date(Date.now() + 3600000).toISOString() })).status).toBe(409);
+        expect((await dashboardCall(`/api/candidates/${candidate.id}/delete`, {})).status).toBe(409);
+      }
+      return new Response(JSON.stringify({ id: 'qa-id' }));
+    });
+    expect((await bodyOf(await call({ intent: 'PUBLISH_NOW', candidateId: candidate.id }))).result.state).toBe('Succeeded');
+  });
+  it('rechecks current safety rules before a due publication', async () => {
+    const candidate = await candidateForQa();
+    await call({ intent: 'SCHEDULE_POST', candidateId: candidate.id, scheduledAt: new Date(Date.now() + 600000).toISOString() });
+    connection.prepare('UPDATE candidates SET scheduled_at_utc=?,content=? WHERE id=?').run(new Date(0).toISOString(), 'api_key=synthetic_test_value_only', candidate.id);
+    const network = mockThreads(); await cron();
+    expect(network).not.toHaveBeenCalled();
+    expect(connection.prepare('SELECT publication_state FROM candidates WHERE id=?').get(candidate.id)).toMatchObject({ publication_state: 'Blocked' });
+  });
+});
+
+describe('explicit dashboard safety override', () => {
+  it.each(['Review', 'Blocked'])('publishes reviewed %s content and records an audit', async risk => {
+    const candidate = await candidateForQa(risk); env.AUTH_MODE = 'LEGACY'; mockThreads();
+    const response = await dashboardCall(`/api/candidates/${candidate.id}/publish-now`, { confirm: true, safetyOverride: true, reviewedVersion: candidate.version });
+    expect(response.status).toBe(200);
+    expect((await bodyOf(response)).state).toBe('Succeeded');
+    expect(connection.prepare('SELECT safety_result,override_used,publish_result FROM safety_overrides').get())
+      .toMatchObject({ safety_result: risk, override_used: 1, publish_result: 'Succeeded' });
+  });
+  it('requires the version of the content that was reviewed', async () => {
+    const candidate = await candidateForQa('Blocked'); env.AUTH_MODE = 'LEGACY';
+    expect((await dashboardCall(`/api/candidates/${candidate.id}/publish-now`, { confirm: true, safetyOverride: true, reviewedVersion: 999 })).status).toBe(409);
+  });
+  it.each(['GOOGLE_CLIENT_SECRET=synthetic_test_value_only', '-----BEGIN PRIVATE KEY-----\nsynthetic test fixture\n-----END PRIVATE KEY-----'])('does not override credential material', async content => {
+    const candidate = await candidateForQa('Blocked'); env.AUTH_MODE = 'LEGACY';
+    connection.prepare('UPDATE candidates SET content=? WHERE id=?').run(content, candidate.id);
+    const network = mockThreads();
+    expect((await dashboardCall(`/api/candidates/${candidate.id}/publish-now`, { confirm: true, safetyOverride: true, reviewedVersion: candidate.version })).status).toBe(422);
+    expect(network).not.toHaveBeenCalled();
+  });
+  it('does not accept override fields through the adapter contract', async () => {
+    expect((await call({ intent: 'PUBLISH_NOW', candidateId: 'test', safetyOverride: true })).status).toBe(400);
+  });
+});
+
+describe('Google OAuth regression', () => {
+  it('rejects a callback from a different browser and malformed cookies', async () => {
+    const login = await dashboardCall('/api/auth/login', undefined, 'GET');
+    expect(login.status).toBe(302);
+    const url = new URL(login.headers.get('location')!);
+    expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+    const network = vi.spyOn(globalThis, 'fetch');
+    const denied = await dashboardCall(`/api/auth/callback?state=${url.searchParams.get('state')}&code=qa`, undefined, 'GET');
+    expect(denied.headers.get('location')).toContain('authError=');
+    expect(network).not.toHaveBeenCalled();
+    expect((await dashboardCall('/api/auth/config', undefined, 'GET', 'socialai_session=%ZZ')).status).toBe(200);
+  });
+  it('verifies a signed ID token, consumes state once, and revokes the session on logout', async () => {
+    const login = await dashboardCall('/api/auth/login', undefined, 'GET');
+    const authUrl = new URL(login.headers.get('location')!);
+    const state = authUrl.searchParams.get('state')!;
+    const nonce = authUrl.searchParams.get('nonce')!;
+    const pair = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1,0,1]), hash: 'SHA-256' }, true, ['sign','verify']);
+    const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+    const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const enc = (value: unknown) => b64(new TextEncoder().encode(JSON.stringify(value)));
+    const unsigned = `${enc({ alg: 'RS256', kid: 'qa' })}.${enc({ iss: 'https://accounts.google.com', aud: 'configured', exp: Math.floor(Date.now()/1000)+3600, email: 'owner@example.test', email_verified: true, nonce })}`;
+    const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', pair.privateKey, new TextEncoder().encode(unsigned));
+    const network = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => String(input).includes('/token')
+      ? new Response(JSON.stringify({ id_token: `${unsigned}.${b64(new Uint8Array(signature))}` }))
+      : new Response(JSON.stringify({ keys: [{ ...jwk, kid: 'qa' }] })));
+    const response = await dashboardCall(`/api/auth/callback?state=${state}&code=qa`, undefined, 'GET', `socialai_oauth_state=${state}`);
+    expect(response.headers.get('location')).toBe('https://agent.example/#home');
+    const session = response.headers.get('set-cookie')!.match(/socialai_session=[^;]+/)![0];
+    expect((await bodyOf(await dashboardCall('/api/auth/config', undefined, 'GET', session))).authenticated).toBe(true);
+    const repeat = await dashboardCall(`/api/auth/callback?state=${state}&code=qa`, undefined, 'GET', `socialai_oauth_state=${state}`);
+    expect(repeat.headers.get('location')).toContain('authError='); expect(network).toHaveBeenCalledTimes(2);
+    await dashboardCall('/api/auth/logout', {}, 'POST', session);
+    expect((await bodyOf(await dashboardCall('/api/auth/config', undefined, 'GET', session))).authenticated).toBe(false);
   });
 });
