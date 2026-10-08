@@ -14,7 +14,8 @@ const errorLabels = {
   explicit_confirmation_required: '실행 여부를 다시 확인해주세요.', concurrent_update: '다른 작업과 겹쳤습니다. 새로고침 후 다시 시도해주세요.',
   daily_ai_limit_exceeded: '오늘 AI 호출 한도에 도달했습니다.', batch_limit_exceeded: '한 번에 처리할 수 있는 수를 초과했습니다.',
   candidate_requires_length_review: 'Threads 글자 수 제한을 확인하고 직접 수정해주세요.', prompt_test_required: '적용 전에 원재료로 비교 테스트를 실행해주세요.',
-  self_hosted_endpoint_required: 'Self-hosted HTTPS Endpoint를 입력해주세요.', secret_must_be_worker_secret: 'API Key는 설정 화면이 아니라 Cloudflare Worker Secret에 등록해야 합니다.'
+  self_hosted_endpoint_required: 'Self-hosted HTTPS Endpoint를 입력해주세요.',
+  secret_must_be_worker_secret: 'API Key는 설정 화면이 아니라 Cloudflare Worker Secret에 등록해야 합니다.'
 };
 
 async function api(path, options = {}, retry = true) {
@@ -320,9 +321,12 @@ async function openSettings() {
     $('#blocked-terms').value = Array.isArray(blocked) ? blocked.join(', ') : '';
     $('#web-search-status').textContent = settings.web_search_configured ? 'Brave Search API가 연결되어 있으면 공식 출처만 검색합니다.' : 'BRAVE_SEARCH_API_KEY가 설정되지 않아 검색 fallback은 현재 대기 상태입니다.';
     $('#ai-provider').value = settings.aiProvider || 'CLOUDFLARE_WORKERS_AI'; $('#ai-model').value = settings.aiModel || '';
+    const oracleModel = ['GEMMA_4_E2B', 'QWEN3_4B'].includes(settings.aiModel) ? settings.aiModel : 'CUSTOM';
+    $('#self-hosted-model').value = oracleModel; $('#self-hosted-custom-model').value = oracleModel === 'CUSTOM' ? settings.aiModel || '' : '';
     $('#self-hosted-endpoint').value = settings.selfHostedEndpoint || ''; $('#ai-fallback-provider').value = settings.fallbackProvider || 'CLOUDFLARE_WORKERS_AI';
     $('#ai-fallback-model').value = settings.fallbackModel || ''; $('#ai-fallback-enabled').checked = Boolean(settings.fallbackEnabled);
-    $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
+    $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1이나 브라우저에 저장하지 않습니다.`;
+    renderAiProviderFields();
     state.prompts = prompts.items; loadPromptEditor();
   } catch {}
   $('#settings-dialog').showModal();
@@ -336,7 +340,7 @@ async function saveSettings() {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify({
       writingStyle: $('#writing-style').value, dailyAiLimit: Number($('#daily-ai-limit').value), batchAiLimit: Number($('#batch-ai-limit').value),
       defaultSlotsKst: $('#default-slots').value.split(',').map(value => value.trim()).filter(Boolean),
-      aiProvider: $('#ai-provider').value, aiModel: $('#ai-model').value.trim(), selfHostedEndpoint: $('#self-hosted-endpoint').value.trim(),
+      aiProvider: $('#ai-provider').value, aiModel: selectedAiModel(), selfHostedEndpoint: $('#self-hosted-endpoint').value.trim(),
       fallbackProvider: $('#ai-fallback-provider').value, fallbackModel: $('#ai-fallback-model').value.trim(), fallbackEnabled: $('#ai-fallback-enabled').checked,
       autoModeEnabled: $('#auto-mode-enabled').checked, gapFillerEnabled: $('#gap-filler-enabled').checked,
       automaticGithubCollection: $('#github-collection-enabled').checked, webSearchEnabled: $('#web-search-enabled').checked,
@@ -346,7 +350,16 @@ async function saveSettings() {
     $('#settings-dialog').close(); toast(promptSaved ? `설정과 Prompt v${state.promptDraftVersion} 초안을 저장했습니다. 운영 적용은 별도 단계입니다.` : '설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
   } catch (error) { toast(promptSaved ? `Prompt 초안은 저장했지만 설정 저장은 실패했습니다: ${error.message}` : error.message, 'danger'); }
 }
-async function testAiConnection() { const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted'; try { const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider: $('#ai-provider').value, model: $('#ai-model').value.trim(), endpoint: $('#self-hosted-endpoint').value.trim() }) }); target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome(); } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; } }
+async function testAiConnection() { const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted'; try { const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider: $('#ai-provider').value, model: selectedAiModel(), endpoint: $('#self-hosted-endpoint').value.trim() }) }); target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome(); } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; } }
+function renderAiProviderFields() {
+  const selfHosted = $('#ai-provider').value === 'SELF_HOSTED';
+  $('#ai-model-text-field').hidden = selfHosted; $('#self-hosted-model-field').hidden = !selfHosted;
+  $('#self-hosted-custom-model-field').hidden = !selfHosted || $('#self-hosted-model').value !== 'CUSTOM';
+  $('#self-hosted-endpoint-field').hidden = !selfHosted;
+}
+function selectedAiModel() { return $('#ai-provider').value === 'SELF_HOSTED'
+  ? ($('#self-hosted-model').value === 'CUSTOM' ? $('#self-hosted-custom-model').value.trim() : $('#self-hosted-model').value)
+  : $('#ai-model').value.trim(); }
 function loadPromptEditor() {
   const key = $('#prompt-key').value;
   const prompts = (state.prompts || []).filter(item => item.prompt_key === key);
@@ -382,6 +395,8 @@ $('#selection-clear').addEventListener('click', () => { state.selected.clear(); 
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
+$('#ai-provider').addEventListener('change', renderAiProviderFields);
+$('#self-hosted-model').addEventListener('change', renderAiProviderFields);
 window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0] || 'home', false));
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');

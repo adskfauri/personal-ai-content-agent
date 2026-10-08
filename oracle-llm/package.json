@@ -1,0 +1,9 @@
+{
+  "name": "personal-ai-content-agent-oracle-llm",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test gateway/*.test.mjs",
+    "check": "node --check gateway/server.mjs && node --check gateway/server.test.mjs"
+  }
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew the SocialAI HTTPS IP certificate
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/personal-ai-content-agent/oracle-llm
+ExecStart=/opt/personal-ai-content-agent/oracle-llm/scripts/renew-ip-certificate.sh

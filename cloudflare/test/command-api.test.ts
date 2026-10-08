@@ -47,7 +47,7 @@ const migrationFiles = [
   "0006_publish_retries.sql",
   "0007_threads_writing_v2.sql",
   "0008_ai_providers.sql",
-  "0009_safety_overrides.sql",
+  "0009_safety_overrides.sql", "0010_ai_provider_observability.sql", "0011_oracle_self_hosted_cleanup.sql",
 ];
 
 let connection: SqliteConnection;
@@ -117,6 +117,46 @@ async function bodyOf(response: Response): Promise<Record<string, any>> { return
 const source = "이번 작업에서는 대화에서 필요한 핵심 정보만 분리해 공통 API로 전달했다. 각 요청은 먼저 입력 형식과 안전 조건을 확인하고, 그 다음에 기존 예약과 게시 흐름을 재사용한다. 이렇게 경계를 나누면 여러 클라이언트가 같은 동작을 공유하면서도 오류 원인을 쉽게 추적할 수 있다.";
 
 describe("shared Command API integration", () => {
+  it("saves Oracle self-hosted model selection and endpoint without returning its API key", async () => {
+    env.AUTH_MODE = "LEGACY";
+    env.SELF_HOSTED_AI_API_KEY = "gateway-key-for-test";
+    const response = await apiRequest("/api/settings", "PUT", {
+      aiProvider: "SELF_HOSTED", aiModel: "GEMMA_4_E2B", selfHostedEndpoint: "https://oracle-ai.example.com",
+    });
+    const settings = await bodyOf(response);
+    expect(response.status).toBe(200);
+    expect(settings).toMatchObject({ aiProvider: "SELF_HOSTED", aiModel: "GEMMA_4_E2B", selfHostedEndpoint: "https://oracle-ai.example.com", selfHostedApiKeyConfigured: true });
+    expect(JSON.stringify(settings)).not.toContain("gateway-key-for-test");
+    expect(connection.prepare("SELECT setting_value FROM system_settings WHERE setting_key='self_hosted_endpoint'").get())
+      .toMatchObject({ setting_value: "https://oracle-ai.example.com" });
+  });
+
+  it("rejects a missing Oracle endpoint before saving the provider", async () => {
+    env.AUTH_MODE = "LEGACY";
+    const missing = await apiRequest("/api/settings", "PUT", { aiProvider: "SELF_HOSTED", aiModel: "QWEN3_4B" });
+    expect(missing.status).toBe(400);
+    expect(connection.prepare("SELECT setting_value FROM system_settings WHERE setting_key='ai_provider'").get())
+      .toMatchObject({ setting_value: "CLOUDFLARE_WORKERS_AI" });
+  });
+
+  it("tests the selected self-hosted model through the HTTPS gateway", async () => {
+    env.AUTH_MODE = "LEGACY";
+    env.SELF_HOSTED_AI_API_KEY = "gateway-key-for-test";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("https://oracle-ai.example.com/v1/chat/completions");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer gateway-key-for-test");
+      expect(JSON.parse(String(init?.body))).toMatchObject({ model: "QWEN3_4B", max_tokens: 8 });
+      return Response.json({ choices: [{ message: { content: "OK" } }] });
+    }); vi.stubGlobal("fetch", fetchMock);
+    const response = await apiRequest("/api/ai/test-connection", "POST", {
+      provider: "SELF_HOSTED", model: "QWEN3_4B", endpoint: "https://oracle-ai.example.com",
+    });
+    const result = await bodyOf(response);
+    expect(response.status).toBe(200);
+    expect(result).toMatchObject({ ok: true, provider: "SELF_HOSTED", model: "QWEN3_4B", status: "READY" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("stores edited prompt text as a draft while keeping the active prompt unchanged", async () => {
     env.AUTH_MODE = "LEGACY";
     const content = "수정한 Prompt 초안은 설정 화면을 다시 열어도 계속 보여야 하며 운영 버전은 별도 적용 전까지 유지한다.";

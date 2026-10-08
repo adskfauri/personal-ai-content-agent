@@ -31,6 +31,7 @@
 | `PERSONAL_API_KEY` | 개인 API 인증 (사용 시) | Cloudflare Worker Secret | `cloudflare/.dev.vars` (필요할 때만) | `personal-ai-content-agent` |
 | `GITHUB_TOKEN` | Worker의 선택적 GitHub API 접근 | Cloudflare Worker Secret (기능 사용 시) | `cloudflare/.dev.vars` (기능 사용 시) | `personal-ai-content-agent` |
 | `BRAVE_SEARCH_API_KEY` | 관심 주제 기반 공식 출처 Web Search | Cloudflare Worker Secret (기능 사용 시) | `cloudflare/.dev.vars` (기능 사용 시) | `personal-ai-content-agent` |
+| `SELF_HOSTED_AI_API_KEY` | Oracle Self-hosted Gateway와 Worker 간 인증 | Cloudflare Worker Secret 및 Oracle VM의 보호된 환경 파일 | `cloudflare/.dev.vars` (로컬 Self-hosted 연동 시) | `personal-ai-content-agent` |
 | `PUBLISH_MODE` | 게시 동작 모드 | Cloudflare Worker 설정 (현재 등록 방식을 유지) | `cloudflare/.dev.vars` | `personal-ai-content-agent` |
 | `Threads:ClientId`, `Threads:ClientSecret`, `Threads:AccessToken` | .NET Worker의 Threads 연동 | .NET 호스팅 환경의 Secret 주입 설정 | .NET User Secrets | `personal-ai-content-agent` |
 | `X:ClientId`, `X:ClientSecret`, `X:AccessToken` | .NET 앱의 X 연동 (사용 시) | .NET 호스팅 환경의 Secret 주입 설정 | .NET User Secrets | `personal-ai-content-agent` |

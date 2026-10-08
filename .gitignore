@@ -24,3 +24,5 @@ cloudflare/.dev.vars
 *.suo
 *.userosscache
 *.sln.docstates
+oracle-llm/.env
+oracle-llm/data/

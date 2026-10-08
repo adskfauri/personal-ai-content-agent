@@ -1,6 +1,6 @@
 import { buildPushPayload, type PushSubscription } from "@block65/webcrypto-web-push";
-import { AiProviderError, CloudflareAiProvider, SelfHostedAiProvider, openAiCompatibleEndpoint, runWithAiFallback,
-  type AiBinding, type AiProvider, type AiProviderConfig, type AiProviderId } from "./ai-provider";
+import { AiProviderError, CloudflareAiProvider, SelfHostedAiProvider,
+  openAiCompatibleEndpoint, runWithAiFallback, type AiBinding, type AiProvider, type AiProviderConfig, type AiProviderId } from "./ai-provider";
 import {
   DEFAULT_KST_SLOTS, THREADS_ATTACHMENT_TEXT_LIMIT, THREADS_MAIN_TEXT_LIMIT, THREADS_TEXT_LIMIT,
   canTransition, classifyPublishError, isMeaningfulGithubActivity, isPublishEligible, json, nextAvailableKstSlot,
@@ -1200,7 +1200,8 @@ async function testAiConnection(request: Request, env: Env): Promise<Response> {
   const stored = await loadAiConfig(env);
   const provider = body?.provider ?? stored.primary.provider;
   if (!validProvider(provider)) return json({ error: "invalid_ai_provider" }, 400);
-  const model = body?.model === undefined ? (provider === stored.primary.provider ? stored.primary.model : env.AI_MODEL) : validateModelName(body.model);
+  const model = body?.model === undefined ? (provider === stored.primary.provider ? stored.primary.model : env.AI_MODEL)
+    : validateModelName(body.model);
   if (!model) return json({ error: "invalid_ai_model" }, 400);
   const endpoint = provider === "SELF_HOSTED" ? (body?.endpoint?.trim() || stored.primary.endpoint || "") : undefined;
   let config: AiProviderConfig = { provider, model, ...(endpoint ? { endpoint } : {}) };
@@ -1211,9 +1212,12 @@ async function testAiConnection(request: Request, env: Env): Promise<Response> {
   try {
     await executeAiAttempt(env, config, "CONNECTION_TEST", "Reply with only: OK", { promptKey: "CONNECTION_TEST" },
       (selected) => selected.testConnection(config.model), correlationId);
-    return json({ ok: true, provider, model, endpoint: provider === "SELF_HOSTED" ? endpoint : undefined });
+    return json({ ok: true, provider, model, status: "READY", endpoint: provider === "SELF_HOSTED" ? endpoint : undefined });
   } catch (error) {
-    return json({ ok: false, provider, model, error: safeError(error) }, error instanceof AiProviderError && error.status && error.status < 500 ? 400 : 502);
+    const failure = error instanceof AiProviderError ? error : null;
+    const status = failure?.status && failure.status < 500 && failure.status !== 429 ? 400 : 502;
+    return json({ ok: false, provider, model, status: failure?.failureKind ?? (failure?.status === 401 || failure?.status === 403 ? "AUTH_FAILED" : "UNAVAILABLE"),
+      error: safeError(error) }, status);
   }
 }
 
@@ -2063,7 +2067,7 @@ async function loadAiConfig(env: Env): Promise<LoadedAiConfig> {
   const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value]));
   const provider: AiProviderId = validProvider(values.ai_provider) ? values.ai_provider : "CLOUDFLARE_WORKERS_AI";
   const model = values.ai_model || env.AI_MODEL;
-  const endpoint = values.self_hosted_endpoint || undefined;
+  const endpoint = provider === "SELF_HOSTED" ? values.self_hosted_endpoint || undefined : undefined;
   const primary: AiProviderConfig = { provider, model, ...(endpoint ? { endpoint } : {}) };
   const fallbackProvider = values.ai_fallback_provider || "CLOUDFLARE_WORKERS_AI";
   const fallbackModel = values.ai_fallback_model || env.AI_MODEL;
@@ -2081,22 +2085,23 @@ function createAiProvider(config: AiProviderConfig, env: Env): AiProvider {
 }
 
 async function executeAiAttempt<T>(env: Env, config: AiProviderConfig, action: string, prompt: string,
-  context: AiCallContext, operation: (provider: AiProvider) => Promise<T>, correlationId = crypto.randomUUID(), maxTokens = 360): Promise<T> {
+  context: AiCallContext, operation: (provider: AiProvider) => Promise<T>, correlationId = crypto.randomUUID(), maxTokens = 360,
+  requestedProvider: AiProviderId = config.provider): Promise<T> {
   await assertAiQuota(env);
-  const id = crypto.randomUUID(); const now = new Date().toISOString();
+  const id = crypto.randomUUID(); const now = new Date().toISOString(); const startedAt = Date.now();
   await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,
-      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?)`).bind(id, kstDate(new Date()), config.model, action, now, now, action,
+      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id,requested_provider,actual_provider,fallback_used)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?,?,?)`).bind(id, kstDate(new Date()), config.model, action, now, now, action,
       context.sourceId ?? null, context.inboxId ?? null, context.inboxId ?? null, context.candidateId ?? null,
-      context.promptKey ?? null, context.promptVersion ?? null, config.provider, correlationId).run();
+      context.promptKey ?? null, context.promptVersion ?? null, config.provider, correlationId, requestedProvider, config.provider, Number(requestedProvider !== config.provider)).run();
   try {
     const provider = createAiProvider(config, env);
     const result = await operation(provider);
-    await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL WHERE id=?").bind(id).run();
+    await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL,duration_ms=? WHERE id=?").bind(Date.now() - startedAt, id).run();
     return result;
   } catch (error) {
     const message = safeError(error);
-    await env.DB.prepare("UPDATE ai_usage SET success=0,error=? WHERE id=?").bind(message, id).run();
+    await env.DB.prepare("UPDATE ai_usage SET success=0,error=?,duration_ms=? WHERE id=?").bind(message, Date.now() - startedAt, id).run();
     throw error;
   }
 }
@@ -2110,7 +2115,7 @@ async function callAi(
 ): Promise<string> {
   const config = await loadAiConfig(env); const correlationId = crypto.randomUUID();
   const result = await runWithAiFallback(config.primary, config.fallback,
-    (providerConfig, operation) => executeAiAttempt(env, providerConfig, action, prompt, context, operation, correlationId, maxTokens),
+    (providerConfig, operation) => executeAiAttempt(env, providerConfig, action, prompt, context, operation, correlationId, maxTokens, config.primary.provider),
     (provider) => provider.generate({ model: provider.id === config.primary.provider ? config.primary.model : config.fallback?.model || env.AI_MODEL,
       prompt, maxTokens, temperature: .45 }));
   return result.value;
