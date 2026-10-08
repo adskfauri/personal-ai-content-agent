@@ -24,6 +24,7 @@ public sealed class ThreadsPublisher(
             return PublishResult.Failed(null, "Threads:AccessToken is not configured.", 0);
         }
 
+        var publishing = false;
         try
         {
             var client = httpClientFactory.CreateClient(HttpClientNames.Threads);
@@ -45,22 +46,24 @@ public sealed class ThreadsPublisher(
                 return PublishResult.Failed((int)createResponse.StatusCode, "Threads did not return a container id.", createResult.Attempts - 1);
             }
 
+            publishing = true;
             var publishResult = await retryExecutor.SendAsync(
                 client,
                 () => CreatePublishRequest(containerId),
                 "Threads post publication",
-                cancellationToken);
+                cancellationToken, retrySafe: false);
             using var publishResponse = publishResult.Response;
             var publishBody = await publishResponse.Content.ReadAsStringAsync(cancellationToken);
             if (!publishResponse.IsSuccessStatusCode)
             {
-                return Failure(publishResponse, publishBody, publishResult.Attempts);
+                return Failure(publishResponse, publishBody, publishResult.Attempts) with
+                { Uncertain = (int)publishResponse.StatusCode >= 500 || (int)publishResponse.StatusCode == 408 };
             }
 
             var remotePostId = ReadId(publishBody);
             if (string.IsNullOrWhiteSpace(remotePostId))
             {
-                return PublishResult.Failed((int)publishResponse.StatusCode, "Threads did not return a post id.", publishResult.Attempts - 1);
+                return PublishResult.Failed((int)publishResponse.StatusCode, "Threads did not return a post id.", publishResult.Attempts - 1) with { Uncertain = true };
             }
 
             logger.LogInformation("Threads publication succeeded. RemotePostId={RemotePostId}", remotePostId);
@@ -71,9 +74,13 @@ public sealed class ThreadsPublisher(
         }
         catch (ExternalApiException exception)
         {
-            logger.LogError(exception, "Threads publication failed after retries.");
-            return PublishResult.Failed(null, exception.Message, exception.Attempts - 1);
+            logger.LogError("Threads publication request failed. Uncertain={Uncertain}", publishing);
+            return PublishResult.Failed(null, "Threads request failed; review remote result before retrying.", exception.Attempts - 1) with { Uncertain = publishing };
         }
+        catch (JsonException)
+        { return PublishResult.Failed(null, "Invalid Threads response.", 0) with { Uncertain = publishing }; }
+        catch (OperationCanceledException) when (publishing)
+        { return PublishResult.Failed(null, "Threads publication interrupted; verify remote result.", 0) with { Uncertain = true }; }
     }
 
     private HttpRequestMessage CreateContainerRequest(string content)
@@ -110,11 +117,10 @@ public sealed class ThreadsPublisher(
     }
 
     private static PublishResult Failure(HttpResponseMessage response, string body, int attempts) =>
-        PublishResult.Failed((int)response.StatusCode, Limit(body), attempts - 1);
+        PublishResult.Failed((int)response.StatusCode, $"Threads HTTP {(int)response.StatusCode}", attempts - 1);
 
     private string BuildRelativeUrl(string resource) => string.IsNullOrWhiteSpace(_options.ApiVersion)
         ? resource
         : $"{_options.ApiVersion.Trim('/')}/{resource}";
 
-    private static string Limit(string value) => value.Length <= 2000 ? value : value[..2000];
 }

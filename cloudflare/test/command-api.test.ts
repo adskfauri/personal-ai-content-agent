@@ -47,6 +47,7 @@ const migrationFiles = [
   "0006_publish_retries.sql",
   "0007_threads_writing_v2.sql",
   "0008_ai_providers.sql",
+  "0009_safety_overrides.sql",
 ];
 
 let connection: SqliteConnection;
@@ -102,11 +103,34 @@ async function call(body: Record<string, unknown>, apiKey = "test-command-key"):
   return worker.fetch(request, env as never, context as never);
 }
 
+async function apiRequest(path: string, method = "GET", body?: Record<string, unknown>): Promise<Response> {
+  const request = new Request(`https://agent.example${path}`, {
+    method,
+    headers: { ...(body ? { "content-type": "application/json" } : {}), "X-SocialAI-Key": "test-command-key" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  return worker.fetch(request, env as never, { waitUntil: (promise: Promise<unknown>) => { background.push(promise); } } as never);
+}
+
 async function bodyOf(response: Response): Promise<Record<string, any>> { return response.json() as Promise<Record<string, any>>; }
 
 const source = "이번 작업에서는 대화에서 필요한 핵심 정보만 분리해 공통 API로 전달했다. 각 요청은 먼저 입력 형식과 안전 조건을 확인하고, 그 다음에 기존 예약과 게시 흐름을 재사용한다. 이렇게 경계를 나누면 여러 클라이언트가 같은 동작을 공유하면서도 오류 원인을 쉽게 추적할 수 있다.";
 
 describe("shared Command API integration", () => {
+  it("stores edited prompt text as a draft while keeping the active prompt unchanged", async () => {
+    env.AUTH_MODE = "LEGACY";
+    const content = "수정한 Prompt 초안은 설정 화면을 다시 열어도 계속 보여야 하며 운영 버전은 별도 적용 전까지 유지한다.";
+    const saved = await apiRequest("/api/prompts", "POST", { promptKey: "THREADS_WRITE", content });
+    expect(saved.status).toBe(201);
+    const draft = await bodyOf(saved);
+    expect(draft).toMatchObject({ promptKey: "THREADS_WRITE", content, status: "Draft" });
+
+    const listed = await bodyOf(await apiRequest("/api/prompts"));
+    const writePrompts = listed.items.filter((item: { prompt_key: string }) => item.prompt_key === "THREADS_WRITE");
+    expect(writePrompts[0]).toMatchObject({ version: draft.version, content, status: "Draft" });
+    expect(writePrompts.find((item: { status: string }) => item.status === "Active")).toBeDefined();
+  });
+
   it("authenticates the adapter key even when Google OAuth is enabled", async () => {
     const denied = await call({ intent: "GET_STATUS" }, "wrong-key");
     expect(denied.status).toBe(401);

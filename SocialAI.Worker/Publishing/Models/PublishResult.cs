@@ -7,6 +7,7 @@ public sealed record PublishResult(
     string? ErrorMessage,
     int RetryCount)
 {
+    public bool Uncertain { get; init; }
     public static PublishResult Succeeded(string remotePostId, int httpStatusCode, int retryCount) =>
         new(true, remotePostId, httpStatusCode, null, retryCount);
 

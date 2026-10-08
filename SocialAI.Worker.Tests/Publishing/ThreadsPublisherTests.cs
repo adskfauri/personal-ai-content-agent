@@ -8,6 +8,24 @@ namespace SocialAI.Worker.Tests.Publishing;
 
 public sealed class ThreadsPublisherTests
 {
+    [Theory]
+    [InlineData("{}", 200)]
+    [InlineData("invalid JSON", 200)]
+    [InlineData("{}", 503)]
+    public async Task PublishAsync_UncertainResponseIsNeverRetried(string body, int status)
+    {
+        var handler = new SequenceHandler(new Queue<HttpResponseMessage>(
+        [JsonResponse("{\"id\":\"container-qa\"}"), new((HttpStatusCode)status) { Content = new StringContent(body) }]));
+        var factory = new StubHttpClientFactory(new HttpClient(handler) { BaseAddress = new Uri("https://graph.threads.net/") });
+        var retry = new HttpRetryExecutor(Microsoft.Extensions.Options.Options.Create(new ExternalApiOptions { MaxAttempts = 3 }),
+            TimeProvider.System, NullLogger<HttpRetryExecutor>.Instance);
+        var publisher = new ThreadsPublisher(factory, Microsoft.Extensions.Options.Options.Create(new ThreadsOptions { AccessToken = "test-token" }),
+            retry, NullLogger<ThreadsPublisher>.Instance);
+        var result = await publisher.PublishAsync("QA fixture only", CancellationToken.None);
+        Assert.False(result.Success);
+        Assert.True(result.Uncertain);
+        Assert.Equal(2, handler.Paths.Count);
+    }
     [Fact]
     public async Task PublishAsync_UsesCurrentUnversionedTwoStepEndpoints()
     {

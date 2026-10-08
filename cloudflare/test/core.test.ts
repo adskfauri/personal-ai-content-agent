@@ -74,6 +74,14 @@ describe("privacy sanitizer", () => {
     expect(sanitize("secret=abcdefgh12345678").risk).toBe("Sensitive");
     expect(sanitize("owner@example.test 010-1234-5678").risk).toBe("Sensitive");
   });
+
+  it.each(["GOCSPX-SYNTHETICSECRET123", "ya29.synthetic.oauth.fixture", "EAA123456789012345", "cfpat_syntheticfixture12345"])(
+    "masks common credential formats %s before publishing", (credential) => {
+      const result = sanitize(`학습 기록입니다. ${credential}`);
+      expect(result.risk).toBe("Sensitive");
+      expect(result.sanitizedContent).not.toContain(credential);
+    },
+  );
 });
 
 describe("publication gate", () => {

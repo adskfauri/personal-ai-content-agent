@@ -110,6 +110,8 @@ public sealed class PublishJobService(
         var published = 0;
         foreach (var candidate in approved.Where(x => CandidateWorkflow.IsPublishEligible(x, now)))
         {
+            var live = agentOptions.Value.PublishMode.Equals("LIVE", StringComparison.OrdinalIgnoreCase);
+            if (!live && candidate.LastPublishResult == "DRY_RUN") continue;
             if (!await store.TryAcquirePublishAsync(candidate.Id, "Threads", cancellationToken))
             {
                 continue;
@@ -117,23 +119,40 @@ public sealed class PublishJobService(
 
             try
             {
-                var result = agentOptions.Value.PublishMode.Equals("LIVE", StringComparison.OrdinalIgnoreCase)
+                var result = live
                     ? await PublishThreadsWithRetryAsync(candidate.Content, cancellationToken)
                     : "DRY_RUN";
                 var updated = candidate with
                 {
-                    Status = CandidateStatus.Published,
+                    Status = live ? CandidateStatus.Published : CandidateStatus.Approved,
                     LastPublishResult = result,
                     UpdatedAtUtc = now
                 };
                 await store.UpsertCandidateAsync(updated, cancellationToken);
-                await notifications.NotifyAsync(
-                    $"published-{candidate.Id}",
-                    "Threads 게시 완료",
-                    candidate.Topic,
-                    "/#published",
-                    cancellationToken);
+                if (!live)
+                {
+                    await store.ReleasePublishAsync(candidate.Id, "Threads", cancellationToken);
+                    continue;
+                }
+                try
+                {
+                    await notifications.NotifyAsync($"published-{candidate.Id}", "Threads 게시 완료", candidate.Topic, "/#published", cancellationToken);
+                }
+                catch (Exception notificationError)
+                {
+                    logger.LogWarning(notificationError, "Publication succeeded but notification delivery failed. CandidateId={CandidateId}", candidate.Id);
+                }
                 published++;
+            }
+            catch (UncertainPublicationException)
+            {
+                // Retain the publication lock until an owner reconciles the remote result.
+                await store.UpsertCandidateAsync(candidate with
+                {
+                    Status = CandidateStatus.Failed,
+                    LastPublishResult = "UNCERTAIN: verify Threads before retrying",
+                    UpdatedAtUtc = now
+                }, CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -201,9 +220,10 @@ public sealed class PublishJobService(
 
         var client = httpClientFactory.CreateClient("Threads");
         client.BaseAddress = new Uri(options.BaseUrl);
-        var containerResponse = await client.PostAsync(
-            $"me/threads?media_type=TEXT&text={Uri.EscapeDataString(text)}&access_token={Uri.EscapeDataString(options.AccessToken)}",
-            null,
+        using var containerBody = new FormUrlEncodedContent(new Dictionary<string, string>
+        { ["media_type"] = "TEXT", ["text"] = text, ["access_token"] = options.AccessToken });
+        using var containerResponse = await client.PostAsync(
+            "me/threads", containerBody,
             cancellationToken);
         containerResponse.EnsureSuccessStatusCode();
         var container = await containerResponse.Content.ReadFromJsonAsync<ThreadsIdResponse>(cancellationToken);
@@ -212,14 +232,22 @@ public sealed class PublishJobService(
             throw new InvalidOperationException("Threads did not return a container id.");
         }
 
-        var publishResponse = await client.PostAsync(
-            $"me/threads_publish?creation_id={Uri.EscapeDataString(container.Id)}&access_token={Uri.EscapeDataString(options.AccessToken)}",
-            null,
-            cancellationToken);
-        publishResponse.EnsureSuccessStatusCode();
-        var published = await publishResponse.Content.ReadFromJsonAsync<ThreadsIdResponse>(cancellationToken);
-        return published?.Id ?? "PUBLISHED";
+        try
+        {
+            using var publishBody = new FormUrlEncodedContent(new Dictionary<string, string>
+            { ["creation_id"] = container.Id, ["access_token"] = options.AccessToken });
+            using var publishResponse = await client.PostAsync("me/threads_publish", publishBody, cancellationToken);
+            publishResponse.EnsureSuccessStatusCode();
+            var result = await publishResponse.Content.ReadFromJsonAsync<ThreadsIdResponse>(cancellationToken);
+            if (string.IsNullOrWhiteSpace(result?.Id)) throw new UncertainPublicationException();
+            return result.Id;
+        }
+        catch (HttpRequestException exception) when (exception.StatusCode is null or System.Net.HttpStatusCode.RequestTimeout || (int)exception.StatusCode >= 500)
+        { throw new UncertainPublicationException(); }
+        catch (System.Text.Json.JsonException) { throw new UncertainPublicationException(); }
+        catch (OperationCanceledException) { throw new UncertainPublicationException(); }
     }
 
     private sealed record ThreadsIdResponse(string Id);
+    private sealed class UncertainPublicationException : Exception;
 }

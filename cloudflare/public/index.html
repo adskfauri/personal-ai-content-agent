@@ -121,7 +121,7 @@
         <div class="section-heading"><div><p class="kicker">PROMPT</p><h3>Threads Prompt 관리</h3></div></div>
         <p class="notice">운영 Prompt를 수정·적용하면 재배포 없이 다음 AI 요청부터 반영됩니다. SocialAI는 최대 800자까지 허용하며, 500자를 넘는 본문은 Threads 텍스트 첨부로 이어집니다.</p>
         <label>종류<select id="prompt-key"><option>THREADS_WRITE</option><option>THREADS_REWRITE</option><option>THREADS_MERGE</option></select></label>
-        <label>편집 초안<textarea id="prompt-content" rows="10" maxlength="6000"></textarea></label>
+        <label>편집 초안<textarea id="prompt-content" rows="10" maxlength="6000"></textarea></label><p class="muted">설정 저장은 수정한 Prompt를 초안으로 함께 저장합니다. 운영 반영은 비교 테스트 후 테스트한 버전 적용 버튼에서만 진행됩니다.</p>
         <label>테스트할 Inbox ID<input id="prompt-test-inbox" placeholder="원재료 카드의 ID"></label>
         <div class="button-row"><button type="button" id="save-prompt-draft" class="secondary">초안 저장</button><button type="button" id="test-prompt" class="secondary">비교 테스트</button><button type="button" id="activate-prompt" class="primary">테스트한 버전 적용</button></div>
         <div id="prompt-test-result" class="notice" hidden></div>

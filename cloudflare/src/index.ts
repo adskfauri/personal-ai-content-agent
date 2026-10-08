@@ -70,7 +70,10 @@ export default {
       if (url.pathname === "/api/auth/config" && request.method === "GET") return authConfig(request, env);
       if (url.pathname === "/api/auth/login" && request.method === "GET") return startGoogleLogin(request, env);
       if (url.pathname === "/api/auth/callback" && request.method === "GET") return finishGoogleLogin(request, env);
-      if (url.pathname === "/api/auth/logout" && request.method === "POST") return logout(request, env);
+      if (url.pathname === "/api/auth/logout" && request.method === "POST") {
+        if (!sameOriginOrNonBrowser(request, url)) return json({ error: "origin_not_allowed" }, 403);
+        return logout(request, env);
+      }
       if (url.pathname === "/api/config" && request.method === "GET") {
         return json({ pushPublicKey: env.VAPID_PUBLIC_KEY ?? "", publishMode: publishMode(env), timezone: "Asia/Seoul",
           threadsTextLimit: THREADS_TEXT_LIMIT, threadsMainTextLimit: THREADS_MAIN_TEXT_LIMIT,
@@ -97,8 +100,8 @@ export default {
   },
   async scheduled(controller: ScheduledController, env: Env, context: ExecutionContext): Promise<void> {
     await recordHeartbeat(env);
-    await notifyUpcoming(env);
     if (!await isEmergencyStopped(env)) await publishDue(env, context);
+    try { await notifyUpcoming(env); } catch { console.warn("Upcoming notification delivery failed"); }
     const scheduled = new Date(controller.scheduledTime);
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
     if (scheduled.getUTCHours() === 8 && scheduled.getUTCMinutes() === 25) await collectPostMetrics(env);
@@ -161,7 +164,7 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
     if (action[2] === "cancel-schedule") return cancelSchedule(id, env);
     if (action[2] === "delete") return softDeleteCandidate(id, env);
     if (action[2] === "restore") return restoreCandidate(id, env);
-    if (action[2] === "publish-now") return publishNow(id, request, env, context);
+    if (action[2] === "publish-now") return publishNow(id, request, env, context, true);
   }
   return json({ error: "not_found" }, 404);
 }
@@ -245,7 +248,7 @@ async function handleCommands(request: Request, env: Env, context: ExecutionCont
         if (!candidate) return json({ error: "candidate_not_found" }, 404);
         const published = await publishNow(candidate.id, jsonRequest(request, { confirm: true }), env, context);
         const outcome = await published.json().catch(() => ({})) as Record<string, unknown>;
-        if (!published.ok) return json({ intent: command.intent, ok: false, ...outcome }, published.status);
+        if (!published.ok) return json({ intent: command.intent, ok: false, ...outcome, result: outcome, publishMode: publishMode(env) }, published.status);
         return json({ intent: command.intent, ok: true, result: outcome, publishMode: publishMode(env) }, published.status);
       }
       case "MERGE_CONTENT": {
@@ -870,12 +873,14 @@ async function candidateDetail(id: string, env: Env): Promise<Response> {
   const versions = await env.DB.prepare("SELECT * FROM candidate_versions WHERE candidate_id=? ORDER BY version DESC LIMIT 30").bind(id).all();
   const events = await env.DB.prepare("SELECT * FROM candidate_events WHERE candidate_id=? ORDER BY created_at_utc DESC LIMIT 100").bind(id).all();
   const attempts = await env.DB.prepare("SELECT * FROM publication_attempts WHERE candidate_id=? ORDER BY started_at_utc DESC LIMIT 30").bind(id).all();
+  const overrides = await env.DB.prepare("SELECT * FROM safety_overrides WHERE candidate_id=? ORDER BY override_at_utc DESC LIMIT 30").bind(id).all();
   return json({ candidate, versions: versions.results, events: events.results, attempts: attempts.results,
-    privacy: { risk: candidate.risk, score: candidate.privacyScore } });
+    overrides: overrides.results, privacy: { risk: candidate.risk, score: candidate.privacyScore } });
 }
 
 async function approveCandidate(id: string, request: Request, env: Env): Promise<Response> {
   const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (["Publishing", "Succeeded", "Uncertain"].includes(candidate.publicationState)) return json({ error: "publication_locked" }, 409);
   if (!canTransition(candidate.status, "Approved")) return json({ error: "invalid_status_transition" }, 409);
   if (candidate.risk === "Sensitive" || candidate.risk === "Blocked") return json({ error: "sensitive_candidate_cannot_be_approved" }, 422);
   if (candidate.needsReview || !validateThreadsText(candidate.content).valid) return json({ error: "candidate_requires_length_review", limit: THREADS_TEXT_LIMIT }, 422);
@@ -886,9 +891,13 @@ async function approveCandidate(id: string, request: Request, env: Env): Promise
     if (body?.scheduledAtUtc && !(await reserveSlot(id, slot, "Manual", env))) return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409);
     const now = new Date().toISOString();
     const result = await env.DB.prepare(`UPDATE candidates SET status='Approved',scheduled_at_utc=?,schedule_type=?,publication_state='Idle',
-      version=version+1,updated_at_utc=? WHERE id=? AND status IN ('Pending','Failed') AND deleted_at_utc IS NULL`)
-      .bind(slot, body?.scheduledAtUtc ? "Manual" : "Auto", now, id).run();
-    if ((result.meta.changes ?? 0) !== 1) { await releaseReservation(id, env); return json({ error: "concurrent_update" }, 409); }
+      version=version+1,updated_at_utc=? WHERE id=? AND version=? AND status IN ('Pending','Failed') AND deleted_at_utc IS NULL
+      AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
+      .bind(slot, body?.scheduledAtUtc ? "Manual" : "Auto", now, id, candidate.version).run();
+    if ((result.meta.changes ?? 0) !== 1) {
+      await env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=? AND NOT EXISTS(SELECT 1 FROM candidates WHERE id=? AND status='Approved')").bind(id, id).run();
+      return json({ error: "concurrent_update" }, 409);
+    }
     await recordCandidateEvent(env, id, "APPROVED", { scheduledAtUtc: slot, scheduleType: body?.scheduledAtUtc ? "Manual" : "Auto" });
     await recordApproval(env, id, candidate.status, "Approved");
     return json(await getCandidate(id, env));
@@ -919,10 +928,10 @@ async function skipCandidate(id: string, env: Env): Promise<Response> {
   const candidate = await getCandidate(id, env);
   if (!candidate) return json({ error: "not_found" }, 404);
   if (candidate.status === "Published" || candidate.publicationState === "Publishing") return json({ error: "candidate_already_publishing" }, 409);
-  if (candidate.status !== "Pending" && candidate.status !== "Approved") return json({ error: "invalid_status_transition" }, 409);
+  if (!["Pending", "Approved", "Failed"].includes(candidate.status) || candidate.publicationState === "Uncertain") return json({ error: "invalid_status_transition" }, 409);
   const now = new Date().toISOString();
   const result = await env.DB.prepare(`UPDATE candidates SET status='Rejected',publication_state='Idle',version=version+1,updated_at_utc=?
-    WHERE id=? AND status IN ('Pending','Approved') AND publication_state<>'Publishing'`).bind(now, id).run();
+    WHERE id=? AND status IN ('Pending','Approved','Failed') AND publication_state NOT IN ('Publishing','Uncertain')`).bind(now, id).run();
   if ((result.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordApproval(env, id, candidate.status, "Rejected");
   await recordCandidateEvent(env, id, "SKIPPED", { via: "one_tap" });
@@ -932,7 +941,7 @@ async function skipCandidate(id: string, env: Env): Promise<Response> {
 async function editCandidate(id: string, request: Request, env: Env): Promise<Response> {
   const body = await readJson<{ title?: string; content: string; approve?: boolean; learnStyle?: boolean }>(request);
   const existing = await getCandidate(id, env); if (!existing) return json({ error: "not_found" }, 404);
-  if (existing.status === "Published" || existing.deletedAtUtc) return json({ error: "final_candidate_cannot_be_edited" }, 409);
+  if (existing.status === "Published" || existing.deletedAtUtc || ["Publishing", "Succeeded", "Uncertain"].includes(existing.publicationState)) return json({ error: "final_candidate_cannot_be_edited" }, 409);
   const privateTerms = await blockedTerms(env);
   const cleaned = sanitize(body?.content || "", privateTerms); const check = validateThreadsText(cleaned.sanitizedContent);
   if (!check.valid) return json({ error: check.error, length: check.length }, 422);
@@ -946,10 +955,12 @@ async function editCandidate(id: string, request: Request, env: Env): Promise<Re
     await env.DB.prepare("INSERT INTO style_edits(id,candidate_id,original_content,edited_content,created_at_utc) VALUES(?,?,?,?,?)")
       .bind(crypto.randomUUID(), id, existing.content, cleaned.sanitizedContent, now).run();
   }
-  await env.DB.prepare(`UPDATE candidates SET title=?,topic=?,content=?,status='Pending',risk=?,privacy_score=?,content_score=?,score_breakdown_json=?,
-    duplicate_check_passed=?,publication_state='Idle',needs_review=0,version=version+1,updated_at_utc=? WHERE id=?`)
+  const edited = await env.DB.prepare(`UPDATE candidates SET title=?,topic=?,content=?,status='Pending',risk=?,privacy_score=?,content_score=?,score_breakdown_json=?,
+    duplicate_check_passed=?,publication_state='Idle',needs_review=0,version=version+1,updated_at_utc=? WHERE id=? AND version=?
+    AND status<>'Published' AND deleted_at_utc IS NULL AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
     .bind(title, title, cleaned.sanitizedContent, cleaned.risk, cleaned.privacyScore, scoreBreakdown.total, JSON.stringify(scoreBreakdown),
-      duplicateSimilarity < 0.72 ? 1 : 0, now, id).run();
+      duplicateSimilarity < 0.72 ? 1 : 0, now, id, existing.version).run();
+  if ((edited.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordCandidateEvent(env, id, "EDITED", { previousStatus: existing.status });
   if (body?.approve) return approveCandidate(id, jsonRequest(request, {}), env);
   return json(await getCandidate(id, env));
@@ -962,10 +973,12 @@ async function changeSchedule(id: string, request: Request, env: Env): Promise<R
   try { slot = validateManualSchedule(body?.scheduledAtUtc || ""); } catch (error) { return json({ error: safeError(error) }, 400); }
   const conflict = await env.DB.prepare("SELECT candidate_id FROM schedule_reservations WHERE slot_utc=? AND candidate_id<>?").bind(slot, id).first<{ candidate_id: string }>();
   if (conflict) return json({ error: "schedule_conflict", candidateId: conflict.candidate_id, scheduledAtUtc: slot }, 409);
-  await releaseReservation(id, env);
-  if (!(await reserveSlot(id, slot, "Manual", env))) return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409);
-  await env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,schedule_type='Manual',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved'")
-    .bind(slot, new Date().toISOString(), id).run();
+  // The migration trigger updates reservations atomically and rejects occupied slots.
+  try {
+  const changed = await env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,schedule_type='Manual',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND version=? AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')")
+    .bind(slot, new Date().toISOString(), id, candidate.version).run();
+  if ((changed.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  } catch { return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409); }
   await recordCandidateEvent(env, id, "SCHEDULE_CHANGED", { from: candidate.scheduledAtUtc, to: slot });
   return json(await getCandidate(id, env));
 }
@@ -982,7 +995,8 @@ async function softDeleteCandidate(id: string, env: Env): Promise<Response> {
   if (candidate.deletedAtUtc) return json(candidate);
   if (candidate.publicationState === "Publishing") return json({ error: "publishing_candidate_cannot_be_deleted" }, 409);
   const now = new Date().toISOString();
-  await env.DB.prepare("UPDATE candidates SET deleted_at_utc=?,deleted_previous_status=status,version=version+1,updated_at_utc=? WHERE id=? AND deleted_at_utc IS NULL").bind(now, now, id).run();
+  const deleted = await env.DB.prepare("UPDATE candidates SET deleted_at_utc=?,deleted_previous_status=status,version=version+1,updated_at_utc=? WHERE id=? AND version=? AND deleted_at_utc IS NULL AND publication_state<>'Publishing'").bind(now, now, id, candidate.version).run();
+  if ((deleted.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordCandidateEvent(env, id, "DELETED", { previousStatus: candidate.status });
   return json(await getCandidate(id, env, true));
 }
@@ -991,7 +1005,7 @@ async function restoreCandidate(id: string, env: Env): Promise<Response> {
   const candidate = await getCandidate(id, env, true); if (!candidate) return json({ error: "not_found" }, 404);
   if (!candidate.deletedAtUtc) return json(candidate);
   const restoreStatus = candidate.status === "Published" ? "Published" : "Pending"; const now = new Date().toISOString();
-  await env.DB.prepare("UPDATE candidates SET deleted_at_utc=NULL,deleted_previous_status=NULL,status=?,publication_state=CASE WHEN ?='Published' THEN publication_state ELSE 'Idle' END,version=version+1,updated_at_utc=? WHERE id=?")
+  await env.DB.prepare("UPDATE candidates SET deleted_at_utc=NULL,deleted_previous_status=NULL,status=?,publication_state=CASE WHEN ?='Published' OR publication_state='Uncertain' THEN publication_state ELSE 'Idle' END,version=version+1,updated_at_utc=? WHERE id=?")
     .bind(restoreStatus, restoreStatus, now, id).run();
   await recordCandidateEvent(env, id, "RESTORED", { status: restoreStatus }); return json(await getCandidate(id, env));
 }
@@ -1291,12 +1305,30 @@ async function curate(env: Env, context: ExecutionContext): Promise<number> {
   return created;
 }
 
-async function publishNow(id: string, request: Request, env: Env, context: ExecutionContext): Promise<Response> {
-  const body = await readJson<{ confirm?: boolean }>(request); if (!body?.confirm) return json({ error: "explicit_confirmation_required" }, 400);
+async function publishNow(id: string, request: Request, env: Env, context: ExecutionContext, dashboardRequest = false): Promise<Response> {
+  const body = await readJson<{ confirm?: boolean; safetyOverride?: boolean; reviewedVersion?: number }>(request); if (body?.confirm !== true) return json({ error: "explicit_confirmation_required" }, 400);
   if (await isEmergencyStopped(env)) return json({ error: "automation_paused_today" }, 409);
   let candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
   if (candidate.status === "Published" || ["Publishing", "Succeeded", "Uncertain"].includes(candidate.publicationState)) {
     return json({ error: "candidate_already_published_or_uncertain" }, 409);
+  }
+  if (body.safetyOverride === true) {
+    if (!dashboardRequest) return json({ error: "dashboard_review_required" }, 403);
+    if (body.reviewedVersion !== candidate.version) return json({ error: "candidate_changed_review_again" }, 409);
+    if (!["Pending", "Approved", "Failed"].includes(candidate.status)) return json({ error: "candidate_not_publishable" }, 409);
+    const safety = sanitize(candidate.content, await blockedTerms(env));
+    if (safety.reasons.includes("secret")) return json({ error: "secret_cannot_be_overridden" }, 422);
+    if (!validateThreadsText(candidate.content).valid) return json({ error: "candidate_requires_length_review" }, 422);
+    if (candidate.duplicateCheckPassed === false) return json({ error: "duplicate_candidate_requires_edit" }, 409);
+    const overrideId = crypto.randomUUID();
+    await env.DB.prepare(`INSERT INTO safety_overrides(id,candidate_id,candidate_version,safety_result,override_at_utc,original_safety_reason)
+      VALUES(?,?,?,?,?,?)`).bind(overrideId, id, candidate.version, maxRisk([candidate.risk, safety.risk]), new Date().toISOString(),
+        JSON.stringify({ storedRisk: candidate.risk, reasons: safety.reasons })).run();
+    const result = await publishCandidate(candidate, env, context, true, true);
+    await env.DB.prepare("UPDATE safety_overrides SET attempt_id=?,publish_result=? WHERE id=?")
+      .bind(result.attemptId ?? null, result.state, overrideId).run();
+    await recordCandidateEvent(env, id, "SAFETY_OVERRIDE", { overrideId, state: result.state });
+    return json(result, ["Failed", "Uncertain"].includes(result.state) ? 502 : 200);
   }
   if (candidate.status === "Pending" || candidate.status === "Failed") {
     const approved = await approveCandidate(id, jsonRequest(request, {}), env); if (!approved.ok) return approved;
@@ -1308,10 +1340,18 @@ async function publishNow(id: string, request: Request, env: Env, context: Execu
 }
 
 async function publishDue(env: Env, context: ExecutionContext): Promise<{ published: number; simulated: number; failed: number; uncertain: number }> {
+  // A terminated isolate may leave a request in flight. Never automatically repost it.
+  const cutoff = new Date(Date.now() - 15 * 60000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE publication_attempts SET state='Uncertain',error_category='Interrupted',completed_at_utc=? WHERE state IN ('Claimed','Publishing') AND started_at_utc<?")
+      .bind(new Date().toISOString(), cutoff),
+    env.DB.prepare("UPDATE candidates SET status='Failed',publication_state='Uncertain',last_publish_result='Interrupted publication requires reconciliation',version=version+1 WHERE publication_state='Publishing' AND updated_at_utc<?").bind(cutoff),
+    env.DB.prepare("UPDATE safety_overrides SET publish_result='Uncertain' WHERE publish_result='Requested' AND override_at_utc<?").bind(cutoff),
+  ]);
   if (await isEmergencyStopped(env)) return { published: 0, simulated: 0, failed: 0, uncertain: 0 };
   const autoPublishAllowed = await booleanSetting(env, "auto_mode_enabled", true) && await booleanSetting(env, "auto_publish_no_response", true);
   const rows = await env.DB.prepare(`SELECT * FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc<=?
-    AND publication_state NOT IN ('Succeeded','Publishing','Uncertain') AND (autopilot_generated=0 OR ?=1)
+    AND publication_state NOT IN ('Succeeded','Publishing','Uncertain','DryRunSimulated') AND (autopilot_generated=0 OR ?=1)
     ORDER BY scheduled_at_utc LIMIT 20`).bind(new Date().toISOString(), autoPublishAllowed ? 1 : 0).all<CandidateRow>();
   const result = { published: 0, simulated: 0, failed: 0, uncertain: 0 };
   for (const row of rows.results) {
@@ -1322,8 +1362,17 @@ async function publishDue(env: Env, context: ExecutionContext): Promise<{ publis
   return result;
 }
 
-async function publishCandidate(candidate: UiCandidate, env: Env, context: ExecutionContext, immediate: boolean): Promise<{ state: string; attemptId?: string; externalPostId?: string }> {
-  if (!isPublishEligible(candidate, immediate ? new Date("9999-12-31T00:00:00Z") : new Date())) return { state: "Skipped" };
+async function publishCandidate(candidate: UiCandidate, env: Env, context: ExecutionContext, immediate: boolean, safetyOverride = false): Promise<{ state: string; attemptId?: string; externalPostId?: string }> {
+  if (!safetyOverride && !isPublishEligible(candidate, immediate ? new Date("9999-12-31T00:00:00Z") : new Date())) return { state: "Skipped" };
+  if (!safetyOverride) {
+    const safety = sanitize(candidate.content, await blockedTerms(env));
+    if (safety.risk === "Sensitive" || safety.risk === "Blocked" || !validateThreadsText(candidate.content).valid) {
+      await env.DB.prepare("UPDATE candidates SET status='Failed',publication_state='Blocked',version=version+1 WHERE id=? AND version=? AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')")
+        .bind(candidate.id, candidate.version).run();
+      await env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=? AND EXISTS(SELECT 1 FROM candidates WHERE id=? AND publication_state='Blocked')").bind(candidate.id, candidate.id).run();
+      return { state: "Blocked" };
+    }
+  }
   const mode = publishMode(env); const fingerprint = await sha256(candidate.content);
   const previousAttempts = await env.DB.prepare("SELECT COUNT(*) count FROM publication_attempts WHERE candidate_id=? AND mode=?")
     .bind(candidate.id, mode).first<{ count: number }>();
@@ -1335,6 +1384,14 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
     const previous = await env.DB.prepare("SELECT id,state,external_post_id FROM publication_attempts WHERE idempotency_key=?").bind(idempotencyKey).first<{ id: string; state: string; external_post_id: string | null }>();
     return { state: previous?.state ?? "Skipped", attemptId: previous?.id, externalPostId: previous?.external_post_id ?? undefined };
   }
+  const claimed = await env.DB.prepare(`UPDATE candidates SET status='Approved',publication_state='Publishing',last_publish_attempt_id=?,updated_at_utc=?
+    WHERE id=? AND version=? AND deleted_at_utc IS NULL AND (status='Approved' OR (?=1 AND status IN ('Pending','Failed')))
+    AND publication_state NOT IN ('Publishing','Succeeded','Uncertain','DryRunSimulated')`)
+    .bind(attemptId, now, candidate.id, candidate.version, safetyOverride ? 1 : 0).run();
+  if ((claimed.meta.changes ?? 0) !== 1) {
+    await env.DB.prepare("UPDATE publication_attempts SET state='Cancelled',completed_at_utc=?,error_category='Concurrency',error_message='Candidate changed before publishing' WHERE id=?").bind(new Date().toISOString(), attemptId).run();
+    return { state: "Cancelled", attemptId };
+  }
   if (mode === "DRY_RUN") {
     await env.DB.batch([
       env.DB.prepare("UPDATE publication_attempts SET completed_at_utc=? WHERE id=?").bind(now, attemptId),
@@ -1344,15 +1401,10 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
     context.waitUntil(notify(env, `dry-run-${attemptId}`, "DRY_RUN 시뮬레이션 완료", `${candidate.title} · 실제 Threads 게시 없음`, "/#history", candidate.id, "DRY_RUN", "info"));
     return { state: "DryRunSimulated", attemptId };
   }
-  const claimed = await env.DB.prepare(`UPDATE candidates SET publication_state='Publishing',last_publish_attempt_id=?,updated_at_utc=?
-    WHERE id=? AND status='Approved' AND version=? AND deleted_at_utc IS NULL AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
-    .bind(attemptId, now, candidate.id, candidate.version).run();
-  if ((claimed.meta.changes ?? 0) !== 1) {
-    await env.DB.prepare("UPDATE publication_attempts SET state='Cancelled',completed_at_utc=?,error_category='Concurrency',error_message='Candidate changed before publishing' WHERE id=?").bind(new Date().toISOString(), attemptId).run();
-    return { state: "Cancelled", attemptId };
-  }
+  let externalAccepted = false;
   try {
-    const published = await publishThreadsReliable(candidate.content, attemptId, env); const completed = new Date().toISOString();
+    const published = await publishThreadsReliable(candidate.content, attemptId, env); externalAccepted = true;
+    const completed = new Date().toISOString();
     await env.DB.batch([
       env.DB.prepare("UPDATE publication_attempts SET state='Succeeded',completed_at_utc=?,external_post_id=? WHERE id=?").bind(completed, published.externalPostId, attemptId),
       env.DB.prepare(`UPDATE candidates SET status='Published',publication_state='Succeeded',external_post_id=?,last_publish_result=?,published_at_utc=?,updated_at_utc=?,version=version+1
@@ -1363,8 +1415,9 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
     context.waitUntil(notify(env, `published-${attemptId}`, "Threads 게시 완료", candidate.title, "/#history", candidate.id, "PUBLISH_SUCCEEDED", "success"));
     return { state: "Succeeded", attemptId, externalPostId: published.externalPostId };
   } catch (error) {
-    const failure = toPublishFailure(error); const completed = new Date().toISOString(); const state = failure.uncertain ? "Uncertain" : "Failed";
-    if (failure.retryable && !failure.uncertain && attemptNumber < MAX_PUBLISH_ATTEMPTS) {
+    const failure = externalAccepted ? new PublishFailure("UnknownResult", "Post accepted; local completion needs reconciliation", 0, false, true) : toPublishFailure(error);
+    const completed = new Date().toISOString(); const state = failure.uncertain ? "Uncertain" : "Failed";
+    if (!safetyOverride && failure.retryable && !failure.uncertain && attemptNumber < MAX_PUBLISH_ATTEMPTS) {
       const retryAt = await reserveRetrySlot(candidate.id, attemptNumber, env);
       if (retryAt) {
         await env.DB.batch([
@@ -1614,8 +1667,9 @@ async function fillContentGap(env: Env, context: ExecutionContext): Promise<void
       await recordInputEvent(env, input.id, "AUTOPILOT_INPUT_BLOCKED", { sourceType: input.source_type, reasons: preflight.reasons });
       continue;
     }
-    await env.DB.prepare("UPDATE content_inputs SET processing_status='Selected',selected_at_utc=?,last_error=NULL,updated_at_utc=? WHERE id=?")
+    const selected = await env.DB.prepare("UPDATE content_inputs SET processing_status='Selected',selected_at_utc=?,last_error=NULL,updated_at_utc=? WHERE id=? AND processing_status='New' AND deleted_at_utc IS NULL")
       .bind(new Date().toISOString(), new Date().toISOString(), input.id).run();
+    if ((selected.meta.changes ?? 0) !== 1) continue;
     try {
       const instruction = input.source_type === "Evergreen" || input.source_type === "Performance"
         ? "시간이 지난 소재를 그대로 재게시하지 말고, 핵심 배움은 유지하면서 다른 관점과 새로운 도입부로 다시 구성한다."
@@ -2125,7 +2179,7 @@ async function isEmergencyStopped(env: Env): Promise<boolean> {
 }
 function nullableMetric(value: number | undefined): number | null { return value !== undefined && Number.isFinite(value) ? value : null; }
 function publishMode(env: Env): "DRY_RUN" | "LIVE" { return env.PUBLISH_MODE?.toUpperCase() === "LIVE" ? "LIVE" : "DRY_RUN"; }
-function safeError(error: unknown): string { return error instanceof Error ? error.message.slice(0, 300) : "Unknown error"; }
+function safeError(error: unknown): string { return error instanceof Error ? sanitize(error.message).sanitizedContent.slice(0, 300) : "Unknown error"; }
 async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs = 20000): Promise<Response> { const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try { return await fetch(input, { ...init, signal: controller.signal }); } catch (error) { if (error instanceof DOMException && error.name === "AbortError") throw new PublishFailure("Network", "Threads request timed out", 0, false, true); throw error; } finally { clearTimeout(timeout); } }
 async function failureFromResponse(response: Response, phase: "create" | "publish"): Promise<PublishFailure> {

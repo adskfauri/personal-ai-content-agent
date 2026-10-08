@@ -191,6 +191,9 @@ export function parseGeneratedPosts(value: string): ParsedGeneratedPost[] {
 }
 
 const rules: ReadonlyArray<{ reason: string; expression: RegExp }> = [
+  { reason: "secret", expression: /-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|$)/g },
+  { reason: "secret", expression: /\b(?:[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*[:=]\s*["']?[^\s"';]{8,}["']?/gi },
+  { reason: "secret", expression: /\b(?:GOCSPX-[A-Za-z0-9_-]{8,}|ya29\.[A-Za-z0-9._-]{12,}|EA[A-Z0-9]{10,}|sk_live_[A-Za-z0-9_-]{8,}|cfpat_[A-Za-z0-9_-]{8,})\b/gi },
   {
     reason: "secret",
     expression: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[opusr]_[A-Za-z0-9]{20,}|bearer\s+[A-Za-z0-9._~-]{16,}|(?:api[_-]?key|token|password|secret)\s*[:=]\s*[^\s;]{8,})/gi,
@@ -397,7 +400,7 @@ export function classifyPublishError(status: number, phase: "create" | "publish"
   retryable: boolean;
   uncertain: boolean;
 } {
-  if (timedOut && phase === "publish") return { category: "UnknownResult", retryable: false, uncertain: true };
+  if ((timedOut || status === 0 || status === 408) && phase === "publish") return { category: "UnknownResult", retryable: false, uncertain: true };
   if (timedOut || status === 0 || status === 408) return { category: "Network", retryable: phase === "create", uncertain: false };
   if (status === 401 || status === 403) return { category: "Authentication", retryable: false, uncertain: false };
   if (status === 429) return { category: "RateLimit", retryable: true, uncertain: false };
