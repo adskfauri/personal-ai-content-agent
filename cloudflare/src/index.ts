@@ -152,7 +152,7 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   const detail = url.pathname.match(/^\/api\/candidates\/([^/]+)$/);
   if (detail && request.method === "GET") return candidateDetail(decodeURIComponent(detail[1] ?? ""), env);
   if (detail && request.method === "PUT") return editCandidate(decodeURIComponent(detail[1] ?? ""), request, env);
-  const action = url.pathname.match(/^\/api\/candidates\/([^/]+)\/(approve|cancel-approval|reject|skip|rewrite-preview|schedule|cancel-schedule|delete|restore|publish-now)$/);
+  const action = url.pathname.match(/^\/api\/candidates\/([^/]+)\/(approve|cancel-approval|reject|skip|rewrite-preview|schedule|cancel-schedule|delete|purge|restore|publish-now)$/);
   if (action && request.method === "POST") {
     const id = decodeURIComponent(action[1] ?? "");
     if (action[2] === "approve") return approveCandidate(id, request, env);
@@ -163,6 +163,7 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
     if (action[2] === "schedule") return changeSchedule(id, request, env);
     if (action[2] === "cancel-schedule") return cancelSchedule(id, env);
     if (action[2] === "delete") return softDeleteCandidate(id, env);
+    if (action[2] === "purge") return purgeCandidate(id, request, env);
     if (action[2] === "restore") return restoreCandidate(id, env);
     if (action[2] === "publish-now") return publishNow(id, request, env, context, true);
   }
@@ -894,7 +895,8 @@ async function approveCandidate(id: string, request: Request, env: Env): Promise
       version=version+1,updated_at_utc=? WHERE id=? AND version=? AND status IN ('Pending','Failed') AND deleted_at_utc IS NULL
       AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
       .bind(slot, body?.scheduledAtUtc ? "Manual" : "Auto", now, id, candidate.version).run();
-    if ((result.meta.changes ?? 0) !== 1) {
+    // D1 counts trigger writes too: a successful candidate update may change its reservation.
+    if ((result.meta.changes ?? 0) === 0) {
       await env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=? AND NOT EXISTS(SELECT 1 FROM candidates WHERE id=? AND status='Approved')").bind(id, id).run();
       return json({ error: "concurrent_update" }, 409);
     }
@@ -909,7 +911,7 @@ async function cancelApproval(id: string, env: Env): Promise<Response> {
   if (!canTransition(candidate.status, "Pending") || candidate.publicationState === "Publishing") return json({ error: "cannot_cancel_approval" }, 409);
   const now = new Date().toISOString();
   const result = await env.DB.prepare("UPDATE candidates SET status='Pending',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND publication_state<>'Publishing'").bind(now, id).run();
-  if ((result.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if ((result.meta.changes ?? 0) === 0) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordApproval(env, id, "Approved", "Pending");
   await recordCandidateEvent(env, id, "APPROVAL_CANCELLED", { scheduledAtUtc: candidate.scheduledAtUtc });
   return json(await getCandidate(id, env));
@@ -932,7 +934,7 @@ async function skipCandidate(id: string, env: Env): Promise<Response> {
   const now = new Date().toISOString();
   const result = await env.DB.prepare(`UPDATE candidates SET status='Rejected',publication_state='Idle',version=version+1,updated_at_utc=?
     WHERE id=? AND status IN ('Pending','Approved','Failed') AND publication_state NOT IN ('Publishing','Uncertain')`).bind(now, id).run();
-  if ((result.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if ((result.meta.changes ?? 0) === 0) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordApproval(env, id, candidate.status, "Rejected");
   await recordCandidateEvent(env, id, "SKIPPED", { via: "one_tap" });
   return json(await getCandidate(id, env));
@@ -960,7 +962,7 @@ async function editCandidate(id: string, request: Request, env: Env): Promise<Re
     AND status<>'Published' AND deleted_at_utc IS NULL AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
     .bind(title, title, cleaned.sanitizedContent, cleaned.risk, cleaned.privacyScore, scoreBreakdown.total, JSON.stringify(scoreBreakdown),
       duplicateSimilarity < 0.72 ? 1 : 0, now, id, existing.version).run();
-  if ((edited.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if ((edited.meta.changes ?? 0) === 0) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordCandidateEvent(env, id, "EDITED", { previousStatus: existing.status });
   if (body?.approve) return approveCandidate(id, jsonRequest(request, {}), env);
   return json(await getCandidate(id, env));
@@ -977,7 +979,7 @@ async function changeSchedule(id: string, request: Request, env: Env): Promise<R
   try {
   const changed = await env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,schedule_type='Manual',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND version=? AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')")
     .bind(slot, new Date().toISOString(), id, candidate.version).run();
-  if ((changed.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if ((changed.meta.changes ?? 0) === 0) return json({ error: "concurrent_update" }, 409);
   } catch { return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409); }
   await recordCandidateEvent(env, id, "SCHEDULE_CHANGED", { from: candidate.scheduledAtUtc, to: slot });
   return json(await getCandidate(id, env));
@@ -996,7 +998,7 @@ async function softDeleteCandidate(id: string, env: Env): Promise<Response> {
   if (candidate.publicationState === "Publishing") return json({ error: "publishing_candidate_cannot_be_deleted" }, 409);
   const now = new Date().toISOString();
   const deleted = await env.DB.prepare("UPDATE candidates SET deleted_at_utc=?,deleted_previous_status=status,version=version+1,updated_at_utc=? WHERE id=? AND version=? AND deleted_at_utc IS NULL AND publication_state<>'Publishing'").bind(now, now, id, candidate.version).run();
-  if ((deleted.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if ((deleted.meta.changes ?? 0) === 0) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordCandidateEvent(env, id, "DELETED", { previousStatus: candidate.status });
   return json(await getCandidate(id, env, true));
 }
@@ -1010,15 +1012,38 @@ async function restoreCandidate(id: string, env: Env): Promise<Response> {
   await recordCandidateEvent(env, id, "RESTORED", { status: restoreStatus }); return json(await getCandidate(id, env));
 }
 
+async function purgeCandidate(id: string, request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ confirmPermanentDelete?: boolean }>(request);
+  if (body?.confirmPermanentDelete !== true) return json({ error: "explicit_confirmation_required" }, 409);
+  const candidate = await getCandidate(id, env, true);
+  if (!candidate) return json({ error: "not_found" }, 404);
+  if (!candidate.deletedAtUtc) return json({ error: "candidate_not_in_trash" }, 409);
+  if (candidate.status === "Published" || ["Publishing", "Succeeded", "Uncertain"].includes(candidate.publicationState)) {
+    return json({ error: "publication_history_preserved" }, 409);
+  }
+  // Preserve publication and audit records; remove only the trashed draft and its saved text.
+  const guard = "EXISTS(SELECT 1 FROM candidates WHERE id=? AND version=? AND deleted_at_utc IS NOT NULL AND status<>'Published' AND publication_state NOT IN ('Publishing','Succeeded','Uncertain'))";
+  const results = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM candidate_versions WHERE candidate_id=? AND ${guard}`).bind(id, id, candidate.version),
+    env.DB.prepare(`DELETE FROM style_edits WHERE candidate_id=? AND ${guard}`).bind(id, id, candidate.version),
+    env.DB.prepare(`DELETE FROM schedule_reservations WHERE candidate_id=? AND ${guard}`).bind(id, id, candidate.version),
+    env.DB.prepare("DELETE FROM candidates WHERE id=? AND version=? AND deleted_at_utc IS NOT NULL AND status<>'Published' AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')").bind(id, candidate.version),
+  ]);
+  if ((results[3]?.meta.changes ?? 0) === 0) return json({ error: "concurrent_update" }, 409);
+  await recordCandidateEvent(env, id, "PERMANENTLY_DELETED", null);
+  return json({ id, permanentlyDeleted: true });
+}
+
 async function bulkCandidates(request: Request, env: Env): Promise<Response> {
-  const body = await readJson<{ ids: string[]; action: string; scheduledAtUtc?: string }>(request);
+  const body = await readJson<{ ids: string[]; action: string; scheduledAtUtc?: string; confirmPermanentDelete?: boolean }>(request);
   const ids = [...new Set(body?.ids ?? [])].slice(0, 50); if (!ids.length) return json({ error: "candidate_ids_required" }, 400);
   const results: Array<{ id: string; ok: boolean; status: number; reason?: string }> = [];
   for (const id of ids) {
-    const synthetic = jsonRequest(request, { scheduledAtUtc: body?.scheduledAtUtc }); let response: Response;
+    const synthetic = jsonRequest(request, { scheduledAtUtc: body?.scheduledAtUtc, confirmPermanentDelete: body?.confirmPermanentDelete }); let response: Response;
     if (body?.action === "approve") response = await approveCandidate(id, synthetic, env);
     else if (body?.action === "reject") response = await rejectCandidate(id, env);
     else if (body?.action === "delete") response = await softDeleteCandidate(id, env);
+    else if (body?.action === "purge") response = await purgeCandidate(id, synthetic, env);
     else if (body?.action === "schedule") response = await changeSchedule(id, synthetic, env);
     else return json({ error: "invalid_bulk_action" }, 400);
     let reason: string | undefined;
@@ -1392,7 +1417,7 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
     WHERE id=? AND version=? AND deleted_at_utc IS NULL AND (status='Approved' OR (?=1 AND status IN ('Pending','Failed')))
     AND publication_state NOT IN ('Publishing','Succeeded','Uncertain','DryRunSimulated')`)
     .bind(attemptId, now, candidate.id, candidate.version, safetyOverride ? 1 : 0).run();
-  if ((claimed.meta.changes ?? 0) !== 1) {
+  if ((claimed.meta.changes ?? 0) === 0) {
     await env.DB.prepare("UPDATE publication_attempts SET state='Cancelled',completed_at_utc=?,error_category='Concurrency',error_message='Candidate changed before publishing' WHERE id=?").bind(new Date().toISOString(), attemptId).run();
     return { state: "Cancelled", attemptId };
   }
@@ -2188,12 +2213,15 @@ function safeError(error: unknown): string { return error instanceof Error ? san
 async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs = 20000): Promise<Response> { const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try { return await fetch(input, { ...init, signal: controller.signal }); } catch (error) { if (error instanceof DOMException && error.name === "AbortError") throw new PublishFailure("Network", "Threads request timed out", 0, false, true); throw error; } finally { clearTimeout(timeout); } }
 async function failureFromResponse(response: Response, phase: "create" | "publish"): Promise<PublishFailure> {
-  const result = classifyPublishError(response.status, phase);
+  let result = classifyPublishError(response.status, phase);
   let detail = "";
   try {
     const raw = (await response.text()).slice(0, 2500);
     const parsed = JSON.parse(raw) as { error?: { message?: string; type?: string; code?: number; error_subcode?: number } };
     const error = parsed.error;
+    if (error?.type === "OAuthException" && (error.code === 190 || error.code === 102 || error.code === 200 || error.code === 10)) {
+      result = { category: "Authentication", retryable: false, uncertain: false };
+    }
     detail = [error?.type, error?.code ? `code ${error.code}` : "", error?.error_subcode ? `subcode ${error.error_subcode}` : "", error?.message]
       .filter(Boolean).join(" · ");
   } catch { detail = "응답 본문을 해석할 수 없습니다."; }
