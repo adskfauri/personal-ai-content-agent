@@ -1516,13 +1516,35 @@ async function threadsPublishAccess(env: Env): Promise<Response> {
     }, 12000);
     if (!response.ok) throw await failureFromResponse(response, "create");
     const container = await response.json() as { id?: string };
-    return json({ ok: Boolean(container.id), published: false, checkedAtUtc: new Date().toISOString(),
-      message: container.id ? "게시용 초안 생성 성공 · 공개 게시하지 않았습니다." : "초안 생성 결과를 확인할 수 없습니다." });
+    if (!container.id) throw new PublishFailure("Platform", "초안 생성 결과를 확인할 수 없습니다.", 200, false, false);
+    await waitForThreadsContainer(container.id, env);
+    return json({ ok: true, containerStatus: "FINISHED", published: false, checkedAtUtc: new Date().toISOString(),
+      message: "초안 생성·게시 준비 완료 확인 성공 · 공개 게시하지 않았습니다." });
   } catch (error) {
     const failure = toPublishFailure(error);
     return json({ ok: false, published: false, category: failure.category, httpStatus: failure.status,
       message: failure.message.replaceAll(env.THREADS_ACCESS_TOKEN, "[REDACTED]") });
   }
+}
+
+async function waitForThreadsContainer(containerId: string, env: Env): Promise<void> {
+  // Container creation is asynchronous. Never publish an IN_PROGRESS or unknown container.
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+  for (let check = 0; check < 10; check++) {
+    const url = new URL(`https://graph.threads.net/${encodeURIComponent(containerId)}`);
+    url.searchParams.set("fields", "id,status,error_message");
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(url.toString(), { headers: { authorization: `Bearer ${env.THREADS_ACCESS_TOKEN}`, accept: "application/json" } }, 8000);
+    } catch { throw new PublishFailure("Network", "Threads 초안 준비 상태를 조회하지 못했습니다. 게시 요청은 보내지 않았습니다.", 0, true, false); }
+    if (!response.ok) throw await failureFromResponse(response, "create");
+    const result = await response.json() as { status?: string };
+    if (result.status === "FINISHED") return;
+    if (result.status === "PUBLISHED") throw new PublishFailure("UnknownResult", "Threads 초안이 이미 게시됨으로 보고되어 중복 게시를 중단했습니다.", 200, false, true);
+    if (result.status === "ERROR" || result.status === "EXPIRED") throw new PublishFailure("Platform", `Threads 초안 상태: ${result.status}`, 200, false, false);
+    if (check < 9) await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+  throw new PublishFailure("Platform", "Threads 초안이 아직 준비되지 않아 게시 요청을 보류했습니다.", 200, true, false);
 }
 
 async function publishThreadsReliable(text: string, attemptId: string, env: Env): Promise<{ externalPostId: string }> {
@@ -1552,6 +1574,7 @@ async function publishThreadsReliable(text: string, attemptId: string, env: Env)
   await env.DB.prepare("UPDATE publication_attempts SET state='Publishing',container_id=? WHERE id=?").bind(containerId, attemptId).run();
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
+      await waitForThreadsContainer(containerId, env);
       const response = await fetchWithTimeout("https://graph.threads.net/me/threads_publish", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ creation_id: containerId, access_token: env.THREADS_ACCESS_TOKEN }) });
       if (!response.ok) throw await failureFromResponse(response, "publish");
@@ -1562,7 +1585,7 @@ async function publishThreadsReliable(text: string, attemptId: string, env: Env)
       const failure = toPublishFailure(error, "publish");
       if (!failure.retryable || failure.uncertain || attempt === 3) throw failure;
       await env.DB.prepare("UPDATE publication_attempts SET retry_count=retry_count+1 WHERE id=?").bind(attemptId).run();
-      await new Promise((resolve) => setTimeout(resolve, 2 ** (attempt - 1) * 500));
+      await new Promise((resolve) => setTimeout(resolve, 2 ** (attempt - 1) * 5000));
     }
   }
   throw new PublishFailure("Unknown", "Threads publish attempts exhausted", 0, false, false);
@@ -2267,6 +2290,10 @@ async function failureFromResponse(response: Response, phase: "create" | "publis
     const raw = (await response.text()).slice(0, 2500);
     const parsed = JSON.parse(raw) as { error?: { message?: string; type?: string; code?: number; error_subcode?: number } };
     const error = parsed.error;
+    if (phase === "publish" && error?.code === 24 && error.error_subcode === 4279009) {
+      // Explicit rejection: the newly created container has not propagated to the publishing service yet.
+      result = { category: "Platform", retryable: true, uncertain: false };
+    }
     if (error?.type === "OAuthException" && (error.code === 190 || error.code === 102 || error.code === 200 || error.code === 10)) {
       result = { category: "Authentication", retryable: false, uncertain: false };
     }
