@@ -373,6 +373,16 @@ async function saveSettings() {
   } catch (error) { toast(promptSaved ? `Prompt 초안은 저장했지만 설정 저장은 실패했습니다: ${error.message}` : error.message, 'danger'); }
 }
 async function testAiConnection() { const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted'; try { const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider: $('#ai-provider').value, model: selectedAiModel(), endpoint: $('#self-hosted-endpoint').value.trim() }) }); target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome(); } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; } }
+async function testThreadsConnection(publishAccess = false) {
+  const target = $('#threads-test-result'); const trigger = $(publishAccess ? '#threads-test-publish-access' : '#threads-test-connection');
+  if (trigger.disabled) return; trigger.disabled = true; target.textContent = '연결 확인 중…'; target.className = 'muted';
+  try {
+    const result = publishAccess ? await api('/api/threads/check-publish-access', { method: 'POST', body: '{}' }) : await api('/api/threads/connection');
+    target.textContent = `${result.username ? `@${result.username} · ` : ''}${result.message}`;
+    target.className = result.ok ? 'success' : 'danger';
+  } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; }
+  finally { trigger.disabled = false; }
+}
 function renderAiProviderFields() {
   const selfHosted = $('#ai-provider').value === 'SELF_HOSTED';
   $('#ai-model-text-field').hidden = selfHosted; $('#self-hosted-model-field').hidden = !selfHosted;
@@ -416,6 +426,8 @@ $('#select-all').addEventListener('change', event => { state.candidates.forEach(
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
 $('#ai-provider').addEventListener('change', renderAiProviderFields);
+$('#threads-test-connection').addEventListener('click', () => testThreadsConnection(false));
+$('#threads-test-publish-access').addEventListener('click', () => testThreadsConnection(true));
 $('#self-hosted-model').addEventListener('change', renderAiProviderFields);
 window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0] || 'home', false));
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); });

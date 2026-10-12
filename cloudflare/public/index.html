@@ -96,6 +96,11 @@
       <label>기본 글쓰기 스타일<textarea id="writing-style" rows="4" maxlength="500"></textarea></label>
       <div class="field-grid"><label>하루 AI 최대 호출<input id="daily-ai-limit" type="number" min="1" max="100"></label><label>한 번에 최대 처리<input id="batch-ai-limit" type="number" min="1" max="20"></label></div>
       <label>기본 게시 슬롯 (쉼표 구분)<input id="default-slots" placeholder="18:00,19:00,20:00,21:00"></label>
+      <section class="detail-section">
+        <h3>Threads 연결</h3>
+        <div class="button-row"><button type="button" id="threads-test-connection" class="secondary">연결 확인</button><button type="button" id="threads-test-publish-access" class="secondary">게시 권한 확인 (미게시)</button><span id="threads-test-result" class="muted" role="status"></span></div>
+        <p class="muted">연결 확인은 계정과 게시 한도를 조회합니다. 게시 권한 확인은 확인용 초안만 생성하며 공개 게시하지 않습니다.</p>
+      </section>
       <details class="detail-section">
         <summary>고급 자동화 설정</summary>
         <label class="check-setting"><input id="auto-mode-enabled" type="checkbox"> 자동 운영</label>

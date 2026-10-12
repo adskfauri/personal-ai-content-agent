@@ -129,6 +129,8 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/settings" && request.method === "GET") return getSettings(env);
   if (url.pathname === "/api/settings" && request.method === "PUT") return updateSettings(request, env);
   if (url.pathname === "/api/ai/test-connection" && request.method === "POST") return testAiConnection(request, env);
+  if (url.pathname === "/api/threads/connection" && request.method === "GET") return threadsConnection(env);
+  if (url.pathname === "/api/threads/check-publish-access" && request.method === "POST") return threadsPublishAccess(env);
   if (url.pathname === "/api/automation/stop" && request.method === "POST") return setEmergencyStop(env, true);
   if (url.pathname === "/api/automation/resume" && request.method === "POST") return setEmergencyStop(env, false);
   if (url.pathname === "/api/candidates/merge-preview" && request.method === "POST") return mergePreview(request, env);
@@ -1478,6 +1480,48 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
       `${candidate.title} · ${failure.category} · ${failure.message}`, `/#candidate/${candidate.id}`, candidate.id,
       state === "Uncertain" ? "PUBLISH_UNCERTAIN" : "PUBLISH_FAILED", "error"));
     return { state, attemptId };
+  }
+}
+
+async function threadsConnection(env: Env): Promise<Response> {
+  if (!env.THREADS_ACCESS_TOKEN) return json({ ok: false, category: "Authentication", message: "Threads 운영 토큰이 설정되지 않았습니다." });
+  try {
+    // Read-only checks use the Worker Secret in a header; never return the token or raw API response.
+    const headers = { authorization: `Bearer ${env.THREADS_ACCESS_TOKEN}`, accept: "application/json" };
+    const profile = await fetchWithTimeout("https://graph.threads.net/me?fields=id,username", { headers }, 12000);
+    if (!profile.ok) throw await failureFromResponse(profile, "create");
+    const account = await profile.json() as { username?: string };
+    const quotaResponse = await fetchWithTimeout("https://graph.threads.net/me/threads_publishing_limit?fields=quota_usage,config", { headers }, 12000);
+    if (!quotaResponse.ok) throw await failureFromResponse(quotaResponse, "create");
+    const quota = await quotaResponse.json() as { data?: Array<{ quota_usage?: number; config?: { quota_total?: number } }> };
+    const usage = quota.data?.[0]?.quota_usage; const limit = quota.data?.[0]?.config?.quota_total;
+    const exhausted = typeof usage === "number" && typeof limit === "number" && usage >= limit;
+    return json({ ok: !exhausted, checkedAtUtc: new Date().toISOString(), username: account.username,
+      profileReadable: true, publishingQuotaReadable: true, quotaUsage: usage, quotaLimit: limit,
+      message: exhausted ? "Threads 게시 한도에 도달했습니다." : "Threads 계정·게시 한도 조회 성공. 실제 게시 테스트는 수행하지 않았습니다." });
+  } catch (error) {
+    const failure = toPublishFailure(error);
+    return json({ ok: false, checkedAtUtc: new Date().toISOString(), category: failure.category,
+      httpStatus: failure.status, message: failure.message.replaceAll(env.THREADS_ACCESS_TOKEN, "[REDACTED]") });
+  }
+}
+
+async function threadsPublishAccess(env: Env): Promise<Response> {
+  if (!env.THREADS_ACCESS_TOKEN) return json({ ok: false, message: "Threads 운영 토큰이 설정되지 않았습니다." });
+  try {
+    // Create an unpublished container only. This endpoint never calls threads_publish.
+    const response = await fetchWithTimeout("https://graph.threads.net/me/threads", {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Bearer ${env.THREADS_ACCESS_TOKEN}` },
+      body: new URLSearchParams({ media_type: "TEXT", text: "SocialAI 연결 확인용 미게시 초안입니다." }),
+    }, 12000);
+    if (!response.ok) throw await failureFromResponse(response, "create");
+    const container = await response.json() as { id?: string };
+    return json({ ok: Boolean(container.id), published: false, checkedAtUtc: new Date().toISOString(),
+      message: container.id ? "게시용 초안 생성 성공 · 공개 게시하지 않았습니다." : "초안 생성 결과를 확인할 수 없습니다." });
+  } catch (error) {
+    const failure = toPublishFailure(error);
+    return json({ ok: false, published: false, category: failure.category, httpStatus: failure.status,
+      message: failure.message.replaceAll(env.THREADS_ACCESS_TOKEN, "[REDACTED]") });
   }
 }
 
