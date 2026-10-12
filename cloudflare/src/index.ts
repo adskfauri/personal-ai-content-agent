@@ -882,6 +882,8 @@ async function candidateDetail(id: string, env: Env): Promise<Response> {
 async function approveCandidate(id: string, request: Request, env: Env): Promise<Response> {
   const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
   if (["Publishing", "Succeeded", "Uncertain"].includes(candidate.publicationState)) return json({ error: "publication_locked" }, 409);
+  // A retry button may refer to an older failed attempt after the candidate was rescheduled.
+  if (candidate.status === "Approved") return json({ ...candidate, alreadyScheduled: true });
   if (!canTransition(candidate.status, "Approved")) return json({ error: "invalid_status_transition" }, 409);
   if (candidate.risk === "Sensitive" || candidate.risk === "Blocked") return json({ error: "sensitive_candidate_cannot_be_approved" }, 422);
   if (candidate.needsReview || !validateThreadsText(candidate.content).valid) return json({ error: "candidate_requires_length_review", limit: THREADS_TEXT_LIMIT }, 422);
@@ -1121,7 +1123,9 @@ async function scheduleOverview(env: Env): Promise<Response> {
 async function publishHistory(url: URL, env: Env): Promise<Response> {
   const page = positiveInt(url.searchParams.get("page"), 1); const pageSize = Math.min(PAGE_SIZE_MAX, positiveInt(url.searchParams.get("pageSize"), 20));
   const total = await env.DB.prepare("SELECT COUNT(*) count FROM publication_attempts").first<{ count: number }>();
-  const rows = await env.DB.prepare(`SELECT p.*,COALESCE(c.title,c.topic) candidate_title,c.content FROM publication_attempts p
+  const rows = await env.DB.prepare(`SELECT p.*,COALESCE(c.title,c.topic) candidate_title,c.content,
+    c.status candidate_status,c.publication_state candidate_publication_state,c.scheduled_at_utc candidate_scheduled_at_utc,
+    c.deleted_at_utc candidate_deleted_at_utc FROM publication_attempts p
     LEFT JOIN candidates c ON c.id=p.candidate_id ORDER BY p.started_at_utc DESC LIMIT ? OFFSET ?`).bind(pageSize, (page - 1) * pageSize).all();
   return json({ items: rows.results, page, pageSize, total: total?.count ?? 0, totalPages: Math.ceil((total?.count ?? 0) / pageSize) });
 }

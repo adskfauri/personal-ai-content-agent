@@ -271,7 +271,7 @@ function renderCandidates() { const target = $('#candidate-list'); target.replac
     card.append(actions); card.addEventListener('dblclick', () => openCandidate(candidate.id)); target.append(card); }); updateSelection(); }
 function updateSelection() { $('#selection-count').textContent = state.selected.size; $('#selection-bar').hidden = state.selected.size < 1; $('#merge-button').disabled = state.candidateView === 'trash' || state.selected.size < 2 || state.selected.size > 6; document.querySelector('[data-bulk="reject"]').hidden = state.candidateView === 'trash'; document.querySelector('[data-bulk="delete"]').textContent = state.candidateView === 'trash' ? '영구 삭제' : '휴지통 이동'; $('#select-all').checked = state.candidates.length > 0 && state.candidates.every(item => state.selected.has(item.id)); }
 function renderPagination(target, page, totalPages, change) { target.replaceChildren(); if (totalPages <= 1) return; const previous = button('이전', () => change(page - 1)); previous.disabled = page <= 1; const next = button('다음', () => change(page + 1)); next.disabled = page >= totalPages; target.append(previous, el('span', 'muted', `${page} / ${totalPages}`), next); }
-async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : action === 'skip' ? '이번 게시를 건너뛰었습니다.' : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else if (state.tab === 'home') await loadHome(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? result.alreadyScheduled ? `이미 ${fmt(result.scheduledAtUtc)}에 예약되어 있습니다.` : `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : action === 'skip' ? '이번 게시를 건너뛰었습니다.' : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else if (state.tab === 'home') await loadHome(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 
 async function openCandidate(id) { try { const detail = await api(`/api/candidates/${id}`); renderCandidateDetail(detail); $('#candidate-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 function renderCandidateDetail(detail) { const candidate = detail.candidate; $('#candidate-dialog-title').textContent = candidate.title; const target = $('#candidate-detail'); target.replaceChildren();
@@ -305,7 +305,28 @@ async function loadSchedule() { const data = await api('/api/schedule'); const t
   const slots = $('#open-slots'); slots.replaceChildren(); data.emptyDefaultSlots.slice(0, 16).forEach(value => slots.append(el('span', '', fmt(value)))); $('#status-line').textContent = `예약 ${data.items.length}개`;
 }
 async function loadHistory(page = 1) { const data = await api(`/api/publish-history?page=${page}&pageSize=20`); const target = $('#history-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '아직 게시 시도 기록이 없습니다.'));
-  data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${item.state} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id) { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `게시 시도 ${data.total}건`;
+  data.items.forEach(item => {
+    const row = el('div', 'compact-item');
+    row.append(el('strong', item.state === 'Succeeded' ? 'success' : ['Failed', 'Uncertain'].includes(item.state) ? 'danger' : '', `${item.state} · ${item.candidate_title || '삭제된 후보'}`),
+      el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`));
+    if (item.state === 'Failed' && item.candidate_status && !item.candidate_deleted_at_utc) {
+      const actions = el('div', 'card-actions');
+      const locked = ['Publishing', 'Succeeded', 'Uncertain'].includes(item.candidate_publication_state);
+      if (item.candidate_status === 'Approved' && !locked) {
+        row.append(el('p', 'tiny-status', `현재 다시 예약됨 · ${fmt(item.candidate_scheduled_at_utc)}`));
+        actions.append(button('예약 확인', () => switchTab('schedule')));
+      } else if (['Pending', 'Failed'].includes(item.candidate_status) && !locked) {
+        actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')),
+          button('수정 후 재시도', () => openCandidate(item.candidate_id)));
+      } else {
+        row.append(el('p', 'tiny-status', `현재 상태: ${item.candidate_status} · ${item.candidate_publication_state}`));
+      }
+      if (!locked && item.candidate_status !== 'Published') actions.append(button('휴지통 이동', () => confirm('휴지통으로 이동할까요?') && candidateAction(item.candidate_id, 'delete'), 'danger'));
+      row.append(actions);
+    }
+    target.append(row);
+  });
+  renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `게시 시도 ${data.total}건`;
 }
 async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); if (item.action_url) location.hash = item.action_url.replace('/#', ''); row.classList.remove('unread'); }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 async function openSettings() {
