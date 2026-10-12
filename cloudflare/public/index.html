@@ -42,7 +42,8 @@
         <label>추가 메모 <input id="input-instruction" maxlength="500" placeholder="AI 가공 때 참고할 내용 (선택)"></label>
         <p class="notice">등록할 때 AI는 호출하지 않습니다. Inbox에만 보관하거나, AI 없이 바로 후보로 만들 수 있습니다. 자동 운영 설정이 켜져 있으면 등록한 원재료가 다음 예약 작업에서 처리될 수 있으며, 직접 후보 등록은 AI 호출 0회입니다. 민감정보는 차단하고 800자를 넘는 후보는 길이 확인이 필요합니다.</p>
         <div id="upload-preview" class="preview-list" hidden></div>
-        <div class="button-row content-submit-actions"><button id="process-content" class="secondary">Inbox에만 보관</button><button id="direct-candidate-content" class="primary">AI 없이 후보 등록</button></div>
+        <div class="button-row content-submit-actions"><button id="process-content" class="secondary">Inbox에만 보관</button><button id="direct-candidate-content" class="primary">AI 없이 후보 등록</button><button id="publish-content-now" class="primary">후보 등록 후 바로 게시</button></div>
+        <p class="muted">바로 게시도 확인 창과 안전 검사를 거칩니다. 여러 Markdown 파일은 한 번에 하나씩 게시할 수 있어요.</p>
         <p id="content-submit-result" class="notice" role="status" hidden></p>
       </section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">INBOX</p><h2>원재료 관리</h2></div><span id="inbox-selection-count" class="tiny-status">0개 선택</span></div>

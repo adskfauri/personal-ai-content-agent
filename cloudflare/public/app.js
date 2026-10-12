@@ -164,6 +164,52 @@ async function directCandidateContent() {
   } finally { setBusy(false, $('[data-view="content"]')); }
 }
 
+async function publishContentNow() {
+  const payloads = await buildContentPayloads();
+  if (payloads.length !== 1) return toast('바로 게시는 한 번에 한 글씩 할 수 있습니다. Markdown 파일을 하나만 선택해주세요.', 'danger');
+  const payload = payloads[0];
+  if (!payload.content.trim()) return toast('원문을 입력하거나 Markdown 파일을 선택해주세요.', 'danger');
+  const mode = state.config?.publishMode || 'DRY_RUN';
+  const message = mode === 'LIVE'
+    ? `“${payload.title || '제목 없는 글'}”을 후보로 등록한 뒤 지금 실제 Threads에 게시합니다. 계속할까요?`
+    : '후보로 등록한 뒤 DRY_RUN 시뮬레이션을 실행합니다. 실제 Threads에는 게시되지 않습니다. 계속할까요?';
+  if (!confirm(message)) return;
+
+  setBusy(true, $('[data-view="content"]'));
+  let candidate = null;
+  try {
+    const input = await api('/api/content-inputs', { method: 'POST', body: JSON.stringify(payload) });
+    if (!input.id) throw new Error('원재료 ID를 받지 못했습니다.');
+    const direct = await api(`/api/inbox/${encodeURIComponent(input.id)}/direct-candidate`, { method: 'POST', body: '{}' });
+    candidate = direct.candidate;
+    if (!candidate?.id) throw new Error('게시 후보를 만들지 못했습니다.');
+    clearInputForm();
+
+    const result = await api(`/api/candidates/${encodeURIComponent(candidate.id)}/publish-now`, {
+      method: 'POST', body: JSON.stringify({ confirm: true })
+    });
+    const messages = {
+      Succeeded: 'Threads에 바로 게시했습니다.',
+      DryRunSimulated: 'DRY_RUN 시뮬레이션을 완료했습니다. 실제 Threads에는 게시되지 않았습니다.',
+      RetryScheduled: '즉시 게시가 거절되어 재시도를 예약했습니다.',
+      Blocked: '안전 검사에서 게시를 막았습니다. 후보 관리에서 내용을 확인해주세요.',
+      Cancelled: '게시 요청 전에 후보가 변경되어 실행을 취소했습니다.'
+    };
+    const notice = `${candidate.title} · ${messages[result.state] || `게시 상태: ${result.state}`}`;
+    const success = ['Succeeded', 'DryRunSimulated'].includes(result.state);
+    showContentSubmitResult(notice, success ? 'success' : 'danger');
+    toast(notice, success ? 'success' : 'danger');
+    await loadContentHistory().catch(() => {});
+  } catch (error) {
+    const notice = candidate
+      ? `후보 “${candidate.title}”은 등록됐지만 바로 게시를 완료하지 못했습니다. 후보 관리에서 상태를 확인해주세요. ${error.message}`
+      : error.message;
+    showContentSubmitResult(notice, 'danger');
+    toast(notice, 'danger');
+    await loadContentHistory().catch(() => {});
+  } finally { setBusy(false, $('[data-view="content"]')); }
+}
+
 async function startInboxAi() {
   const ids = [...state.inboxSelected]; if (!ids.length) return toast('AI로 가공할 원재료를 선택해주세요.', 'danger');
   try { const estimate = await api('/api/inbox/process-estimate', { method: 'POST', body: JSON.stringify({ ids }) }); const target = $('#ai-confirm-summary'); target.replaceChildren();
@@ -266,12 +312,40 @@ function renderCandidates() { const target = $('#candidate-list'); target.replac
     const actions = el('div', 'card-actions'); actions.append(button('상세', () => openCandidate(candidate.id)));
     if (!candidate.deletedAtUtc && candidate.status === 'Pending') actions.append(button('NO', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
     if (!candidate.deletedAtUtc && candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => openCandidate(candidate.id)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
+    if (!candidate.deletedAtUtc && ['Pending', 'Approved', 'Failed'].includes(candidate.status)
+      && !['Publishing', 'Succeeded', 'Uncertain', 'DryRunSimulated'].includes(candidate.publicationState)) {
+      actions.append(button('바로 게시', () => publishNow(candidate), 'primary'));
+    }
     if (!candidate.deletedAtUtc && candidate.status === 'Approved') actions.append(button('승인 취소', () => candidateAction(candidate.id, 'cancel-approval')));
     if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'approve'));
     card.append(actions); card.addEventListener('dblclick', () => openCandidate(candidate.id)); target.append(card); }); updateSelection(); }
 function updateSelection() { $('#selection-count').textContent = state.selected.size; $('#selection-bar').hidden = state.selected.size < 1; $('#merge-button').disabled = state.candidateView === 'trash' || state.selected.size < 2 || state.selected.size > 6; document.querySelector('[data-bulk="reject"]').hidden = state.candidateView === 'trash'; document.querySelector('[data-bulk="delete"]').textContent = state.candidateView === 'trash' ? '영구 삭제' : '휴지통 이동'; $('#select-all').checked = state.candidates.length > 0 && state.candidates.every(item => state.selected.has(item.id)); }
 function renderPagination(target, page, totalPages, change) { target.replaceChildren(); if (totalPages <= 1) return; const previous = button('이전', () => change(page - 1)); previous.disabled = page <= 1; const next = button('다음', () => change(page + 1)); next.disabled = page >= totalPages; target.append(previous, el('span', 'muted', `${page} / ${totalPages}`), next); }
-async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? result.alreadyScheduled ? `이미 ${fmt(result.scheduledAtUtc)}에 예약되어 있습니다.` : `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : action === 'skip' ? '이번 게시를 건너뛰었습니다.' : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else if (state.tab === 'home') await loadHome(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function candidateAction(id, action, body = {}) {
+  try {
+    const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) });
+    state.selected.delete(id);
+    const publishMessages = {
+      Succeeded: 'Threads에 바로 게시했습니다.',
+      DryRunSimulated: 'DRY_RUN 시뮬레이션을 완료했습니다. 실제 Threads에는 게시되지 않았습니다.',
+      RetryScheduled: '즉시 게시가 거절되어 재시도를 예약했습니다.',
+      Blocked: '안전 검사에서 게시를 막았습니다.',
+      Cancelled: '후보가 변경되어 게시를 취소했습니다.'
+    };
+    const message = action === 'approve'
+      ? result.alreadyScheduled ? `이미 ${fmt(result.scheduledAtUtc)}에 예약되어 있습니다.` : `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.`
+      : action === 'skip' ? '이번 게시를 건너뛰었습니다.'
+        : action === 'publish-now' ? publishMessages[result.state] || `게시 상태: ${result.state}`
+          : '처리했습니다.';
+    const tone = action === 'publish-now' && !['Succeeded', 'DryRunSimulated'].includes(result.state) ? 'danger' : 'success';
+    toast(message, tone);
+    if ($('#candidate-dialog').open) $('#candidate-dialog').close();
+    if (state.tab === 'history') await loadHistory();
+    else if (state.tab === 'schedule') await loadSchedule();
+    else if (state.tab === 'home') await loadHome();
+    else await loadCandidates();
+  } catch (error) { toast(error.message, 'danger'); }
+}
 
 async function openCandidate(id) { try { const detail = await api(`/api/candidates/${id}`); renderCandidateDetail(detail); $('#candidate-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 function renderCandidateDetail(detail) { const candidate = detail.candidate; $('#candidate-dialog-title').textContent = candidate.title; const target = $('#candidate-detail'); target.replaceChildren();
@@ -280,8 +354,8 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   const raw = el('details', 'detail-section'); const summary = el('summary', '', '원문 보기'); raw.append(summary, el('p', 'detail-content', candidate.rawContent || '연결된 원재료가 없습니다.'));
   const history = el('section', 'detail-section'); history.append(el('h3', '', '수정·작업 이력'), el('p', 'muted', detail.events.length ? detail.events.map(event => `${fmt(event.created_at_utc)} ${event.action}`).join('\n') : '기록 없음'));
   const actions = el('div', 'detail-actions');
-  if (!candidate.deletedAtUtc && candidate.status === 'Pending') actions.append(button('수정', () => editCandidatePrompt(candidate)), button('거절', () => candidateAction(candidate.id, 'reject'), 'danger'), button('승인·자동 예약', () => candidateAction(candidate.id, 'approve'), 'primary'));
-  if (!candidate.deletedAtUtc && candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => editCandidatePrompt(candidate)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'primary'));
+  if (!candidate.deletedAtUtc && candidate.status === 'Pending') actions.append(button('수정', () => editCandidatePrompt(candidate)), button('거절', () => candidateAction(candidate.id, 'reject'), 'danger'), button('승인·자동 예약', () => candidateAction(candidate.id, 'approve'), 'primary'), button('바로 게시', () => publishNow(candidate), 'primary'));
+  if (!candidate.deletedAtUtc && candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => editCandidatePrompt(candidate)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'primary'), button('바로 게시', () => publishNow(candidate), 'primary'));
   if (!candidate.deletedAtUtc && candidate.status === 'Approved') actions.append(button('시간 변경', () => schedulePrompt(candidate)), button('건너뛰기', () => candidateAction(candidate.id, 'skip')), button('지금 게시', () => publishNow(candidate), 'primary'));
   if (!candidate.deletedAtUtc && candidate.publicationState !== 'Publishing') actions.append(button('삭제', () => confirm('휴지통으로 이동할까요?') && candidateAction(candidate.id, 'delete'), 'danger'));
   if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'primary'));
@@ -290,7 +364,7 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
 async function editCandidatePrompt(candidate) { const content = prompt('게시글을 수정하세요. (800자 이내)', candidate.content); if (content === null) return; try { await api(`/api/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ title: candidate.title, content }) }); toast('수정 내용을 저장했습니다.', 'success'); $('#candidate-dialog').close(); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 async function schedulePrompt(candidate) { const value = prompt('한국시간 예약 시각을 입력하세요. (YYYY-MM-DDTHH:mm)', localInputValue(candidate.scheduledAtUtc)); if (!value) return; await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
 async function publishNow(candidate) { const mode = state.config?.publishMode || 'DRY_RUN'; const message = mode === 'LIVE' ? `"${candidate.title}"을 지금 실제 Threads에 게시합니다. 계속할까요?` : `DRY_RUN 시뮬레이션만 실행합니다. 실제 Threads에는 게시되지 않습니다. 계속할까요?`; if (!confirm(message)) return; await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
-async function quickPublish(candidate) { await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
+async function quickPublish(candidate) { await publishNow(candidate); }
 async function toggleEmergencyStop() { const stopped = state.dashboard?.operations?.emergencyStopped; try { await api(`/api/automation/${stopped ? 'resume' : 'stop'}`, { method: 'POST', body: '{}' }); toast(stopped ? '오늘 자동 게시를 다시 켰습니다.' : '오늘 자동 게시를 중지했습니다.', 'success'); await loadHome(); } catch (error) { toast(error.message, 'danger'); } }
 
 async function openMerge() { state.mergeIds = [...state.selected]; renderMergeSources(); $('#merge-dialog').showModal(); await regenerateMerge(); }
@@ -301,7 +375,7 @@ async function saveMerge() { if (!state.mergePreview) return; state.mergePreview
 async function bulkAction(action) { if (!state.selected.size || state.busy) return; const permanent = action === 'delete' && state.candidateView === 'trash'; const message = permanent ? `${state.selected.size}개 휴지통 후보를 영구 삭제할까요? 복원할 수 없습니다. 게시 기록은 보존됩니다.` : `${state.selected.size}개 후보를 ${action === 'delete' ? '휴지통으로 이동' : '거절'}할까요?`; if (!confirm(message)) return; if (permanent) action = 'purge'; setBusy(true); try { const result = await api('/api/candidates/bulk', { method: 'POST', body: JSON.stringify({ ids: [...state.selected], action, confirmPermanentDelete: permanent }) }); const failures = (result.results || []).filter(item => !item.ok); state.selected = new Set(failures.map(item => item.id)); const notice = $('#bulk-result'); notice.hidden = failures.length === 0; notice.textContent = failures.length ? `실패 원인: ${failures.map(item => `${state.candidates.find(candidate => candidate.id === item.id)?.title || item.id} — ${errorLabels[item.reason] || item.reason || `HTTP ${item.status}`}`).join(' · ')}` : ''; toast(`${result.succeeded}개 처리, ${result.failed}개 실패${failures.length ? ' · 아래에 실패 이유를 표시했습니다.' : ''}`, failures.length ? 'danger' : 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } finally { setBusy(false); updateSelection(); } }
 
 async function loadSchedule() { const data = await api('/api/schedule'); const target = $('#schedule-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '예약된 게시글이 없습니다.'));
-  data.items.forEach(item => { const row = el('div', 'timeline-item'); row.append(el('strong', '', item.title), el('time', '', `${fmt(item.scheduledAtUtc)} · ${item.scheduleType}`)); const actions = el('div', 'card-actions'); actions.append(button('시간 변경', () => schedulePrompt(item)), button('예약 취소', () => candidateAction(item.id, 'cancel-schedule'))); row.append(actions); target.append(row); });
+  data.items.forEach(item => { const row = el('div', 'timeline-item'); row.append(el('strong', '', item.title), el('time', '', `${fmt(item.scheduledAtUtc)} · ${item.scheduleType}`)); const actions = el('div', 'card-actions'); actions.append(button('시간 변경', () => schedulePrompt(item)), button('바로 게시', () => publishNow(item), 'primary'), button('예약 취소', () => candidateAction(item.id, 'cancel-schedule'))); row.append(actions); target.append(row); });
   const slots = $('#open-slots'); slots.replaceChildren(); data.emptyDefaultSlots.slice(0, 16).forEach(value => slots.append(el('span', '', fmt(value)))); $('#status-line').textContent = `예약 ${data.items.length}개`;
 }
 async function loadHistory(page = 1) { const data = await api(`/api/publish-history?page=${page}&pageSize=20`); const target = $('#history-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '아직 게시 시도 기록이 없습니다.'));
@@ -317,6 +391,7 @@ async function loadHistory(page = 1) { const data = await api(`/api/publish-hist
         actions.append(button('예약 확인', () => switchTab('schedule')));
       } else if (['Pending', 'Failed'].includes(item.candidate_status) && !locked) {
         actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')),
+          button('지금 재시도', () => publishNow({ id: item.candidate_id, title: item.candidate_title }), 'primary'),
           button('수정 후 재시도', () => openCandidate(item.candidate_id)));
       } else {
         row.append(el('p', 'tiny-status', `현재 상태: ${item.candidate_status} · ${item.candidate_publication_state}`));
@@ -417,7 +492,7 @@ function urlBase64ToUint8Array(value) { const padding = '='.repeat((4 - value.le
 
 document.querySelectorAll('.bottom-nav button').forEach(item => item.addEventListener('click', () => switchTab(item.dataset.tab)));
 document.querySelectorAll('[data-action="refresh"]').forEach(item => item.addEventListener('click', () => switchTab(state.tab, false)));
-$('#process-content').addEventListener('click', processContent); $('#direct-candidate-content').addEventListener('click', directCandidateContent); $('#process-inbox-ai').addEventListener('click', startInboxAi); $('#confirm-inbox-ai').addEventListener('click', confirmInboxAi); $('#ignore-inbox').addEventListener('click', ignoreInbox);
+$('#process-content').addEventListener('click', processContent); $('#direct-candidate-content').addEventListener('click', directCandidateContent); $('#publish-content-now').addEventListener('click', publishContentNow); $('#process-inbox-ai').addEventListener('click', startInboxAi); $('#confirm-inbox-ai').addEventListener('click', confirmInboxAi); $('#ignore-inbox').addEventListener('click', ignoreInbox);
 ['#input-title','#input-content','#input-instruction','#input-source','#input-type'].forEach(selector => $(selector).addEventListener('input', () => { clearTimeout(saveDraft.timer); saveDraft.timer = setTimeout(saveDraft, 350); }));
 $('#markdown-files').addEventListener('change', async event => { state.files = [...event.target.files]; const target = $('#upload-preview'); target.replaceChildren(); for (const file of state.files) { const text = await file.text(); const item = el('div', 'file-preview-item'); item.append(el('strong', '', file.name), el('p', '', text.slice(0, 180).replace(/\s+/g, ' '))); target.append(item); } target.hidden = !state.files.length; toast(`${state.files.length}개 파일을 선택했습니다. 등록 전 AI 호출은 없습니다.`); });
 document.querySelectorAll('[data-inbox-source]').forEach(item => item.addEventListener('click', async () => { state.inboxSource = item.dataset.inboxSource; document.querySelectorAll('[data-inbox-source]').forEach(button => button.classList.toggle('active', button === item)); await loadContentHistory(); }));

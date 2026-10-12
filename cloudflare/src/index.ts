@@ -1529,7 +1529,6 @@ async function threadsPublishAccess(env: Env): Promise<Response> {
 
 async function waitForThreadsContainer(containerId: string, env: Env): Promise<void> {
   // Container creation is asynchronous. Never publish an IN_PROGRESS or unknown container.
-  await new Promise((resolve) => setTimeout(resolve, 5000));
   for (let check = 0; check < 10; check++) {
     const url = new URL(`https://graph.threads.net/${encodeURIComponent(containerId)}`);
     url.searchParams.set("fields", "id,status,error_message");
@@ -1572,9 +1571,9 @@ async function publishThreadsReliable(text: string, attemptId: string, env: Env)
     }
   }
   await env.DB.prepare("UPDATE publication_attempts SET state='Publishing',container_id=? WHERE id=?").bind(containerId, attemptId).run();
+  await waitForThreadsContainer(containerId, env);
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      await waitForThreadsContainer(containerId, env);
       const response = await fetchWithTimeout("https://graph.threads.net/me/threads_publish", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ creation_id: containerId, access_token: env.THREADS_ACCESS_TOKEN }) });
       if (!response.ok) throw await failureFromResponse(response, "publish");

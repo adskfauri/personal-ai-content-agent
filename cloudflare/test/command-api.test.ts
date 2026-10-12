@@ -304,6 +304,7 @@ describe("shared Command API integration", () => {
     globalThis.fetch = async (input, init) => {
       const url = String(input);
       requestKinds.push(url.endsWith("threads_publish") ? "publish" : "create");
+      if (new URL(url).searchParams.has("fields")) return new Response(JSON.stringify({ id: "test-container", status: "FINISHED" }));
       return url.endsWith("threads_publish")
         ? new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 })
         : new Response(JSON.stringify({ id: "test-container" }), { status: 200 });
@@ -328,7 +329,7 @@ describe("shared Command API integration", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
-  });
+  }, 30_000);
 });
 
 async function dashboardCall(path: string, body?: unknown, method = 'POST', cookie = ''): Promise<Response> {
@@ -346,11 +347,13 @@ async function candidateForQa(risk = 'Safe'): Promise<any> {
 function mockThreads(mode: 'success' | 'missing-id' | 'network' | 'unauthorized' = 'success') {
   env.PUBLISH_MODE = 'LIVE'; env.THREADS_ACCESS_TOKEN = 'test-only-token';
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-    if (!String(input).includes('graph.threads.net')) throw new Error('unexpected external request');
-    if (String(input).endsWith('threads_publish')) {
+    const url = new URL(String(input));
+    if (url.hostname !== 'graph.threads.net') throw new Error('unexpected external request');
+    if (url.pathname.endsWith('/threads_publish')) {
       if (mode === 'network') throw new TypeError('connection interrupted');
       return new Response(JSON.stringify(mode === 'missing-id' ? {} : { id: 'qa-post-id' }));
     }
+    if (url.searchParams.has('fields')) return new Response(JSON.stringify({ id: 'qa-container-id', status: 'FINISHED' }));
     return mode === 'unauthorized' ? new Response('{}', { status: 401 }) : new Response(JSON.stringify({ id: 'qa-container-id' }));
   });
 }
@@ -402,11 +405,13 @@ describe('publication stability regression', () => {
   it('blocks editing, scheduling and deleting while the external request is in flight', async () => {
     const candidate = await candidateForQa(); env.AUTH_MODE = 'LEGACY'; env.PUBLISH_MODE = 'LIVE'; env.THREADS_ACCESS_TOKEN = 'test-only-token';
     vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
-      if (String(input).endsWith('/threads')) {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/threads')) {
         expect((await dashboardCall(`/api/candidates/${candidate.id}`, { content: source }, 'PUT')).status).toBe(409);
         expect((await dashboardCall(`/api/candidates/${candidate.id}/schedule`, { scheduledAtUtc: new Date(Date.now() + 3600000).toISOString() })).status).toBe(409);
         expect((await dashboardCall(`/api/candidates/${candidate.id}/delete`, {})).status).toBe(409);
       }
+      if (url.searchParams.has('fields')) return new Response(JSON.stringify({ id: 'qa-id', status: 'FINISHED' }));
       return new Response(JSON.stringify({ id: 'qa-id' }));
     });
     expect((await bodyOf(await call({ intent: 'PUBLISH_NOW', candidateId: candidate.id }))).result.state).toBe('Succeeded');
