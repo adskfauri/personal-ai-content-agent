@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 // @ts-expect-error The project typecheck targets Workers; this integration test uses Node 24 built-ins.
 import { DatabaseSync } from "node:sqlite";
@@ -47,6 +47,7 @@ const migrationFiles = [
   "0006_publish_retries.sql",
   "0007_threads_writing_v2.sql",
   "0008_ai_providers.sql",
+  "0009_google_cloud_run_ai.sql",
 ];
 
 let connection: SqliteConnection;
@@ -113,6 +114,81 @@ describe("shared Command API integration", () => {
     const accepted = await call({ intent: "GET_STATUS" });
     expect(accepted.status).toBe(200);
     expect(await bodyOf(accepted)).toMatchObject({ intent: "GET_STATUS", ok: true });
+  });
+
+  it("records Cloud Run usage and atomically blocks daily, monthly-request, CPU and memory budgets", async () => {
+    const pair = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----`;
+    Object.assign(env, { GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ type: "service_account",
+      client_email: "socialai-test@example.iam.gserviceaccount.com", private_key: pem }) });
+    for (const [key, value] of Object.entries({
+      ai_provider: "GOOGLE_CLOUD_RUN", ai_model: "gemma-4-e2b",
+      google_cloud_run_gemma_endpoint: "https://socialai-budget-test.a.run.app",
+      google_cloud_run_daily_request_limit: "10", google_cloud_run_monthly_request_limit: "10",
+      google_cloud_run_monthly_cpu_seconds_limit: "90000", google_cloud_run_monthly_memory_gib_seconds_limit: "180000",
+    })) connection.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`)
+      .run(key, value, new Date().toISOString());
+
+    const originalFetch = globalThis.fetch;
+    let modelCalls = 0;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://oauth2.googleapis.com/token") return Response.json({ id_token: "test-id-token", expires_in: 3600 });
+      if (url === "https://socialai-budget-test.a.run.app/v1/chat/completions") {
+        modelCalls++;
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-id-token");
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ posts: [{
+          title: "복잡한 흐름을 나누는 방법",
+          content: "복잡한 기능을 작게 나누면 변경 범위를 좁힐 수 있습니다. 먼저 입력 검증과 실행을 분리하고, 각 단계의 결과를 기록하면 문제가 생겼을 때 원인을 찾고 안전하게 재시도하기 쉬워집니다.",
+        }] }) } }] });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    try {
+      const first = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-allowed` });
+      expect(first.status).toBe(201);
+      const success = connection.prepare(`SELECT provider,model,success,reservation_state,duration_ms,cpu_seconds_estimated,
+        memory_gib_seconds_estimated,requested_provider FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN' AND cost_blocked=0`).get() as Record<string, unknown>;
+      expect(success).toMatchObject({ provider: "GOOGLE_CLOUD_RUN", model: "gemma-4-e2b", success: 1,
+        reservation_state: "RECORDED", requested_provider: "GOOGLE_CLOUD_RUN" });
+      expect(Number(success.cpu_seconds_estimated)).toBeGreaterThan(0);
+      expect(Number(success.memory_gib_seconds_estimated)).toBeGreaterThan(0);
+
+      const updateBudget = (key: string, value: number) => connection.prepare(
+        "UPDATE system_settings SET setting_value=?,updated_at_utc=? WHERE setting_key=?")
+        .run(String(value), new Date().toISOString(), key);
+      updateBudget("google_cloud_run_monthly_cpu_seconds_limit", Number(success.cpu_seconds_estimated));
+      const cpuBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-cpu-blocked` });
+      expect(cpuBlocked.status).toBe(429);
+      expect(await bodyOf(cpuBlocked)).toMatchObject({ error: "cloud_run_budget_exceeded", originalPreserved: true });
+
+      updateBudget("google_cloud_run_monthly_cpu_seconds_limit", 90000);
+      updateBudget("google_cloud_run_monthly_memory_gib_seconds_limit", Number(success.memory_gib_seconds_estimated));
+      const memoryBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-memory-blocked` });
+      expect(memoryBlocked.status).toBe(429);
+      expect(await bodyOf(memoryBlocked)).toMatchObject({ error: "cloud_run_budget_exceeded", originalPreserved: true });
+
+      updateBudget("google_cloud_run_monthly_memory_gib_seconds_limit", 180000);
+      updateBudget("google_cloud_run_monthly_request_limit", 1);
+      const monthlyBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-monthly-blocked` });
+      expect(monthlyBlocked.status).toBe(429);
+
+      updateBudget("google_cloud_run_monthly_request_limit", 10);
+      updateBudget("google_cloud_run_daily_request_limit", 1);
+      const dailyBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-daily-blocked` });
+      expect(dailyBlocked.status).toBe(429);
+      expect(await bodyOf(dailyBlocked)).toMatchObject({ error: "cloud_run_budget_exceeded", originalPreserved: true });
+      expect(modelCalls).toBe(1);
+      const blocked = connection.prepare(`SELECT COUNT(*) count FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN'
+        AND cost_blocked=1 AND reservation_state='BLOCKED' AND error_code='CLOUD_RUN_LIMIT_EXCEEDED'`).get() as { count: number };
+      expect(blocked.count).toBe(4);
+      const input = connection.prepare(`SELECT COUNT(*) count FROM content_inputs WHERE raw_content LIKE '%cloudrun-%'`).get() as { count: number };
+      expect(input.count).toBe(5);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("registers, schedules, lists, cancels and skips a candidate through one endpoint", async () => {

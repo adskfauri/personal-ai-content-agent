@@ -1,5 +1,6 @@
 import { buildPushPayload, type PushSubscription } from "@block65/webcrypto-web-push";
-import { AiProviderError, CloudflareAiProvider, SelfHostedAiProvider, openAiCompatibleEndpoint, runWithAiFallback,
+import { AiProviderError, CloudflareAiProvider, GoogleCloudRunAiProvider, SelfHostedAiProvider, GOOGLE_CLOUD_RUN_MODELS,
+  isGoogleCloudRunModel, normalizeGoogleCloudRunEndpoint, openAiCompatibleEndpoint, runWithAiFallback,
   type AiBinding, type AiProvider, type AiProviderConfig, type AiProviderId } from "./ai-provider";
 import {
   DEFAULT_KST_SLOTS, THREADS_ATTACHMENT_TEXT_LIMIT, THREADS_MAIN_TEXT_LIMIT, THREADS_TEXT_LIMIT,
@@ -15,7 +16,7 @@ import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogi
 interface Env extends AuthEnv {
   DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
   THREADS_ACCESS_TOKEN?: string; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string;
-  SELF_HOSTED_AI_API_KEY?: string;
+  SELF_HOSTED_AI_API_KEY?: string; GOOGLE_SERVICE_ACCOUNT_JSON?: string;
   VAPID_SUBJECT?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string;
   PUBLISH_MODE?: string; AI_MODEL: string; GITHUB_USERNAME?: string; GITHUB_TOKEN?: string; BRAVE_SEARCH_API_KEY?: string;
   AUTH_MODE?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_GOOGLE_EMAIL?: string;
@@ -374,6 +375,8 @@ async function createCommandCandidates(command: CommandRequest, request: Request
       .bind(message, new Date().toISOString(), input.id).run();
     await recordInputEvent(env, input.id, "COMMAND_GENERATION_FAILED", { mode, errorCategory: error instanceof QuotaError ? "quota" : "generation" });
     if (error instanceof QuotaError) return { candidates: [], inputId: input.id, reused: false, response: json({ error: "ai_quota_exceeded", originalPreserved: true }, 429) };
+    if (error instanceof AiProviderError && error.code === "CLOUD_RUN_LIMIT_EXCEEDED") return { candidates: [], inputId: input.id, reused: false,
+      response: json({ error: "cloud_run_budget_exceeded", detail: error.message, originalPreserved: true }, 429) };
     if (error instanceof Error && error.message === "split_count_mismatch") return { candidates: [], inputId: input.id, reused: false,
       response: json({ error: "split_count_mismatch", originalPreserved: true }, 422) };
     if (error instanceof Error && error.message === "split_topics_overlap") return { candidates: [], inputId: input.id, reused: false,
@@ -841,7 +844,7 @@ async function dashboard(env: Env): Promise<Response> {
       githubCollectionEnabled: await booleanSetting(env, "automatic_github_collection", true) },
     today: { published: Number(todayCounts?.published ?? 0), scheduled: Number(todayCounts?.scheduled ?? 0),
       issueCount: Number(todayCounts?.issues ?? 0) + Number(sourceIssues?.count ?? 0), weekly },
-    aiUsage: { ...aiUsage, dailyLimit: limits.daily, batchLimit: limits.batch },
+    aiUsage: { ...aiUsage, dailyLimit: limits.daily, batchLimit: limits.batch, googleCloudRun: await cloudRunBudgetStatus(env) },
     emptyReason: Number(counts.pending ?? 0) > 0 ? null : Number(inbox?.pending ?? 0) === 0 ? "NO_NEW_MATERIAL" : "INBOX_WAITING_FOR_SELECTION" });
 }
 
@@ -1098,11 +1101,16 @@ async function sourceStatuses(env: Env): Promise<Response> { return json((await 
 async function getSettings(env: Env): Promise<Response> {
   const rows = await env.DB.prepare("SELECT setting_key,setting_value FROM system_settings").all<{ setting_key: string; setting_value: string }>();
   const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value]));
+  const cloudRunBudget = await cloudRunBudgetStatus(env);
   return json({ ...values, effective_threads_limit: THREADS_TEXT_LIMIT,
     aiProvider: validProvider(values.ai_provider) ? values.ai_provider : "CLOUDFLARE_WORKERS_AI",
     aiModel: values.ai_model || env.AI_MODEL,
     selfHostedEndpoint: values.self_hosted_endpoint || "",
     selfHostedApiKeyConfigured: Boolean(env.SELF_HOSTED_AI_API_KEY),
+    googleCloudRunGemmaEndpoint: values.google_cloud_run_gemma_endpoint || "",
+    googleCloudRunQwenEndpoint: values.google_cloud_run_qwen_endpoint || "",
+    googleServiceAccountConfigured: Boolean(env.GOOGLE_SERVICE_ACCOUNT_JSON),
+    googleCloudRunBudget: cloudRunBudget,
     fallbackEnabled: values.ai_fallback_enabled === "true",
     fallbackProvider: values.ai_fallback_provider || "CLOUDFLARE_WORKERS_AI",
     fallbackModel: values.ai_fallback_model || env.AI_MODEL, emergency_stopped: await isEmergencyStopped(env),
@@ -1148,6 +1156,37 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
     }
     allowed.self_hosted_endpoint = endpoint;
   }
+  for (const [requestKey, settingKey] of [
+    ["googleCloudRunGemmaEndpoint", "google_cloud_run_gemma_endpoint"],
+    ["googleCloudRunQwenEndpoint", "google_cloud_run_qwen_endpoint"],
+  ] as const) {
+    if (body[requestKey] !== undefined) {
+      if (typeof body[requestKey] !== "string") return json({ error: `invalid_${settingKey}` }, 400);
+      const raw = body[requestKey].trim();
+      if (raw) {
+        try { allowed[settingKey] = normalizeGoogleCloudRunEndpoint(raw); }
+        catch { return json({ error: `invalid_${settingKey}` }, 400); }
+      } else allowed[settingKey] = "";
+    }
+  }
+  for (const [requestKey, settingKey, min, max] of [
+    ["googleCloudRunDailyRequestLimit", "google_cloud_run_daily_request_limit", 0, 100],
+    ["googleCloudRunMonthlyRequestLimit", "google_cloud_run_monthly_request_limit", 0, 1000],
+    ["googleCloudRunMonthlyCpuSecondsLimit", "google_cloud_run_monthly_cpu_seconds_limit", 0, 180000],
+    ["googleCloudRunMonthlyMemoryGibSecondsLimit", "google_cloud_run_monthly_memory_gib_seconds_limit", 0, 360000],
+    ["googleCloudRunMaxRequestSeconds", "google_cloud_run_max_request_seconds", 15, 180],
+    ["googleCloudRunStartupOverheadSeconds", "google_cloud_run_startup_overhead_seconds", 0, 180],
+  ] as const) {
+    if (body[requestKey] !== undefined) {
+      const value = Number(body[requestKey]);
+      if (!Number.isInteger(value) || value < min || value > max) return json({ error: `invalid_${settingKey}` }, 400);
+      allowed[settingKey] = String(value);
+    }
+  }
+  if (body.googleCloudRunLimitFallbackEnabled !== undefined) {
+    if (typeof body.googleCloudRunLimitFallbackEnabled !== "boolean") return json({ error: "invalid_google_cloud_run_limit_fallback" }, 400);
+    allowed.google_cloud_run_limit_fallback_enabled = String(body.googleCloudRunLimitFallbackEnabled);
+  }
   if (body.fallbackEnabled !== undefined) {
     if (typeof body.fallbackEnabled !== "boolean") return json({ error: "invalid_ai_fallback_enabled" }, 400);
     allowed.ai_fallback_enabled = String(body.fallbackEnabled);
@@ -1159,6 +1198,13 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
   const selectedProvider = allowed.ai_provider || await settingValue(env, "ai_provider", "CLOUDFLARE_WORKERS_AI");
   const selectedEndpoint = allowed.self_hosted_endpoint ?? await settingValue(env, "self_hosted_endpoint", "");
   if (selectedProvider === "SELF_HOSTED" && !selectedEndpoint) return json({ error: "self_hosted_endpoint_required" }, 400);
+  const selectedModel = allowed.ai_model || await settingValue(env, "ai_model", env.AI_MODEL);
+  if (selectedProvider === "GOOGLE_CLOUD_RUN") {
+    if (!isGoogleCloudRunModel(selectedModel)) return json({ error: "invalid_google_cloud_run_model" }, 400);
+    const modelEndpointKey = selectedModel === GOOGLE_CLOUD_RUN_MODELS.gemma ? "google_cloud_run_gemma_endpoint" : "google_cloud_run_qwen_endpoint";
+    const cloudRunEndpoint = allowed[modelEndpointKey] ?? await settingValue(env, modelEndpointKey, "");
+    if (!cloudRunEndpoint) return json({ error: "google_cloud_run_endpoint_required" }, 400);
+  }
   for (const [requestKey, settingKey] of [
     ["autoModeEnabled", "auto_mode_enabled"], ["gapFillerEnabled", "gap_filler_enabled"],
     ["automaticGithubCollection", "automatic_github_collection"], ["webSearchEnabled", "web_search_enabled"],
@@ -1186,18 +1232,24 @@ async function testAiConnection(request: Request, env: Env): Promise<Response> {
   const stored = await loadAiConfig(env);
   const provider = body?.provider ?? stored.primary.provider;
   if (!validProvider(provider)) return json({ error: "invalid_ai_provider" }, 400);
-  const model = body?.model === undefined ? (provider === stored.primary.provider ? stored.primary.model : env.AI_MODEL) : validateModelName(body.model);
+  const model = body?.model === undefined ? (provider === stored.primary.provider ? stored.primary.model : env.AI_MODEL)
+    : provider === "GOOGLE_CLOUD_RUN" ? (isGoogleCloudRunModel(body.model) ? body.model : null) : validateModelName(body.model);
   if (!model) return json({ error: "invalid_ai_model" }, 400);
-  const endpoint = provider === "SELF_HOSTED" ? (body?.endpoint?.trim() || stored.primary.endpoint || "") : undefined;
+  const endpoint = provider === "SELF_HOSTED" ? (body?.endpoint?.trim() || stored.primary.endpoint || "")
+    : provider === "GOOGLE_CLOUD_RUN" ? (body?.endpoint?.trim() || await googleCloudRunEndpoint(env, model)) : undefined;
   let config: AiProviderConfig = { provider, model, ...(endpoint ? { endpoint } : {}) };
   if (provider === "SELF_HOSTED") {
     try { openAiCompatibleEndpoint(endpoint || ""); } catch { return json({ error: "self_hosted_endpoint_required" }, 400); }
+  }
+  if (provider === "GOOGLE_CLOUD_RUN") {
+    try { normalizeGoogleCloudRunEndpoint(endpoint || ""); }
+    catch { return json({ error: "google_cloud_run_endpoint_required" }, 400); }
   }
   const correlationId = crypto.randomUUID();
   try {
     await executeAiAttempt(env, config, "CONNECTION_TEST", "Reply with only: OK", { promptKey: "CONNECTION_TEST" },
       (selected) => selected.testConnection(config.model), correlationId);
-    return json({ ok: true, provider, model, endpoint: provider === "SELF_HOSTED" ? endpoint : undefined });
+    return json({ ok: true, provider, model, endpoint: provider === "SELF_HOSTED" || provider === "GOOGLE_CLOUD_RUN" ? endpoint : undefined });
   } catch (error) {
     return json({ ok: false, provider, model, error: safeError(error) }, error instanceof AiProviderError && error.status && error.status < 500 ? 400 : 502);
   }
@@ -2000,51 +2052,200 @@ async function aiUsageToday(env: Env): Promise<{ total: number; success: number;
     byProvider: Object.fromEntries(providers.results.map((item) => [item.provider, { total: Number(item.total ?? 0), success: Number(item.success ?? 0), failed: Number(item.failed ?? 0) }])) };
 }
 
+interface CloudRunBudgetLimits {
+  dailyRequests: number; monthlyRequests: number; monthlyCpuSeconds: number; monthlyMemoryGibSeconds: number;
+  maxRequestSeconds: number; startupOverheadSeconds: number; cpuCount: number; memoryGib: number; fallbackEnabled: boolean;
+}
+
+const CLOUD_RUN_DEFAULTS: CloudRunBudgetLimits = {
+  dailyRequests: 3, monthlyRequests: 100, monthlyCpuSeconds: 90_000, monthlyMemoryGibSeconds: 180_000,
+  maxRequestSeconds: 150, startupOverheadSeconds: 60, cpuCount: 2, memoryGib: 8, fallbackEnabled: false,
+};
+
+async function cloudRunBudgetLimits(env: Env): Promise<CloudRunBudgetLimits> {
+  const rows = await env.DB.prepare(`SELECT setting_key,setting_value FROM system_settings WHERE setting_key LIKE 'google_cloud_run_%'`).all<{ setting_key: string; setting_value: string }>();
+  const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value]));
+  const int = (key: string, fallback: number, min: number, max: number) => {
+    const parsed = Number(values[`google_cloud_run_${key}`]);
+    return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
+  };
+  return {
+    dailyRequests: int("daily_request_limit", CLOUD_RUN_DEFAULTS.dailyRequests, 0, 100),
+    monthlyRequests: int("monthly_request_limit", CLOUD_RUN_DEFAULTS.monthlyRequests, 0, 1000),
+    monthlyCpuSeconds: int("monthly_cpu_seconds_limit", CLOUD_RUN_DEFAULTS.monthlyCpuSeconds, 0, 180_000),
+    monthlyMemoryGibSeconds: int("monthly_memory_gib_seconds_limit", CLOUD_RUN_DEFAULTS.monthlyMemoryGibSeconds, 0, 360_000),
+    maxRequestSeconds: int("max_request_seconds", CLOUD_RUN_DEFAULTS.maxRequestSeconds, 15, 180),
+    startupOverheadSeconds: int("startup_overhead_seconds", CLOUD_RUN_DEFAULTS.startupOverheadSeconds, 0, 180),
+    cpuCount: int("cpu_count", CLOUD_RUN_DEFAULTS.cpuCount, 1, 8),
+    memoryGib: int("memory_gib", CLOUD_RUN_DEFAULTS.memoryGib, 1, 32),
+    fallbackEnabled: values.google_cloud_run_limit_fallback_enabled === "true",
+  };
+}
+
+async function cloudRunBudgetStatus(env: Env): Promise<Record<string, unknown>> {
+  const limits = await cloudRunBudgetLimits(env);
+  const month = new Date().toISOString().slice(0, 7);
+  const today = kstDate(new Date());
+  const row = await env.DB.prepare(`SELECT
+    SUM(CASE WHEN usage_date=? AND cost_blocked=0 THEN 1 ELSE 0 END) today_requests,
+    SUM(CASE WHEN usage_month=? AND cost_blocked=0 THEN 1 ELSE 0 END) month_requests,
+    SUM(CASE WHEN usage_month=? THEN CASE WHEN reservation_state='RESERVED' THEN reserved_cpu_seconds ELSE cpu_seconds_estimated END ELSE 0 END) cpu_seconds,
+    SUM(CASE WHEN usage_month=? THEN CASE WHEN reservation_state='RESERVED' THEN reserved_memory_gib_seconds ELSE memory_gib_seconds_estimated END ELSE 0 END) memory_gib_seconds,
+    SUM(CASE WHEN usage_month=? AND cost_blocked=1 THEN 1 ELSE 0 END) blocked
+    FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN'`).bind(today, month, month, month, month)
+    .first<{ today_requests: number; month_requests: number; cpu_seconds: number; memory_gib_seconds: number; blocked: number }>();
+  const todayRequests = Number(row?.today_requests ?? 0);
+  const monthRequests = Number(row?.month_requests ?? 0);
+  const cpuSeconds = Number(row?.cpu_seconds ?? 0);
+  const memoryGibSeconds = Number(row?.memory_gib_seconds ?? 0);
+  const blocked = Number(row?.blocked ?? 0);
+  const withinLimits = todayRequests < limits.dailyRequests && monthRequests < limits.monthlyRequests
+    && cpuSeconds + limits.cpuCount * (limits.maxRequestSeconds + limits.startupOverheadSeconds) <= limits.monthlyCpuSeconds
+    && memoryGibSeconds + limits.memoryGib * (limits.maxRequestSeconds + limits.startupOverheadSeconds) <= limits.monthlyMemoryGibSeconds;
+  return {
+    dateKst: today, month, todayRequests, dailyRequestLimit: limits.dailyRequests,
+    monthRequests, monthlyRequestLimit: limits.monthlyRequests, cpuSecondsEstimated: cpuSeconds,
+    monthlyCpuSecondsLimit: limits.monthlyCpuSeconds, memoryGibSecondsEstimated: memoryGibSeconds,
+    monthlyMemoryGibSecondsLimit: limits.monthlyMemoryGibSeconds, blockedRequests: blocked,
+    maxRequestSeconds: limits.maxRequestSeconds, startupOverheadSeconds: limits.startupOverheadSeconds,
+    cpuCount: limits.cpuCount, memoryGib: limits.memoryGib, canRun: withinLimits,
+    serviceAccountConfigured: Boolean(env.GOOGLE_SERVICE_ACCOUNT_JSON),
+    message: withinLimits ? null : "이번 달 무료 사용량 안전 한도에 도달하여 Cloud Run AI 생성을 중단했습니다.",
+  };
+}
+
 interface AiCallContext { sourceId?: string | null; inboxId?: string | null; candidateId?: string | null; promptKey?: string | null; promptVersion?: number | null; }
-interface LoadedAiConfig { primary: AiProviderConfig; fallback: AiProviderConfig | null; }
+interface LoadedAiConfig {
+  primary: AiProviderConfig; fallback: AiProviderConfig | null;
+  fallbackOnProviderError: boolean; fallbackOnCloudRunLimit: boolean;
+}
 
 async function loadAiConfig(env: Env): Promise<LoadedAiConfig> {
   const rows = await env.DB.prepare(`SELECT setting_key,setting_value FROM system_settings WHERE setting_key IN
-    ('ai_provider','ai_model','self_hosted_endpoint','ai_fallback_enabled','ai_fallback_provider','ai_fallback_model')`).all<{ setting_key: string; setting_value: string }>();
+    ('ai_provider','ai_model','self_hosted_endpoint','google_cloud_run_gemma_endpoint','google_cloud_run_qwen_endpoint','ai_fallback_enabled','ai_fallback_provider','ai_fallback_model','google_cloud_run_limit_fallback_enabled')`).all<{ setting_key: string; setting_value: string }>();
   const values = Object.fromEntries(rows.results.map((row) => [row.setting_key, row.setting_value]));
   const provider: AiProviderId = validProvider(values.ai_provider) ? values.ai_provider : "CLOUDFLARE_WORKERS_AI";
-  const model = values.ai_model || env.AI_MODEL;
-  const endpoint = values.self_hosted_endpoint || undefined;
+  const model = provider === "GOOGLE_CLOUD_RUN" && !isGoogleCloudRunModel(values.ai_model) ? "" : values.ai_model || env.AI_MODEL;
+  const endpoint = provider === "SELF_HOSTED" ? values.self_hosted_endpoint || undefined
+    : provider === "GOOGLE_CLOUD_RUN" ? (model === GOOGLE_CLOUD_RUN_MODELS.gemma ? values.google_cloud_run_gemma_endpoint : model === GOOGLE_CLOUD_RUN_MODELS.qwen ? values.google_cloud_run_qwen_endpoint : undefined) : undefined;
   const primary: AiProviderConfig = { provider, model, ...(endpoint ? { endpoint } : {}) };
   const fallbackProvider = values.ai_fallback_provider || "CLOUDFLARE_WORKERS_AI";
   const fallbackModel = values.ai_fallback_model || env.AI_MODEL;
-  const fallback: AiProviderConfig | null = values.ai_fallback_enabled === "true"
+  const fallbackOnProviderError = values.ai_fallback_enabled === "true";
+  const fallbackOnCloudRunLimit = values.google_cloud_run_limit_fallback_enabled === "true";
+  const fallback: AiProviderConfig | null = (fallbackOnProviderError || (provider === "GOOGLE_CLOUD_RUN" && fallbackOnCloudRunLimit))
     && fallbackProvider === "CLOUDFLARE_WORKERS_AI" && provider !== "CLOUDFLARE_WORKERS_AI"
     ? { provider: "CLOUDFLARE_WORKERS_AI", model: fallbackModel } : null;
-  return { primary, fallback };
+  return { primary, fallback, fallbackOnProviderError, fallbackOnCloudRunLimit };
 }
 
 function createAiProvider(config: AiProviderConfig, env: Env): AiProvider {
   if (config.provider === "CLOUDFLARE_WORKERS_AI") return new CloudflareAiProvider(env.AI);
+  if (config.provider === "GOOGLE_CLOUD_RUN") {
+    if (!config.endpoint) throw new AiProviderError("Google Cloud Run model endpoint is not configured", "GOOGLE_CLOUD_RUN", null, false);
+    try { return new GoogleCloudRunAiProvider(config.endpoint, env.GOOGLE_SERVICE_ACCOUNT_JSON, 210_000); }
+    catch (error) { throw new AiProviderError(safeError(error), "GOOGLE_CLOUD_RUN", null, false); }
+  }
   if (!config.endpoint) throw new AiProviderError("Self-hosted AI endpoint is not configured", "SELF_HOSTED", null, false);
   try { return new SelfHostedAiProvider(config.endpoint, env.SELF_HOSTED_AI_API_KEY); }
   catch (error) { throw new AiProviderError(safeError(error), "SELF_HOSTED", null, false); }
 }
 
 async function executeAiAttempt<T>(env: Env, config: AiProviderConfig, action: string, prompt: string,
-  context: AiCallContext, operation: (provider: AiProvider) => Promise<T>, correlationId = crypto.randomUUID(), maxTokens = 360): Promise<T> {
+  context: AiCallContext, operation: (provider: AiProvider) => Promise<T>, correlationId = crypto.randomUUID(), maxTokens = 360,
+  requestedProvider: AiProviderId = config.provider): Promise<T> {
   await assertAiQuota(env);
   const id = crypto.randomUUID(); const now = new Date().toISOString();
-  await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,
-      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?)`).bind(id, kstDate(new Date()), config.model, action, now, now, action,
+  const cloudRunReservation = config.provider === "GOOGLE_CLOUD_RUN"
+    ? await reserveCloudRunUsage(env, { id, now, config, action, context, correlationId, requestedProvider })
+    : null;
+  if (config.provider !== "GOOGLE_CLOUD_RUN") {
+    await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,
+      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id,usage_month,requested_provider,started_at_utc,reservation_state)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?,?,?,'RECORDED')`).bind(id, kstDate(new Date()), config.model, action, now, now, action,
       context.sourceId ?? null, context.inboxId ?? null, context.inboxId ?? null, context.candidateId ?? null,
-      context.promptKey ?? null, context.promptVersion ?? null, config.provider, correlationId).run();
+      context.promptKey ?? null, context.promptVersion ?? null, config.provider, correlationId, new Date().toISOString().slice(0, 7), requestedProvider, now).run();
+  }
+  const started = Date.now();
   try {
     const provider = createAiProvider(config, env);
     const result = await operation(provider);
-    await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL WHERE id=?").bind(id).run();
+    const completed = new Date().toISOString();
+    if (cloudRunReservation) await finishCloudRunUsage(env, id, started, completed, true, null);
+    else await env.DB.prepare("UPDATE ai_usage SET success=1,error=NULL,completed_at_utc=?,duration_ms=? WHERE id=?").bind(completed, Date.now() - started, id).run();
     return result;
   } catch (error) {
     const message = safeError(error);
-    await env.DB.prepare("UPDATE ai_usage SET success=0,error=? WHERE id=?").bind(message, id).run();
+    const completed = new Date().toISOString();
+    if (cloudRunReservation) await finishCloudRunUsage(env, id, started, completed, false, message);
+    else await env.DB.prepare("UPDATE ai_usage SET success=0,error=?,completed_at_utc=?,duration_ms=? WHERE id=?").bind(message, completed, Date.now() - started, id).run();
     throw error;
   }
+}
+
+async function reserveCloudRunUsage(env: Env, input: { id: string; now: string; config: AiProviderConfig; action: string;
+  context: AiCallContext; correlationId: string; requestedProvider: AiProviderId }): Promise<true> {
+  const limits = await cloudRunBudgetLimits(env);
+  const duration = limits.maxRequestSeconds + limits.startupOverheadSeconds;
+  const cpuReserve = limits.cpuCount * duration;
+  const memoryReserve = limits.memoryGib * duration;
+  const date = kstDate(new Date()); const month = new Date().toISOString().slice(0, 7);
+  const result = await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,
+      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id,usage_month,requested_provider,
+      fallback_used,started_at_utc,reservation_state,reserved_cpu_seconds,reserved_memory_gib_seconds,cost_blocked)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?,?,0,?,'RESERVED',?,?,0
+    WHERE (SELECT COUNT(*) FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN' AND usage_date=? AND cost_blocked=0) < ?
+      AND (SELECT COUNT(*) FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN' AND usage_month=? AND cost_blocked=0) < ?
+      AND COALESCE((SELECT SUM(CASE WHEN reservation_state='RESERVED' THEN reserved_cpu_seconds ELSE cpu_seconds_estimated END)
+        FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN' AND usage_month=? AND cost_blocked=0),0) + ? <= ?
+      AND COALESCE((SELECT SUM(CASE WHEN reservation_state='RESERVED' THEN reserved_memory_gib_seconds ELSE memory_gib_seconds_estimated END)
+        FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN' AND usage_month=? AND cost_blocked=0),0) + ? <= ?`)
+    .bind(input.id, date, input.config.model, input.action, input.now, input.now, input.action,
+      input.context.sourceId ?? null, input.context.inboxId ?? null, input.context.inboxId ?? null, input.context.candidateId ?? null,
+      input.context.promptKey ?? null, input.context.promptVersion ?? null, input.config.provider, input.correlationId, month,
+      input.requestedProvider, input.now, cpuReserve, memoryReserve,
+      date, limits.dailyRequests, month, limits.monthlyRequests, month, cpuReserve, limits.monthlyCpuSeconds,
+      month, memoryReserve, limits.monthlyMemoryGibSeconds).run();
+  if (result.meta.changes !== 1) {
+    await env.DB.prepare(`INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,requested_at_utc,action,source_id,inbox_id,
+      content_input_id,candidate_id,prompt_key,prompt_version,provider,success,error,correlation_id,usage_month,requested_provider,
+      fallback_used,started_at_utc,completed_at_utc,reservation_state,cost_blocked,error_code)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,0,?,?,'BLOCKED',1,'CLOUD_RUN_LIMIT_EXCEEDED')`)
+      .bind(input.id, date, input.config.model, input.action, input.now, input.now, input.action,
+        input.context.sourceId ?? null, input.context.inboxId ?? null, input.context.inboxId ?? null, input.context.candidateId ?? null,
+        input.context.promptKey ?? null, input.context.promptVersion ?? null, input.config.provider,
+        "이번 달 무료 사용량 안전 한도에 도달하여 Cloud Run AI 생성을 중단했습니다.", input.correlationId, month,
+        input.requestedProvider, input.now, new Date().toISOString()).run();
+    throw new AiProviderError("이번 달 무료 사용량 안전 한도에 도달하여 Cloud Run AI 생성을 중단했습니다.",
+      "GOOGLE_CLOUD_RUN", 429, limits.fallbackEnabled, "CLOUD_RUN_LIMIT_EXCEEDED");
+  }
+  return true;
+}
+
+async function finishCloudRunUsage(env: Env, id: string, startedMs: number, completed: string, success: boolean, error: string | null): Promise<void> {
+  const limits = await cloudRunBudgetLimits(env);
+  const durationMs = Math.max(0, Date.now() - startedMs);
+  const chargedSecondsEstimate = Math.max(limits.startupOverheadSeconds, Math.ceil(durationMs / 1000));
+  await env.DB.prepare(`UPDATE ai_usage SET success=?,error=?,completed_at_utc=?,duration_ms=?,
+    cpu_seconds_estimated=?,memory_gib_seconds_estimated=?,reserved_cpu_seconds=0,reserved_memory_gib_seconds=0,
+    reservation_state='RECORDED',error_code=? WHERE id=?`)
+    .bind(success ? 1 : 0, error, completed, durationMs, chargedSecondsEstimate * limits.cpuCount,
+      chargedSecondsEstimate * limits.memoryGib, success ? null : classifyCloudRunUsageError(error), id).run();
+}
+
+function classifyCloudRunUsageError(error: string | null): string | null {
+  if (!error) return null;
+  if (/HTTP 401|HTTP 403/.test(error)) return "AUTH";
+  if (/HTTP 429/.test(error)) return "RATE_LIMIT";
+  if (/timed out/i.test(error)) return "TIMEOUT";
+  if (/connection failed/i.test(error)) return "CONNECTION";
+  if (/HTTP 5\d\d/.test(error)) return "SERVER";
+  return "REQUEST";
+}
+
+async function googleCloudRunEndpoint(env: Env, model: string): Promise<string> {
+  if (!isGoogleCloudRunModel(model)) return "";
+  return settingValue(env, model === GOOGLE_CLOUD_RUN_MODELS.gemma ? "google_cloud_run_gemma_endpoint" : "google_cloud_run_qwen_endpoint", "");
 }
 
 async function callAi(
@@ -2055,11 +2256,22 @@ async function callAi(
   maxTokens: number,
 ): Promise<string> {
   const config = await loadAiConfig(env); const correlationId = crypto.randomUUID();
-  const result = await runWithAiFallback(config.primary, config.fallback,
-    (providerConfig, operation) => executeAiAttempt(env, providerConfig, action, prompt, context, operation, correlationId, maxTokens),
-    (provider) => provider.generate({ model: provider.id === config.primary.provider ? config.primary.model : config.fallback?.model || env.AI_MODEL,
-      prompt, maxTokens, temperature: .45 }));
-  return result.value;
+  try {
+    const result = await runWithAiFallback(config.primary, config.fallback,
+      (providerConfig, operation) => executeAiAttempt(env, providerConfig, action, prompt, context, operation, correlationId, maxTokens, config.primary.provider),
+      (provider) => provider.generate({ model: provider.id === config.primary.provider ? config.primary.model : config.fallback?.model || env.AI_MODEL,
+        prompt, maxTokens, temperature: .45 }),
+      (error) => error instanceof AiProviderError && error.retryable
+        && (config.fallbackOnProviderError || (config.fallbackOnCloudRunLimit
+          && error.provider === "GOOGLE_CLOUD_RUN" && error.code === "CLOUD_RUN_LIMIT_EXCEEDED")));
+    if (result.fallbackUsed) await env.DB.prepare("UPDATE ai_usage SET fallback_used=1 WHERE correlation_id=?").bind(correlationId).run();
+    return result.value;
+  } catch (error) {
+    const attempts = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE correlation_id=? AND provider<>requested_provider")
+      .bind(correlationId).first<{ count: number }>();
+    if (Number(attempts?.count ?? 0) > 0) await env.DB.prepare("UPDATE ai_usage SET fallback_used=1 WHERE correlation_id=?").bind(correlationId).run();
+    throw error;
+  }
 }
 
 async function loadPrompt(env: Env, key: string): Promise<{ key: string; version: number; content: string }> {
@@ -2085,7 +2297,7 @@ function topicRelatedness(values: string[]): number { const sets = values.map((v
   return union.size ? [...union].filter((token) => sets.filter((set) => set.has(token)).length >= 2).length / union.size : 0; }
 function inferTitle(content: string): string { return content.split(/\r?\n|[.!?。]/).map((item) => item.trim()).find(Boolean)?.slice(0, 80) || "새 콘텐츠"; }
 function cleanLabel(value: string, fallback: string): string { return sanitize(value).sanitizedContent.replace(/[^a-zA-Z0-9가-힣 _.-]/g, "").trim().slice(0, 60) || fallback; }
-function validProvider(value: unknown): value is AiProviderId { return value === "CLOUDFLARE_WORKERS_AI" || value === "SELF_HOSTED"; }
+function validProvider(value: unknown): value is AiProviderId { return value === "CLOUDFLARE_WORKERS_AI" || value === "SELF_HOSTED" || value === "GOOGLE_CLOUD_RUN"; }
 function validateModelName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const model = value.trim();
