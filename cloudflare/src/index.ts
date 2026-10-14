@@ -12,6 +12,7 @@ import {
 } from "./core";
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
+import { routeGrowthStudio } from "./growth-studio";
 
 interface Env extends AuthEnv {
   DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
@@ -107,6 +108,16 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 async function handleApi(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response> {
+  const growthResponse = await routeGrowthStudio(request, env, url, {
+    generateAi: (action, prompt, aiContext, maxTokens) => callAi(env, action, prompt, aiContext, maxTokens),
+    sanitizeContent: async (value) => sanitize(value, await blockedTerms(env)),
+    classifyAiError: (error) => error instanceof QuotaError
+      ? { status: 429, body: { error: "daily_ai_limit_exceeded", originalPreserved: true } }
+      : error instanceof AiProviderError
+        ? { status: error.status === 429 ? 429 : 502, body: { error: "ai_provider_failed", provider: error.provider, retryable: error.retryable, ...(error.code ? { code: error.code } : {}) } }
+        : { status: 502, body: { error: "ai_generation_failed", retryable: false, originalPreserved: true } },
+  });
+  if (growthResponse) return growthResponse;
   if (url.pathname === "/api/activities" && request.method === "POST") return addActivity(request, env);
   if (url.pathname === "/api/sources/report" && request.method === "POST") return reportSourceStatus(request, env);
   if (url.pathname === "/api/dashboard" && request.method === "GET") return dashboard(env);

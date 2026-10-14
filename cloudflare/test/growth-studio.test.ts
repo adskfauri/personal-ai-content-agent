@@ -1,0 +1,238 @@
+import { describe, expect, it, vi } from "vitest";
+import { sanitize } from "../src/core";
+import { routeGrowthStudio, type GrowthDependencies, type GrowthEnv } from "../src/growth-studio";
+
+type Row = Record<string, unknown>;
+
+class Statement {
+  private values: unknown[] = [];
+  constructor(private readonly db: Database, private readonly sql: string) {}
+  bind(...values: unknown[]): this { this.values = values; return this; }
+  async first<T>(): Promise<T | null> { return this.db.first(this.sql, this.values) as T | null; }
+  async all<T>(): Promise<D1Result<T>> { return { results: this.db.all(this.sql, this.values) as T[], success: true, meta: {} } as D1Result<T>; }
+  async run<T>(): Promise<D1Result<T>> { return this.db.run(this.sql, this.values) as D1Result<T>; }
+}
+
+class Database {
+  settings = new Map<string, string>();
+  drafts = new Map<string, Row>();
+  recommendations: Row[] = [];
+  cache = new Map<string, string>();
+  writes: string[] = [];
+  prepare(sql: string): Statement { return new Statement(this, sql); }
+  async batch(statements: Statement[]): Promise<D1Result[]> { const results: D1Result[] = []; for (const statement of statements) results.push(await statement.run()); return results; }
+  first(sql: string, values: unknown[]): Row | null {
+    if (sql.includes("FROM growth_ai_cache")) { const value = this.cache.get(String(values[0])); return value ? { response_json: value } : null; }
+    if (sql.includes("FROM growth_drafts WHERE id=?")) return this.drafts.get(String(values[0])) ?? null;
+    if (sql.includes("FROM growth_keywords WHERE id=? AND enabled=1")) return { id: values[0], keyword: "AI" };
+    if (sql.includes("COALESCE(MAX(version)")) return { version: 0 };
+    if (sql.includes("COUNT(*) total") && sql.includes("growth_drafts")) return { total: this.drafts.size, drafts: this.drafts.size, promoted: 0 };
+    if (sql.includes("COUNT(*) count") && sql.includes("growth_trend_items")) return { count: 0 };
+    if (sql.includes("FROM growth_series WHERE id=?")) return { id: values[0], title: "작은 자동화", description: "실무 AI 기록" };
+    return null;
+  }
+  all(sql: string, values: unknown[]): Row[] {
+    if (sql.includes("FROM growth_settings")) return [...this.settings].map(([setting_key, setting_value]) => ({ setting_key, setting_value }));
+    if (sql.includes("FROM growth_recommendations")) return this.recommendations.filter((item) => item.source_hash === values[0]).slice(0, 3);
+    if (sql.includes("FROM growth_drafts")) return [...this.drafts.values()];
+    if (sql.includes("FROM content_inputs")) return [];
+    return [];
+  }
+  run(sql: string, values: unknown[]): D1Result {
+    this.writes.push(sql);
+    if (sql.includes("INSERT INTO growth_settings")) this.settings.set(String(values[0]), String(values[1]));
+    if (sql.includes("INSERT OR IGNORE INTO growth_ai_cache")) {
+      if (this.cache.has(String(values[0]))) return { success: true, meta: { changes: 0 } } as D1Result;
+      this.cache.set(String(values[0]), String(values[2]));
+      return { success: true, meta: { changes: 1 } } as D1Result;
+    }
+    if (sql.includes("UPDATE growth_ai_cache SET response_json")) this.cache.set(String(values[3]), String(values[0]));
+    if (sql.includes("DELETE FROM growth_ai_cache WHERE cache_key=?")) this.cache.delete(String(values[0]));
+    if (sql.includes("INSERT INTO growth_recommendations")) this.recommendations.push({ id: values[0], source_hash: values[1], source_title: values[2],
+      source_text: values[3], audience: values[4], angle: values[5], hook: values[6], content: values[7], rationale: values[8], post_type: values[9], created_at_utc: values[10] });
+    if (sql.includes("INSERT INTO growth_drafts")) {
+      const engagement = sql.includes("VALUES(?,?,?,'탐색 초안'");
+      const [id, kind, title, topic, content, original_content, source_text, source_permalink, source_candidate_id, created_at_utc, updated_at_utc] = engagement
+        ? [values[0], values[1], values[2], "탐색 초안", values[3], values[4], values[5], values[6], null, values[7], values[8]]
+        : values;
+      this.drafts.set(String(id), { id, kind, title, topic,
+        content, original_content, source_text, source_permalink, source_candidate_id, status: "Draft", review_json: null, content_input_id: null, candidate_id: null,
+        created_at_utc, updated_at_utc });
+    }
+    return { success: true, meta: { changes: 1 } } as D1Result;
+  }
+}
+
+const aiReply = JSON.stringify({ recommendations: [
+  { audience: "개발자", angle: "비용 관리", hook: "AI는 많이 쓰는 것보다 필요한 순간을 고르는 게 중요합니다.", content: "AI는 많이 쓰는 것보다 필요한 순간을 고르는 게 중요합니다. 선택 실행으로 비용과 품질을 함께 챙길 수 있어요.", rationale: "실무 적용 관점", type: "인사이트" },
+  { audience: "AI 입문자", angle: "작은 시작", hook: "처음부터 자동화할 필요는 없어요.", content: "처음부터 자동화할 필요는 없어요. 먼저 입력과 결과를 분리하면 실수를 줄이고, 나중에 자동화 범위를 안전하게 넓힐 수 있습니다.", rationale: "작은 단계의 가치", type: "팁" },
+  { audience: "기술 학습자", angle: "검증", hook: "AI 결과는 저장 전에 검토할 때 더 쓸모 있어집니다.", content: "AI 결과는 저장 전에 검토할 때 더 쓸모 있어집니다. 자동 생성과 자동 실행 사이에 사람의 확인 단계를 두면 운영도 한결 안전해집니다.", rationale: "검토 흐름 설명", type: "경험" },
+] });
+
+function setup(enabled = false) {
+  const db = new Database(); if (enabled) db.settings.set("enabled", "true");
+  const generateAi = vi.fn(async () => aiReply);
+  const deps: GrowthDependencies = { generateAi, sanitizeContent: async (value) => sanitize(value) };
+  return { db, deps, generateAi, env: { DB: db as unknown as D1Database } as GrowthEnv };
+}
+
+async function call(path: string, env: GrowthEnv, deps: GrowthDependencies, method = "GET", body?: unknown): Promise<Response> {
+  const request = new Request(`https://socialai.test/api/growth${path}`, { method,
+    headers: method === "GET" ? {} : { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return (await routeGrowthStudio(request, env, new URL(request.url), deps)) as Response;
+}
+
+describe("Growth Studio safety and usage", () => {
+  it("starts disabled and rejects AI requests without making an AI call", async () => {
+    const { env, deps, generateAi } = setup();
+    const settings = await (await call("/settings", env, deps)).json() as { flags: { enabled: boolean; autoReplyEnabled: boolean } };
+    expect(settings.flags).toMatchObject({ enabled: false, autoReplyEnabled: false });
+    const response = await call("/recommendations", env, deps, "POST", { sourceText: "긴 원문 내용입니다. ".repeat(12) });
+    expect(response.status).toBe(423);
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("makes recommendations only on request, caches by safe source and never creates candidates", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    const body = { title: "AI 운영", topic: "AI 활용", sourceText: "선택한 글만 AI로 처리하면 불필요한 호출을 줄이고, 결과를 검토한 뒤 다음 단계를 결정할 수 있다. ".repeat(2) };
+    const first = await call("/recommendations", env, deps, "POST", body);
+    const result = await first.json() as { items: unknown[]; aiCalls: number; candidateCreated: boolean };
+    expect(first.status).toBe(201);
+    expect(result).toMatchObject({ aiCalls: 1, candidateCreated: false });
+    expect(result.items).toHaveLength(3);
+    expect(generateAi).toHaveBeenCalledTimes(1);
+    expect(db.writes.some((sql) => sql.includes("INSERT INTO candidates"))).toBe(false);
+    const cached = await call("/recommendations", env, deps, "POST", body);
+    expect(await cached.json()).toMatchObject({ aiCalls: 0, cached: true });
+    expect(generateAi).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves manually entered drafts without AI and leaves the publishing pipeline untouched", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    const response = await call("/drafts", env, deps, "POST", { title: "수동 초안", content: "새 모듈에서도 게시 전 검토 단계를 유지합니다." });
+    expect(response.status).toBe(201);
+    expect(generateAi).not.toHaveBeenCalled();
+    expect(db.writes.some((sql) => sql.includes("INSERT INTO candidates"))).toBe(false);
+    expect(db.writes.some((sql) => sql.toLowerCase().includes("threads"))).toBe(false);
+  });
+
+  it("does not auto-enable reply generation and requires both feature and user viewpoint", async () => {
+    const { env, deps, generateAi } = setup(true);
+    const disabled = await call("/engagement-drafts", env, deps, "POST", { kind: "REPLY", sourceText: "원문", sourcePermalink: "https://www.threads.com/@a/post/1", point: "제 관점은 이렇습니다." });
+    expect(disabled.status).toBe(423);
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("does not attempt keyword search without a server token", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    db.settings.set("radar_enabled", "true");
+    const response = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "TOP" });
+    expect(response.status).toBe(424);
+    expect(await response.json()).toMatchObject({ error: "threads_token_not_configured", externalSearchStarted: false });
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("maps missing Threads search permission to a gated response", async () => {
+    const { env, deps, db } = setup(true);
+    db.settings.set("radar_enabled", "true"); env.THREADS_ACCESS_TOKEN = "test-only-token";
+    const fetchMock = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) =>
+      new Response(JSON.stringify({ error: { message: "permission required" } }), { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const response = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "RECENT" });
+      expect(response.status).toBe(424);
+      expect(await response.json()).toMatchObject({ error: "threads_keyword_permission_required", externalSearchStarted: true });
+      const requestUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
+      expect(requestUrl.searchParams.get("search_type")).toBe("RECENT");
+      expect(requestUrl.searchParams.get("fields")).toBe("id,username,text,timestamp,permalink");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("can create a reply draft from supplied search material without publishing", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    db.settings.set("engagement_drafts_enabled", "true");
+    generateAi.mockResolvedValueOnce(JSON.stringify({ content: "실제 경험을 나눠주셔서 감사합니다. 저도 작은 단위부터 자동화해보는 접근이 오래 유지하기 좋다고 느꼈습니다.", rationale: "개인 관점 추가" }));
+    const response = await call("/engagement-drafts", env, deps, "POST", {
+      kind: "REPLY", sourceText: "작은 단위부터 AI 자동화를 시작하는 경험을 공유합니다.",
+      sourcePermalink: "https://www.threads.com/@author/post/123", point: "저도 작은 자동화부터 시작하면서 운영 리스크를 줄였던 경험이 있습니다.",
+    });
+    const result = await response.json() as { kind: string; status: string; externalPublish: boolean; content: string };
+    expect(response.status).toBe(201);
+    expect(result).toMatchObject({ kind: "REPLY", status: "Draft", externalPublish: false });
+    expect(result.content).toContain("저도");
+    expect(generateAi).toHaveBeenCalledTimes(1);
+    expect(db.writes.some((sql) => sql.includes("INSERT INTO candidates"))).toBe(false);
+  });
+
+  it("never allows the automatic-reply flag to be enabled", async () => {
+    const { env, deps, generateAi } = setup(true);
+    const response = await call("/settings", env, deps, "PUT", { autoReplyEnabled: true });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: "automatic_replies_not_supported" });
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("overview is read-only and does not call AI", async () => {
+    const { env, deps, generateAi } = setup(true);
+    const response = await call("/overview", env, deps);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ drafts: { total: 0, draft: 0, promoted: 0 }, trendItems: 0 });
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("loads safe source-material options without an AI call", async () => {
+    const { env, deps, generateAi } = setup(true);
+    const response = await call("/sources", env, deps);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ items: [], withheldCount: 0, aiCalled: false });
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("runs analytics strategy only on explicit request and caches the result", async () => {
+    const { env, deps, generateAi } = setup(true);
+    generateAi.mockResolvedValueOnce(JSON.stringify({ summary: "표본이 적어 확정하기 어렵습니다.", observations: ["표본 0건"], nextExperiments: ["짧은 실험을 해보세요."], cautions: ["도달을 보장하지 않습니다."] }));
+    const first = await call("/analytics/strategy", env, deps, "POST", {});
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ aiCalls: 1, reachPrediction: false });
+    expect(generateAi).toHaveBeenCalledTimes(1);
+    const cached = await call("/analytics/strategy", env, deps, "POST", {});
+    expect(await cached.json()).toMatchObject({ aiCalls: 0, cached: true });
+    expect(generateAi).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents concurrent identical prompts from spending a second AI call", async () => {
+    const { env, deps, generateAi } = setup(true);
+    let release!: (value: string) => void;
+    generateAi.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const body = { title: "AI 운영", sourceText: "선택된 재료만 검토하고 사람이 확인 후 다음 단계로 넘기는 운영 흐름이 필요합니다. ".repeat(2) };
+    const firstPromise = call("/recommendations", env, deps, "POST", body);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const second = await call("/recommendations", env, deps, "POST", body);
+    expect(second.status).toBe(409);
+    release(aiReply);
+    const first = await firstPromise;
+    expect(first.status).toBe(201);
+    expect(generateAi).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a safe AI error and preserves submitted source text", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    generateAi.mockRejectedValueOnce(new Error("private endpoint key must not be returned"));
+    const result = await call("/recommendations", env, deps, "POST", { sourceText: "선택한 원재료만 AI 처리하고 후보 등록 전 사람이 결과를 확인하는 흐름을 만들고 싶습니다. ".repeat(2) });
+    expect(result.status).toBe(502);
+    const body = await result.text();
+    expect(body).toContain("ai_generation_failed");
+    expect(body).not.toContain("private endpoint key");
+    expect(db.writes.some((sql) => sql.includes("INSERT INTO candidates"))).toBe(false);
+  });
+
+  it("creates a cached next-episode suggestion only when requested", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    generateAi.mockResolvedValueOnce(JSON.stringify({ title: "작은 자동화부터 검증하기", topic: "AI 활용", angle: "운영 리스크", content: "AI 기능을 한 번에 켜기보다 작은 자동화부터 검증하면 무엇이 바뀌었는지 분명해집니다. 다음 기능을 추가하기 전 로그와 실패 흐름을 먼저 확인해보세요." }));
+    const first = await call("/series/series-1/next-recommendation", env, deps, "POST", {});
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ title: "작은 자동화부터 검증하기", aiCalls: 1, candidateCreated: false });
+    expect(db.writes.some((sql) => sql.includes("INSERT INTO candidates"))).toBe(false);
+    expect(generateAi).toHaveBeenCalledTimes(1);
+  });
+});
