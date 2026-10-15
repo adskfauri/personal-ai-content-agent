@@ -4,7 +4,8 @@ const state = {
   dashboard: null, candidateView: localStorage.getItem('socialai-candidate-filter') || 'pending', candidatePage: 1,
   candidates: [], candidateCounts: {}, selected: new Set(), mergeIds: [], mergePreview: null,
   files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null, promptEditorBaseline: '',
-  growthFlags: null, growthDraftId: null, growthPendingVersion: null, growthRecommendations: [], growthKeywords: [], growthSources: [], growthShowIgnored: false, growthSeries: []
+  growthFlags: null, growthDraftId: null, growthPendingVersion: null, growthRecommendations: [], growthKeywords: [], growthSources: [], growthShowIgnored: false, growthSeries: [],
+  localAiActiveJobId: null
 };
 const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록', growth: 'Growth Studio' };
 const filterLabels = { pending: '확인 필요', all: '전체', approved: '승인됨', scheduled: '예약됨', published: '게시됨', rejected: '거절됨', failed: '실패', trash: '휴지통' };
@@ -44,7 +45,13 @@ async function api(path, options = {}, retry = true) {
     let data = null; try { data = await response.json(); } catch { data = { error: `HTTP ${response.status}` }; }
     const error = new Error(errorLabels[data.error] || data.detail || data.error || `요청 실패 (${response.status})`); error.data = data; throw error;
   }
-  return response.status === 204 ? null : response.json();
+  if (response.status === 204) return null;
+  const data = await response.json();
+  if (response.status === 202 && data?.pending === true && typeof data.jobId === 'string') {
+    await waitForLocalAiCompletion(data.jobId);
+    return api(path, options, retry);
+  }
+  return data;
 }
 
 function setBusy(value, target) {
@@ -362,6 +369,138 @@ async function openSettings() {
     state.prompts = prompts.items; loadPromptEditor();
   } catch {}
   $('#settings-dialog').showModal();
+  loadLocalAiPanel().catch(error => { $('#local-ai-status').textContent = `Local AI 상태를 불러오지 못했습니다: ${error.message}`; });
+}
+async function loadLocalAiPanel() {
+  const data = await api('/api/local-ai/settings');
+  state.localAiSettings = data;
+  $('#local-ai-enabled').checked = data.enabled;
+  $('#local-ai-growth-enabled').checked = data.growthEnabled;
+  $('#local-ai-growth-enabled').disabled = !data.enabled;
+  $('#local-ai-fallback-enabled').checked = data.fallbackEnabled;
+  $('#local-ai-fallback-enabled').disabled = !data.enabled;
+  $('#local-ai-mode').value = data.mode || 'QUALITY';
+  $('#local-ai-queue').textContent = `대기 ${data.queue.pending} · 실행 ${data.queue.running} · 실패 ${data.queue.failed}`;
+  const agent = data.agent;
+  const agentState = !agent?.online ? '오프라인' : agent.runtimeReady ? '온라인 · Ollama 준비됨' : `연결됨 · Ollama 응답 없음${agent.lastError ? ` (${agent.lastError})` : ''}`;
+  $('#local-ai-status').textContent = `${agentState} · Worker Secret ${data.agentKeyConfigured ? '등록됨' : '미등록'}${agent?.lastSeenUtc ? ` · 마지막 신호 ${fmt(agent.lastSeenUtc)}` : ''}`;
+  $('#local-ai-status').className = `notice ${agent?.online && agent.runtimeReady && data.agentKeyConfigured ? 'success' : ''}`;
+  const modelSelect = $('#local-ai-model'); modelSelect.replaceChildren();
+  const selectable = (data.models || []).filter(model => model.generationEnabled);
+  if (!selectable.some(model => model.modelId === data.selectedModelId)) {
+    const missing = selectable.find(model => model.modelId === data.selectedModelId);
+    if (missing) modelSelect.add(new Option(`${missing.displayName} · 미설치`, missing.modelId, true, true));
+  }
+  selectable.filter(model => model.installed).forEach(model => modelSelect.add(new Option(`${model.displayName} · ${model.grade}`, model.modelId)));
+  if (data.selectedModelId) modelSelect.value = data.selectedModelId;
+  if (!modelSelect.options.length) modelSelect.add(new Option('설치된 생성 모델 없음', ''));
+  renderLocalAiModels(data.models || []);
+  await loadLocalAiBenchmarks();
+}
+function renderLocalAiModels(models) {
+  const target = $('#local-ai-model-list'); target.replaceChildren();
+  if (!models.length) target.append(el('p', 'muted', '모델 정보가 없습니다. Agent가 Ollama 목록을 보내면 나타납니다.'));
+  for (const model of models) {
+    const card = el('article', 'local-ai-model-card');
+    const heading = el('div', 'local-ai-model-heading');
+    heading.append(el('strong', '', model.displayName), el('span', 'chip', `${model.grade} · ${model.category}`),
+      el('span', `chip ${model.installed ? 'safe' : ''}`, model.installed ? '설치됨' : '미설치'));
+    card.append(heading, el('p', '', model.description), el('p', 'muted', `추천: ${(model.recommendedTasks || []).join(' · ') || '용도 미분류'}${model.sizeBytes ? ` · ${formatBytes(model.sizeBytes)}` : ''}`));
+    if (model.caution) card.append(el('p', 'muted', `주의: ${model.caution}`));
+    if (model.benchmark?.result_status === 'MEASURED') card.append(el('p', 'success', `실측 ${Number(model.benchmark.tokens_per_second || 0).toFixed(2)} tokens/s · ${Math.round(model.benchmark.total_duration_ms || 0)}ms`));
+    const editor = el('details', 'local-ai-model-editor'); editor.append(el('summary', '', '표시 정보 편집'));
+    const fields = {};
+    for (const [key, label, value, maxLength] of [
+      ['displayName','표시명',model.displayName,80], ['grade','등급',model.grade,32], ['category','분류',model.category,48],
+      ['description','설명',model.description,500], ['caution','주의사항',model.caution,400], ['recommendedTasks','추천 작업 (쉼표 구분)',(model.recommendedTasks || []).join(', '),500],
+    ]) {
+      const field = el('label', '', label); const input = key === 'description' || key === 'caution' ? el('textarea') : el('input');
+      input.value = value || ''; input.maxLength = maxLength; field.append(input); editor.append(field); fields[key] = input;
+    }
+    editor.append(button('모델 표시 정보 저장', async () => {
+      try {
+        await api(`/api/local-ai/models/${encodeURIComponent(model.modelId)}`, { method: 'PUT', body: JSON.stringify({
+          displayName: fields.displayName.value, grade: fields.grade.value, category: fields.category.value,
+          description: fields.description.value, caution: fields.caution.value,
+          recommendedTasks: fields.recommendedTasks.value.split(',').map(value => value.trim()).filter(Boolean),
+        }) });
+        await loadLocalAiPanel(); toast('모델 표시 정보를 저장했습니다.', 'success');
+      } catch (error) { toast(error.message, 'danger'); }
+    }, 'secondary'));
+    card.append(editor); target.append(card);
+  }
+}
+function formatBytes(value) { const bytes = Number(value); if (!Number.isFinite(bytes) || bytes <= 0) return ''; const units = ['B','KB','MB','GB','TB']; let size = bytes; let index = 0; while (size >= 1000 && index < units.length - 1) { size /= 1000; index++; } return `${size.toFixed(1)} ${units[index]}`; }
+async function saveLocalAiSettings() {
+  const buttonElement = $('#local-ai-save'); buttonElement.disabled = true;
+  try {
+    const result = await api('/api/local-ai/settings', { method: 'PUT', body: JSON.stringify({ enabled: $('#local-ai-enabled').checked,
+      growthEnabled: $('#local-ai-growth-enabled').checked, fallbackEnabled: $('#local-ai-fallback-enabled').checked,
+      mode: $('#local-ai-mode').value, selectedModelId: $('#local-ai-model').value }) });
+    state.localAiSettings = result; await loadLocalAiPanel(); toast('Local AI 설정을 저장했습니다. Agent 자동 실행이나 모델 다운로드는 하지 않았습니다.', 'success');
+  } catch (error) { toast(error.message, 'danger'); }
+  finally { buttonElement.disabled = false; }
+}
+async function startLocalAiTest() {
+  const buttonElement = $('#local-ai-run-test'); const target = $('#local-ai-test-result');
+  if (buttonElement.disabled) return;
+  buttonElement.disabled = true; target.hidden = false; target.textContent = 'Local AI 작업을 대기열에 등록합니다…'; target.className = 'notice';
+  try {
+    const data = await api('/api/local-ai/jobs', { method: 'POST', body: JSON.stringify({ action: 'DASHBOARD_TEST', modelId: $('#local-ai-model').value, prompt: $('#local-ai-test-prompt').value.trim(), maxTokens: 250 }) });
+    state.localAiActiveJobId = data.jobId; $('#local-ai-cancel-test').disabled = false;
+    await watchLocalAiJob(data.jobId, target);
+  } catch (error) { target.textContent = error.message; target.className = 'notice danger'; }
+  finally { state.localAiActiveJobId = null; buttonElement.disabled = false; $('#local-ai-cancel-test').disabled = true; loadLocalAiPanel().catch(() => {}); }
+}
+async function watchLocalAiJob(jobId, target) {
+  const deadline = Date.now() + 15 * 60_000;
+  while (state.localAiActiveJobId === jobId && Date.now() < deadline) {
+    const job = await api(`/api/local-ai/jobs/${encodeURIComponent(jobId)}`);
+    target.textContent = job.status === 'RUNNING' ? `실행 중 · ${job.modelId} · 시도 ${job.attempts}/${job.maxAttempts}` : `대기 중 · ${job.modelId}`;
+    if (job.status === 'COMPLETED') { target.textContent = `${job.modelId} 응답\n\n${job.result || ''}`; target.className = 'notice success'; return; }
+    if (['FAILED','CANCELLED','EXPIRED'].includes(job.status)) { target.textContent = `작업 ${job.status} · ${job.errorCode || ''} ${job.errorMessage || ''}`; target.className = 'notice danger'; return; }
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+  if (state.localAiActiveJobId === jobId) { target.textContent = '결과 대기 시간이 지났습니다. Local AI 작업 상태에서 계속 확인할 수 있습니다.'; target.className = 'notice'; }
+}
+async function waitForLocalAiCompletion(jobId) {
+  const deadline = Date.now() + 15 * 60_000;
+  const statusLine = $('#status-line'); const previousStatus = statusLine?.textContent || '';
+  try {
+    while (Date.now() < deadline) {
+      const job = await api(`/api/local-ai/jobs/${encodeURIComponent(jobId)}`);
+      if (statusLine) statusLine.textContent = job.status === 'RUNNING' ? `Local AI 실행 중 · ${job.modelId} · 시도 ${job.attempts}/${job.maxAttempts}` : `Local AI 대기 중 · ${job.modelId}`;
+      if (job.status === 'COMPLETED') return;
+      if (['FAILED','CANCELLED','EXPIRED'].includes(job.status)) throw new Error(`${job.errorCode || 'local_ai_job_failed'} · ${job.errorMessage || job.status}`);
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    throw new Error('Local AI 작업이 아직 대기 중입니다. 잠시 후 다시 시도해주세요.');
+  } finally { if (statusLine) statusLine.textContent = previousStatus; }
+}
+async function cancelLocalAiTest() {
+  const jobId = state.localAiActiveJobId; if (!jobId) return;
+  try { await api(`/api/local-ai/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: '{}' }); state.localAiActiveJobId = null; $('#local-ai-test-result').textContent = '대기 작업을 취소했습니다.'; }
+  catch (error) { toast(error.message, 'danger'); }
+}
+async function startLocalAiBenchmark() {
+  const buttonElement = $('#local-ai-run-benchmark'); const target = $('#local-ai-benchmark-results');
+  if (buttonElement.disabled) return;
+  buttonElement.disabled = true;
+  try {
+    const created = await api('/api/local-ai/benchmarks/run', { method: 'POST', body: JSON.stringify({ scenario: $('#local-ai-benchmark-scenario').value }) });
+    target.replaceChildren(el('p', 'muted', `실측 요청 중 · ${created.modelId} · ${created.title}`));
+    await waitForLocalAiCompletion(created.jobId); await loadLocalAiBenchmarks(); await loadLocalAiPanel();
+  } catch (error) { target.replaceChildren(el('p', 'danger', error.message)); }
+  finally { buttonElement.disabled = false; }
+}
+async function loadLocalAiBenchmarks() {
+  const data = await api('/api/local-ai/benchmarks'); const target = $('#local-ai-benchmark-results'); target.replaceChildren();
+  if (!data.items?.length) return target.append(el('p', 'muted', '실측 벤치마크 결과가 없습니다.'));
+  for (const item of data.items) {
+    const row = el('article', 'compact-item');
+    row.append(el('strong', '', `${item.model_id} · ${item.scenario}`), el('p', '', `실측 ${Number(item.tokens_per_second || 0).toFixed(2)} tokens/s · ${Math.round(item.total_duration_ms || 0)}ms · ${item.cold_start ? 'Cold Start' : 'Warm'}`));
+    target.append(row);
+  }
 }
 function renderAuthPanel() { const auth = state.auth || {}; $('#auth-status').textContent = auth.authenticated ? `${auth.email} 로그인됨` : auth.googleEnabled ? 'Google 로그인이 필요합니다.' : 'Google 인증 미설정 · 로컬/이전 키 모드'; $('#google-login').hidden = !auth.googleEnabled || auth.authenticated; $('#logout-button').hidden = !auth.authenticated; $('#legacy-key-field').hidden = auth.googleEnabled && !auth.localDevelopment; }
 async function saveSettings() {
@@ -686,6 +825,12 @@ $('#candidate-search').addEventListener('input', () => { clearTimeout(loadCandid
 $('#select-all').addEventListener('change', event => { state.candidates.forEach(item => { if (item.status !== 'Published') event.target.checked ? state.selected.add(item.id) : state.selected.delete(item.id); }); renderCandidates(); });
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
 $('#ai-provider').addEventListener('change', refreshAiProviderControls);
+$('#local-ai-refresh').addEventListener('click', () => loadLocalAiPanel().catch(error => toast(error.message, 'danger')));
+$('#local-ai-save').addEventListener('click', saveLocalAiSettings);
+$('#local-ai-enabled').addEventListener('change', () => { const enabled = $('#local-ai-enabled').checked; $('#local-ai-growth-enabled').disabled = !enabled; $('#local-ai-fallback-enabled').disabled = !enabled; if (!enabled) { $('#local-ai-growth-enabled').checked = false; $('#local-ai-fallback-enabled').checked = false; } });
+$('#local-ai-run-test').addEventListener('click', startLocalAiTest);
+$('#local-ai-cancel-test').addEventListener('click', cancelLocalAiTest);
+$('#local-ai-run-benchmark').addEventListener('click', startLocalAiBenchmark);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);

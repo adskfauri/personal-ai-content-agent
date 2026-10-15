@@ -51,6 +51,7 @@ const migrationFiles = [
   "0010_ai_provider_observability.sql",
   "0010_growth_studio.sql",
   "0012_google_cloud_run_ai.sql",
+  "0013_local_ai_agent.sql",
 ];
 
 let connection: SqliteConnection;
@@ -68,6 +69,7 @@ beforeEach(async () => {
   env = {
     DB: new SqliteD1(connection),
     PERSONAL_API_KEY: "test-command-key",
+    LOCAL_AI_AGENT_KEY: "agent-secret-for-test",
     AUTH_MODE: "GOOGLE",
     GOOGLE_CLIENT_ID: "configured",
     GOOGLE_CLIENT_SECRET: "configured",
@@ -366,6 +368,169 @@ describe("shared Command API integration", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("opt-in Local AI Agent queue", () => {
+  it("keeps the feature disabled by default and never returns the Agent Secret", async () => {
+    env.AUTH_MODE = "LEGACY";
+    const response = await apiRequest("/api/local-ai/settings");
+    expect(response.status).toBe(200);
+    const body = await bodyOf(response);
+    expect(body).toMatchObject({ enabled: false, growthEnabled: false, agentKeyConfigured: true, fallbackEnabled: false });
+    expect(JSON.stringify(body)).not.toContain("agent-secret-for-test");
+  });
+
+  it("rejects unauthenticated and browser-origin Agent requests", async () => {
+    const unauthenticated = await worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ agentId: "test-agent-001" }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect(unauthenticated.status).toBe(401);
+    const browser = await worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { origin: "https://attacker.example", "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: "test-agent-001" }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect(browser.status).toBe(403);
+  });
+
+  it("keeps queued work pending and reports degraded status when the Agent cannot reach Ollama", async () => {
+    env.AUTH_MODE = "LEGACY";
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+    const poll = await worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: "offline-agent-001", runtimeReady: false, errorCode: "OLLAMA_UNAVAILABLE",
+        models: [{ modelId: "gemma4:26b", sizeBytes: 1000 }] }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect(await bodyOf(poll)).toMatchObject({ job: null, runtimeReady: false });
+    const queuedResponse = await apiRequest("/api/local-ai/jobs", "POST", { action: "LOCAL_AI_TEST", modelId: "gemma4:26b", prompt: "mock only" });
+    const queued = await bodyOf(queuedResponse);
+    expect(await bodyOf(await apiRequest(`/api/local-ai/jobs/${queued.jobId}`))).toMatchObject({ status: "PENDING" });
+    expect(await bodyOf(await apiRequest("/api/local-ai/settings"))).toMatchObject({
+      agent: { online: true, runtimeReady: false, lastError: "OLLAMA_UNAVAILABLE" },
+    });
+  });
+
+  it("discovers models, leases one job once, stores result and usage, and rejects duplicate completion", async () => {
+    env.AUTH_MODE = "LEGACY";
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+    const agentId = "test-agent-001";
+    const inventory = { agentId, displayName: "Mock Agent", runtimeReady: true, models: [
+      { modelId: "gemma4:26b", sizeBytes: 18_000_000_000, modifiedAtUtc: new Date().toISOString() },
+      { modelId: "nomic-embed-text:latest", sizeBytes: 274_000_000 },
+    ] };
+    const poll = async () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" }, body: JSON.stringify(inventory),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect((await poll()).status).toBe(200);
+    const settings = await bodyOf(await apiRequest("/api/local-ai/settings"));
+    expect(settings.models.find((model: any) => model.modelId === "gemma4:26b")).toMatchObject({ installed: true, grade: "고급" });
+    expect(settings.models.find((model: any) => model.modelId === "nomic-embed-text:latest")).toMatchObject({ generationEnabled: false, installed: true });
+
+    const queuedResponse = await apiRequest("/api/local-ai/jobs", "POST", { jobType: "TEST", action: "LOCAL_AI_TEST",
+      modelId: "gemma4:26b", prompt: "안전한 한국어 테스트 프롬프트", idempotencyKey: "test-job-one" });
+    expect(queuedResponse.status).toBe(202);
+    const queued = await bodyOf(queuedResponse);
+    const claimedResponse = await poll();
+    const claimed = await bodyOf(claimedResponse);
+    expect(claimed.job).toMatchObject({ jobId: queued.jobId, modelId: "gemma4:26b", jobType: "TEST" });
+    expect((await bodyOf(await poll())).job).toBeNull();
+    const competingAgent = await worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: "competing-agent-01", runtimeReady: true, models: [{ modelId: "gemma4:26b", sizeBytes: 1000 }] }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect((await bodyOf(competingAgent)).job).toBeNull();
+
+    const completionRequest = () => worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${queued.jobId}/complete`, {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId, leaseToken: claimed.job.leaseToken, status: "COMPLETED", result: "AI 테스트 응답입니다.",
+        metrics: { loadDurationMs: 50, totalDurationMs: 1000, outputTokens: 20, tokensPerSecond: 20, gpuUsed: false } }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect((await completionRequest()).status).toBe(200);
+    expect((await completionRequest()).status).toBe(409);
+    const stored = await bodyOf(await apiRequest(`/api/local-ai/jobs/${queued.jobId}`));
+    expect(stored).toMatchObject({ status: "COMPLETED", result: "AI 테스트 응답입니다." });
+    const usage = connection.prepare("SELECT provider,model,success,local_ai_job_id FROM ai_usage WHERE local_ai_job_id=?").get(queued.jobId);
+    expect(usage).toMatchObject({ provider: "LOCAL_AI_AGENT", model: "gemma4:26b", success: 1, local_ai_job_id: queued.jobId });
+  });
+
+  it("resumes a Growth Studio request from its completed async job without a second inference", async () => {
+    env.AUTH_MODE = "LEGACY";
+    await apiRequest("/api/growth/settings", "PUT", { enabled: true });
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, growthEnabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+    const inventory = { agentId: "growth-agent-001", displayName: "Mock Agent", runtimeReady: true, models: [{ modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }] };
+    const poll = async () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" }, body: JSON.stringify(inventory),
+    }), env as never, { waitUntil: () => undefined } as never);
+    await poll();
+    const growthRequest = () => apiRequest("/api/growth/analytics/strategy", "POST", {});
+    const queuedResponse = await growthRequest();
+    expect(queuedResponse.status).toBe(202);
+    const queued = await bodyOf(queuedResponse);
+    const claim = await bodyOf(await poll());
+    expect(claim.job.jobId).toBe(queued.jobId);
+    await worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${queued.jobId}/complete`, {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: inventory.agentId, leaseToken: claim.job.leaseToken, status: "COMPLETED",
+        result: JSON.stringify({ summary: "실측 지표를 기준으로 작은 실험을 이어가면 좋겠습니다.", observations: [], nextExperiments: [], cautions: [] }),
+        metrics: { totalDurationMs: 1200, outputTokens: 30, tokensPerSecond: 25 } }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    const resumed = await growthRequest();
+    expect(resumed.status).toBe(200);
+    expect(await bodyOf(resumed)).toMatchObject({ summary: "실측 지표를 기준으로 작은 실험을 이어가면 좋겠습니다." });
+    expect(connection.prepare("SELECT COUNT(*) AS count FROM local_ai_jobs WHERE job_type='GROWTH'").get()).toMatchObject({ count: 1 });
+  });
+
+  it("uses Cloudflare AI fallback only after an opted-in transient Local AI failure exhausts retries", async () => {
+    env.AUTH_MODE = "LEGACY";
+    await apiRequest("/api/growth/settings", "PUT", { enabled: true });
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, growthEnabled: true, fallbackEnabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+    (env.AI as { run: () => Promise<unknown> }).run = async () => ({ response: JSON.stringify({
+      summary: "실측 표본을 바탕으로 작은 실험을 이어가세요.", observations: [], nextExperiments: [], cautions: [],
+    }) });
+    const inventory = { agentId: "fallback-agent-001", displayName: "Mock Agent", runtimeReady: true, models: [{ modelId: "gemma4:26b", sizeBytes: 1000 }] };
+    const poll = async () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" }, body: JSON.stringify(inventory),
+    }), env as never, { waitUntil: () => undefined } as never);
+    await poll();
+    const requestGrowth = () => apiRequest("/api/growth/analytics/strategy", "POST", {});
+    const queued = await bodyOf(await requestGrowth());
+    connection.prepare("UPDATE local_ai_jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
+    const claimed = await bodyOf(await poll());
+    const failed = await worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${queued.jobId}/complete`, {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: inventory.agentId, leaseToken: claimed.job.leaseToken, status: "FAILED",
+        errorCode: "OLLAMA_CONNECTION_FAILED", errorMessage: "Local Ollama was unavailable.", retryable: true }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect(await bodyOf(failed)).toMatchObject({ status: "FAILED", retryScheduled: false });
+    const result = await requestGrowth();
+    expect(result.status).toBe(200);
+    expect(await bodyOf(result)).toMatchObject({ summary: "실측 표본을 바탕으로 작은 실험을 이어가세요." });
+    expect(connection.prepare("SELECT provider,fallback_used,success FROM ai_usage WHERE fallback_used=1 ORDER BY created_at_utc DESC LIMIT 1").get())
+      .toMatchObject({ provider: "CLOUDFLARE_WORKERS_AI", fallback_used: 1, success: 1 });
+  });
+
+  it("does not use Cloudflare AI fallback for a non-retryable Local AI 4xx failure", async () => {
+    env.AUTH_MODE = "LEGACY";
+    await apiRequest("/api/growth/settings", "PUT", { enabled: true });
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, growthEnabled: true, fallbackEnabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+    const aiRun = vi.spyOn(env.AI as { run: (...args: unknown[]) => Promise<unknown> }, "run");
+    const inventory = { agentId: "bad-request-agent", displayName: "Mock Agent", runtimeReady: true, models: [{ modelId: "gemma4:26b", sizeBytes: 1000 }] };
+    const poll = () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" }, body: JSON.stringify(inventory),
+    }), env as never, { waitUntil: () => undefined } as never);
+    await poll();
+    const requestGrowth = () => apiRequest("/api/growth/analytics/strategy", "POST", {});
+    const queued = await bodyOf(await requestGrowth());
+    connection.prepare("UPDATE local_ai_jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
+    const claimed = await bodyOf(await poll());
+    await worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${queued.jobId}/complete`, {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: inventory.agentId, leaseToken: claimed.job.leaseToken, status: "FAILED",
+        errorCode: "OLLAMA_HTTP_401", errorMessage: "Ollama rejected the request.", retryable: false }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect((await requestGrowth()).status).toBe(502);
+    expect(aiRun).not.toHaveBeenCalled();
+    expect(connection.prepare("SELECT COUNT(*) AS count FROM ai_usage WHERE provider='CLOUDFLARE_WORKERS_AI'").get()).toMatchObject({ count: 0 });
   });
 });
 

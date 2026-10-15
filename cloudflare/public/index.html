@@ -183,6 +183,24 @@
         <label class="inline-check"><input id="ai-fallback-enabled" type="checkbox"> Self-hosted 일시 장애 시 Cloudflare로 전환 (timeout / 연결 실패 / 5xx만)</label>
         <div class="button-row"><button type="button" id="ai-test-connection" class="secondary">연결 테스트</button><span id="ai-test-result" class="muted" role="status"></span></div>
       </section>
+      <section class="detail-section local-ai-panel" aria-labelledby="local-ai-heading">
+        <div class="section-heading"><div><p class="kicker">LOCAL AI AGENT</p><h3 id="local-ai-heading">내 PC Ollama 연결</h3></div><button type="button" id="local-ai-refresh" class="text-button">상태 새로고침</button></div>
+        <p id="local-ai-status" class="notice">Local AI 설정을 확인하고 있습니다.</p>
+        <div class="field-grid"><label class="inline-check"><input id="local-ai-enabled" type="checkbox"> Local AI 사용</label><label class="inline-check"><input id="local-ai-growth-enabled" type="checkbox"> Growth Studio에서 사용</label></div>
+        <div class="field-grid"><label>모델 선택 방식<select id="local-ai-mode"><option value="QUALITY">품질 우선</option><option value="SPEED">속도 우선</option><option value="AUTO">작업별 자동 선택</option><option value="DIRECT">직접 선택 모델</option></select></label><label>기본 모델<select id="local-ai-model"></select></label></div>
+        <label class="inline-check"><input id="local-ai-fallback-enabled" type="checkbox"> Ollama 장애 후 재시도 소진 시 Cloudflare Workers AI로 대체 (추가 무료 사용량 사용)</label>
+        <div class="button-row"><button type="button" id="local-ai-save" class="primary">Local AI 설정 저장</button><span id="local-ai-queue" class="muted" role="status"></span></div>
+        <details class="local-ai-model-details"><summary>모델 등급·용도·설치 상태</summary><div id="local-ai-model-list" class="local-ai-model-list"></div></details>
+        <details class="local-ai-model-details"><summary>연결 테스트 및 실제 벤치마크</summary>
+          <label>테스트 프롬프트<textarea id="local-ai-test-prompt" rows="3" maxlength="4000">아래 내용을 근거로 독자의 관심을 끌되 과장하지 않는 한국어 Threads 초안 2문장을 작성하세요: 작은 단위 테스트로 AI 코드 변경을 검증하는 습관.</textarea></label>
+          <div class="button-row"><button type="button" id="local-ai-run-test" class="secondary">테스트 생성</button><button type="button" id="local-ai-cancel-test" class="text-button" disabled>대기 작업 취소</button></div>
+          <div id="local-ai-test-result" class="notice" role="status" hidden></div>
+          <div class="field-grid"><label>벤치마크 항목<select id="local-ai-benchmark-scenario"><option value="hook">한국어 첫 문장</option><option value="rewrite">자연스러운 문장 개선</option><option value="summary">개발 기록 요약</option><option value="analysis">기술 분석</option><option value="json">JSON 지시 이행</option><option value="quality">Threads 초안 품질</option></select></label><button type="button" id="local-ai-run-benchmark" class="secondary growth-action-align">선택 모델 측정</button></div>
+          <div id="local-ai-benchmark-results" class="compact-list"></div>
+          <p class="muted">결과는 Ollama가 반환한 실측 시간·토큰 수만 표시합니다. 한국어 자연스러움과 지시 준수는 자동 점수화하지 않습니다. 회사 장비 승인 전에는 실제 테스트/벤치마크를 실행하지 마세요.</p>
+        </details>
+        <p class="muted">초기에는 꺼져 있습니다. 이 설정을 켜도 Agent를 자동 실행하거나 설치·모델 다운로드하지 않습니다. 연결은 Agent가 설정된 HTTPS Worker로 Outbound 요청하는 방식이며 Ollama 11434는 localhost 전용입니다. Fallback은 Ollama의 일시 오류가 재시도 한도까지 지속된 Growth Studio 요청에만 적용되고, 기존 Cloudflare AI 한도도 적용됩니다. Agent Key는 Worker Secret과 Windows Credential Manager에만 저장하며 이 화면에는 표시하지 않습니다.</p>
+      </section>
       <section class="detail-section">
         <div class="section-heading"><div><p class="kicker">PROMPT</p><h3>Threads Prompt 관리</h3></div></div>
         <p class="notice">운영 Prompt를 수정·적용하면 재배포 없이 다음 AI 요청부터 반영됩니다. SocialAI는 최대 800자까지 허용하며, 500자를 넘는 본문은 Threads 텍스트 첨부로 이어집니다.</p>

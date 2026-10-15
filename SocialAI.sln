@@ -13,6 +13,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SocialAI.Collector", "Socia
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SocialAI.Cloud.Tests", "SocialAI.Cloud.Tests\SocialAI.Cloud.Tests.csproj", "{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LocalAiAgent", "LocalAiAgent\LocalAiAgent.csproj", "{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SocialAI.LocalAiAgent.Tests", "SocialAI.LocalAiAgent.Tests\SocialAI.LocalAiAgent.Tests.csproj", "{B227FF3E-B29F-4306-A973-C8F53BF65382}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -79,6 +83,22 @@ Global
 		{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}.Debug|x86.Build.0 = Debug|Any CPU
 		{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Debug|x64.Build.0 = Debug|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Release|x64.ActiveCfg = Release|Any CPU
+		{F891C07A-C4FD-44E3-93E6-89D9BD1F7F90}.Release|x64.Build.0 = Release|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Debug|x64.Build.0 = Debug|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Release|x64.ActiveCfg = Release|Any CPU
+		{B227FF3E-B29F-4306-A973-C8F53BF65382}.Release|x64.Build.0 = Release|Any CPU
 		{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}.Release|x64.ActiveCfg = Release|Any CPU
 		{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}.Release|x64.Build.0 = Release|Any CPU
 		{1910C44E-6E34-4A2E-A6C8-8BEE8F498413}.Release|x86.ActiveCfg = Release|Any CPU

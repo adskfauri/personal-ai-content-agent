@@ -1,0 +1,148 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+
+namespace SocialAI.LocalAiAgent;
+
+public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient workerHttp, OllamaClient ollama, string? agentId = null)
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private readonly string _agentId = agentId ?? Guid.NewGuid().ToString("N");
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                IReadOnlyList<OllamaModel>? models = null;
+                string? runtimeError = null;
+                try { models = await ollama.GetModelsAsync(cancellationToken); }
+                catch (Exception error) when (error is HttpRequestException or TaskCanceledException or InvalidDataException)
+                {
+                    runtimeError = "OLLAMA_UNAVAILABLE";
+                }
+
+                var job = await PollAsync(models, runtimeError, cancellationToken);
+                if (job is not null)
+                {
+                    await ProcessJobAsync(job, models ?? [], cancellationToken);
+                    continue;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(runtimeError is null ? settings.PollIntervalSeconds : Math.Min(30, settings.PollIntervalSeconds * 3)), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
+            catch (HttpRequestException)
+            {
+                Console.Error.WriteLine("SocialAI Worker is unreachable; the Agent will retry. No prompt or key was logged.");
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(60, settings.PollIntervalSeconds * 4)), cancellationToken);
+            }
+            catch (AgentAuthenticationException)
+            {
+                Console.Error.WriteLine("SocialAI Agent authentication failed. Check the Worker Secret and local Credential Manager entry.");
+                await Task.Delay(TimeSpan.FromSeconds(60), cancellationToken);
+            }
+        }
+    }
+
+    private async Task<AgentJob?> PollAsync(IReadOnlyList<OllamaModel>? models, string? runtimeError, CancellationToken cancellationToken)
+    {
+        var request = new
+        {
+            agentId = _agentId,
+            displayName = "Local AI Agent",
+            runtimeReady = models is not null,
+            errorCode = runtimeError,
+            models = models?.Select(model => new { modelId = model.ModelId, sizeBytes = model.SizeBytes, modifiedAtUtc = model.ModifiedAtUtc }).ToArray(),
+        };
+        using var response = await PostAsync("api/local-ai/agent/poll", request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.Unauthorized) throw new AgentAuthenticationException();
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException("SocialAI Agent poll failed with HTTP " + (int)response.StatusCode);
+        var payload = await response.Content.ReadFromJsonAsync<PollResponse>(JsonOptions, cancellationToken);
+        if (payload?.Job is null) return null;
+        return new AgentJob(payload.Job.JobId, payload.Job.JobType, payload.Job.Action, payload.Job.ModelId,
+            payload.Job.Prompt, payload.Job.MaxTokens, payload.Job.Temperature, payload.Job.LeaseToken,
+            payload.Job.LeaseExpiresAtUtc);
+    }
+
+    private async Task ProcessJobAsync(AgentJob job, IReadOnlyList<OllamaModel> models, CancellationToken cancellationToken)
+    {
+        AgentResultRequest result;
+        if (!models.Any(model => string.Equals(model.ModelId, job.ModelId, StringComparison.Ordinal)))
+        {
+            result = new AgentResultRequest(_agentId, job.LeaseToken, "FAILED", null, "MODEL_NOT_INSTALLED",
+                "The leased model is not present in the current Ollama model list.", false, null);
+        }
+        else
+        {
+            using var jobCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            jobCancellation.CancelAfter(TimeSpan.FromSeconds(settings.RequestTimeoutSeconds));
+            try
+            {
+                var generation = await ollama.GenerateAsync(job, jobCancellation.Token);
+                result = new AgentResultRequest(_agentId, job.LeaseToken, "COMPLETED", generation.Result, null, null, false, generation.Metrics);
+            }
+            catch (OllamaModelMissingException)
+            {
+                result = new AgentResultRequest(_agentId, job.LeaseToken, "FAILED", null, "MODEL_NOT_INSTALLED",
+                    "The requested model was not available in Ollama.", false, null);
+            }
+            catch (OllamaHttpException error)
+            {
+                result = new AgentResultRequest(_agentId, job.LeaseToken, "FAILED", null, "OLLAMA_HTTP_" + error.StatusCode,
+                    "Ollama rejected the generation request.", error.StatusCode >= 500, null);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                result = new AgentResultRequest(_agentId, job.LeaseToken, "FAILED", null, "OLLAMA_TIMEOUT",
+                    "Ollama generation timed out.", true, null);
+            }
+            catch (HttpRequestException)
+            {
+                result = new AgentResultRequest(_agentId, job.LeaseToken, "FAILED", null, "OLLAMA_CONNECTION_FAILED",
+                    "Ollama loopback endpoint could not be reached.", true, null);
+            }
+            catch (InvalidDataException)
+            {
+                result = new AgentResultRequest(_agentId, job.LeaseToken, "FAILED", null, "OLLAMA_INVALID_RESPONSE",
+                    "Ollama returned an invalid or empty response.", false, null);
+            }
+        }
+
+        using var response = await PostAsync($"api/local-ai/agent/jobs/{Uri.EscapeDataString(job.JobId)}/complete", result, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.Unauthorized) throw new AgentAuthenticationException();
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            Console.Error.WriteLine("The job lease expired or was already accepted; its result was discarded.");
+            return;
+        }
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException("SocialAI Agent result submission failed with HTTP " + (int)response.StatusCode);
+        Console.WriteLine($"Local AI job {job.JobId} completed with status {result.Status}. Prompt and generated content are not logged.");
+    }
+
+    private async Task<HttpResponseMessage> PostAsync(string relativePath, object body, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(settings.ApiBaseUri, relativePath))
+        {
+            Content = JsonContent.Create(body, options: JsonOptions),
+        };
+        request.Headers.Add("X-Local-AI-Agent-Key", settings.AgentKey);
+        return await workerHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    }
+
+    private sealed class PollResponse { public PollJob? Job { get; init; } }
+    private sealed class PollJob
+    {
+        public string JobId { get; init; } = string.Empty;
+        public string JobType { get; init; } = string.Empty;
+        public string Action { get; init; } = string.Empty;
+        public string ModelId { get; init; } = string.Empty;
+        public string Prompt { get; init; } = string.Empty;
+        public int MaxTokens { get; init; }
+        public double Temperature { get; init; }
+        public string LeaseToken { get; init; } = string.Empty;
+        public DateTimeOffset LeaseExpiresAtUtc { get; init; }
+    }
+
+    private sealed class AgentAuthenticationException : Exception;
+}

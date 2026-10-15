@@ -13,11 +13,13 @@ import {
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 import { routeGrowthStudio } from "./growth-studio";
+import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
+  LocalAiPendingError, LocalAiUnavailableError } from "./local-ai";
 
 interface Env extends AuthEnv {
   DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
   THREADS_ACCESS_TOKEN?: string; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string;
-  SELF_HOSTED_AI_API_KEY?: string; GOOGLE_SERVICE_ACCOUNT_JSON?: string;
+  SELF_HOSTED_AI_API_KEY?: string; GOOGLE_SERVICE_ACCOUNT_JSON?: string; LOCAL_AI_AGENT_KEY?: string;
   VAPID_SUBJECT?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string;
   PUBLISH_MODE?: string; AI_MODEL: string; GITHUB_USERNAME?: string; GITHUB_TOKEN?: string; BRAVE_SEARCH_API_KEY?: string;
   AUTH_MODE?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_GOOGLE_EMAIL?: string;
@@ -68,6 +70,7 @@ export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
+      if (url.pathname.startsWith("/api/local-ai/agent/")) return routeLocalAiAgentApi(request, env, url);
       if (url.pathname === "/health") return json({ status: "healthy", platform: "cloudflare", publishMode: publishMode(env) });
       if (url.pathname === "/api/auth/config" && request.method === "GET") return authConfig(request, env);
       if (url.pathname === "/api/auth/login" && request.method === "GET") return startGoogleLogin(request, env);
@@ -111,10 +114,21 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 async function handleApi(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response> {
+  const localAiResponse = await routeLocalAiUserApi(request, env, url);
+  if (localAiResponse) return localAiResponse;
   const growthResponse = await routeGrowthStudio(request, env, url, {
-    generateAi: (action, prompt, aiContext, maxTokens) => callAi(env, action, prompt, aiContext, maxTokens),
+    generateAi: async (action, prompt, aiContext, maxTokens) => {
+      if (await localAiGrowthEnabled(env)) return queueGrowthStudioAi(env, action, prompt, maxTokens);
+      return callAi(env, action, prompt, aiContext, maxTokens);
+    },
+    generateFallbackAi: async (action, prompt, aiContext, maxTokens) => callCloudflareAiForLocalFallback(env, action, prompt, aiContext, maxTokens),
     sanitizeContent: async (value) => sanitize(value, await blockedTerms(env)),
-    classifyAiError: (error) => error instanceof QuotaError
+    classifyAiError: (error) => error instanceof LocalAiUnavailableError
+      ? { status: error.code === "local_ai_queue_full" ? 429 : error.code === "local_ai_model_unavailable" ? 503 : 422,
+        body: { error: error.code, retryable: error.code === "local_ai_model_unavailable" } }
+      : error instanceof LocalAiPendingError
+        ? { status: 202, body: { pending: true, jobId: error.jobId, retryAfterSeconds: 2 } }
+      : error instanceof QuotaError
       ? { status: 429, body: { error: "daily_ai_limit_exceeded", originalPreserved: true } }
       : error instanceof AiProviderError
         ? { status: error.status === 429 ? 429 : 502, body: { error: "ai_provider_failed", provider: error.provider, retryable: error.retryable, ...(error.code ? { code: error.code } : {}) } }
@@ -2337,6 +2351,16 @@ async function callAi(
     if (Number(attempts?.count ?? 0) > 0) await env.DB.prepare("UPDATE ai_usage SET fallback_used=1 WHERE correlation_id=?").bind(correlationId).run();
     throw error;
   }
+}
+
+async function callCloudflareAiForLocalFallback(env: Env, action: string, prompt: string, context: AiCallContext, maxTokens: number): Promise<string> {
+  const config: AiProviderConfig = { provider: "CLOUDFLARE_WORKERS_AI", model: env.AI_MODEL };
+  const correlationId = crypto.randomUUID();
+  const result = await executeAiAttempt(env, config, action, prompt, context,
+    (provider) => provider.generate({ model: config.model, prompt, maxTokens, temperature: .45 }),
+    correlationId, maxTokens, "CLOUDFLARE_WORKERS_AI");
+  await env.DB.prepare("UPDATE ai_usage SET fallback_used=1 WHERE correlation_id=?").bind(correlationId).run();
+  return result;
 }
 
 async function loadPrompt(env: Env, key: string): Promise<{ key: string; version: number; content: string }> {

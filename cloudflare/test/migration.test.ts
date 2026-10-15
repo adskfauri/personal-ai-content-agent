@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 const files = [
   "0001_initial.sql", "0002_content_operations.sql", "0003_inbox_prompts_auth.sql", "0004_collection_defaults.sql",
   "0005_zero_touch_gap_filler.sql", "0006_publish_retries.sql", "0007_threads_writing_v2.sql", "0008_ai_providers.sql", "0009_safety_overrides.sql",
-  "0010_ai_provider_observability.sql", "0010_growth_studio.sql", "0012_google_cloud_run_ai.sql",
+  "0010_ai_provider_observability.sql", "0010_growth_studio.sql", "0012_google_cloud_run_ai.sql", "0013_local_ai_agent.sql",
 ];
 
 describe("additive D1 migrations", () => {
@@ -24,6 +24,12 @@ describe("additive D1 migrations", () => {
     expect(aiColumns).toContain("usage_month");
     expect(aiColumns).toContain("reservation_state");
     expect(tables).toContain("growth_settings");
+    expect(tables).toContain("local_ai_jobs");
+    expect(database.prepare("PRAGMA table_info(local_ai_jobs)").all().map((row: any) => row.name)).toContain("retryable");
+    expect(tables).toContain("local_ai_benchmarks");
+    expect(database.prepare("PRAGMA table_info(local_ai_agents)").all().map((row: any) => row.name)).toContain("runtime_ready");
+    expect(database.prepare("SELECT setting_value FROM system_settings WHERE setting_key='local_ai_enabled'").get()).toMatchObject({ setting_value: "false" });
+    expect(database.prepare("SELECT generation_enabled FROM local_ai_model_metadata WHERE model_id='nomic-embed-text:latest'").get()).toMatchObject({ generation_enabled: 0 });
     expect(database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='candidate_reservation_update'").get()).toBeTruthy();
     expect(database.prepare("PRAGMA foreign_key_check").all()).toHaveLength(0);
   });
@@ -37,6 +43,17 @@ describe("additive D1 migrations", () => {
       .run(new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
     for (const file of files.slice(1)) database.exec(await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
     expect(database.prepare("SELECT id,status,title FROM candidates WHERE id='existing'").get()).toMatchObject({ id: "existing", status: "Pending", title: "saved" });
+  });
+
+  it("adds Local AI tables without changing existing provider or growth settings", async () => {
+    const database = new DatabaseSync(":memory:"); databases.push(database);
+    for (const file of files.slice(0, -1)) database.exec(await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
+    database.prepare("UPDATE system_settings SET setting_value='SELF_HOSTED' WHERE setting_key='ai_provider'").run();
+    database.prepare("INSERT INTO growth_settings(setting_key,setting_value,updated_at_utc) VALUES('enabled','true',CURRENT_TIMESTAMP)").run();
+    database.exec(await readFile(new URL("../migrations/0013_local_ai_agent.sql", import.meta.url), "utf8"));
+    expect(database.prepare("SELECT setting_value FROM system_settings WHERE setting_key='ai_provider'").get()).toMatchObject({ setting_value: "SELF_HOSTED" });
+    expect(database.prepare("SELECT setting_value FROM growth_settings WHERE setting_key='enabled'").get()).toMatchObject({ setting_value: "true" });
+    expect(database.prepare("SELECT setting_value FROM system_settings WHERE setting_key='local_ai_enabled'").get()).toMatchObject({ setting_value: "false" });
   });
 
   it("rolls back a candidate change when its slot is already reserved", async () => {
