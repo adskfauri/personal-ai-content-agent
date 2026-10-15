@@ -17,6 +17,8 @@ class Database {
   settings = new Map<string, string>();
   drafts = new Map<string, Row>();
   trends = new Map<string, Row>();
+  publicTrends = new Map<string, Row>();
+  arxivNextAllowedAt = "";
   failBatch = false;
   recommendations: Row[] = [];
   cache = new Map<string, string>();
@@ -28,6 +30,7 @@ class Database {
     if (sql.includes("FROM growth_ai_cache")) { const value = this.cache.get(String(values[0])); return value ? { response_json: value } : null; }
     if (sql.includes("FROM growth_drafts WHERE id=?")) return this.drafts.get(String(values[0])) ?? null;
     if (sql.includes("FROM growth_trend_items WHERE id=?")) return this.trends.get(String(values[0])) ?? null;
+    if (sql.includes("FROM growth_public_trends WHERE id=?")) return this.publicTrends.get(String(values[0])) ?? null;
     if (sql.includes("FROM growth_keywords WHERE id=? AND enabled=1")) return { id: values[0], keyword: "AI" };
     if (sql.includes("COALESCE(MAX(version)")) return { version: 0 };
     if (sql.includes("COUNT(*) total") && sql.includes("growth_drafts")) return { total: this.drafts.size, drafts: this.drafts.size, promoted: 0 };
@@ -40,6 +43,12 @@ class Database {
     if (sql.includes("FROM growth_recommendations")) return this.recommendations.filter((item) => item.source_hash === values[0]).slice(0, 3);
     if (sql.includes("FROM growth_drafts")) return [...this.drafts.values()];
     if (sql.includes("FROM growth_trend_items")) return [...this.trends.values()];
+    if (sql.includes("FROM growth_public_trends")) {
+      const categoryIndex = sql.indexOf("category=?") >= 0 ? values.indexOf("AI") >= 0 || values.indexOf("DEVELOPMENT") >= 0 ? values.findIndex((value) => value === "AI" || value === "DEVELOPMENT") : -1 : -1;
+      const sourceIndex = values.findIndex((value) => ["hackernews", "arxiv", "cloudflare"].includes(String(value)));
+      return [...this.publicTrends.values()].filter((item) => (categoryIndex < 0 || item.category === values[categoryIndex])
+        && (sourceIndex < 0 || item.source_key === values[sourceIndex]));
+    }
     if (sql.includes("FROM content_inputs")) return [];
     return [];
   }
@@ -64,6 +73,16 @@ class Database {
       return { success: true, meta: { changes: deleted } } as D1Result;
     }
     if (sql.includes("INSERT INTO growth_settings")) this.settings.set(String(values[0]), String(values[1]));
+    if (sql.includes("INSERT INTO growth_public_trends")) {
+      const [id, source_key, category, title, description, permalink, published_at_utc, fetched_at_utc] = values;
+      const prior = [...this.publicTrends.values()].find((item) => item.source_key === source_key && item.permalink === permalink);
+      this.publicTrends.set(String(prior?.id ?? id), { id: prior?.id ?? id, source_key, category, title, description, permalink, published_at_utc, fetched_at_utc });
+    }
+    if (sql.includes("INSERT INTO growth_public_source_cooldowns")) {
+      const nextAllowedAt = String(values[0] ?? ""); const now = String(values[1] ?? "");
+      if (!this.arxivNextAllowedAt || this.arxivNextAllowedAt <= now) { this.arxivNextAllowedAt = nextAllowedAt; return { success: true, meta: { changes: 1 } } as D1Result; }
+      return { success: true, meta: { changes: 0 } } as D1Result;
+    }
     if (sql.includes("INSERT OR IGNORE INTO growth_ai_cache")) {
       if (this.cache.has(String(values[0]))) return { success: true, meta: { changes: 0 } } as D1Result;
       this.cache.set(String(values[0]), String(values[2]));
@@ -73,7 +92,11 @@ class Database {
     if (sql.includes("DELETE FROM growth_ai_cache WHERE cache_key=?")) this.cache.delete(String(values[0]));
     if (sql.includes("INSERT INTO growth_recommendations")) this.recommendations.push({ id: values[0], source_hash: values[1], source_title: values[2],
       source_text: values[3], audience: values[4], angle: values[5], hook: values[6], content: values[7], rationale: values[8], post_type: values[9], created_at_utc: values[10] });
-    if (sql.includes("INSERT INTO growth_drafts")) {
+    if (sql.includes("INSERT INTO growth_drafts") && sql.includes("VALUES(?,'POST',")) {
+      const [id, title, topic, content, original_content, source_text, source_permalink, created_at_utc, updated_at_utc] = values;
+      this.drafts.set(String(id), { id, kind: "POST", title, topic, content, original_content, source_text, source_permalink,
+        source_candidate_id: null, status: "Draft", review_json: null, content_input_id: null, candidate_id: null, created_at_utc, updated_at_utc });
+    } else if (sql.includes("INSERT INTO growth_drafts")) {
       const engagement = sql.includes("VALUES(?,?,?,'탐색 초안'");
       const [id, kind, title, topic, content, original_content, source_text, source_permalink, source_candidate_id, created_at_utc, updated_at_utc] = engagement
         ? [values[0], values[1], values[2], "탐색 초안", values[3], values[4], values[5], values[6], null, values[7], values[8]]
@@ -363,5 +386,70 @@ describe("Growth Studio safety and usage", () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({ error: "trend_delete_failed" });
     expect(db.trends.has("trend-1")).toBe(true);
+  });
+
+  it("refreshes public sources manually without an AI call and upserts duplicate URLs", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    const feed = `<rss><channel><item><title>AI research update</title><description>Public abstract</description><link>https://arxiv.org/abs/2601.12345</link><pubDate>Thu, 15 Oct 2026 12:00:00 GMT</pubDate><category>cs.AI</category></item></channel></rss>`;
+    deps.fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/topstories.json")) return Response.json([]);
+      if (url.includes("export.arxiv.org")) return new Response(feed);
+      return new Response("unavailable", { status: 503 });
+    }) as typeof fetch;
+    const first = await call("/public-trends/refresh", env, deps, "POST", {});
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ fetchedCount: 1, aiCalled: false, sources: [
+      { sourceKey: "hackernews", ok: true }, { sourceKey: "arxiv", ok: true }, { sourceKey: "cloudflare", ok: false },
+    ] });
+    expect(db.publicTrends.size).toBe(1);
+    const second = await call("/public-trends/refresh", env, deps, "POST", {});
+    expect(second.status).toBe(200);
+    expect(db.publicTrends.size).toBe(1);
+    expect(await second.json()).toMatchObject({ sources: [{ sourceKey: "hackernews", ok: true },
+      { sourceKey: "arxiv", ok: false, reason: "rate_limit_cooldown" }, { sourceKey: "cloudflare", ok: false }] });
+    expect((deps.fetcher as ReturnType<typeof vi.fn>).mock.calls.filter(([input]) => String(input).includes("arxiv.org"))).toHaveLength(1);
+    expect(generateAi).not.toHaveBeenCalled();
+  });
+
+  it("lists cached public trends without inference and creates a source-linked editable draft only on request", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    db.publicTrends.set("trend-ai-1", { id: "trend-ai-1", source_key: "arxiv", category: "AI", title: "A new AI paper",
+      description: "A short public abstract.", permalink: "https://arxiv.org/abs/2601.12345", published_at_utc: "2026-10-15T12:00:00.000Z", fetched_at_utc: "2026-10-15T12:01:00.000Z" });
+    const listing = await call("/public-trends?category=AI&source=arxiv", env, deps);
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toMatchObject({ aiCalled: false, items: [{ id: "trend-ai-1", source_key: "arxiv" }] });
+    expect(generateAi).not.toHaveBeenCalled();
+
+    generateAi.mockResolvedValueOnce(JSON.stringify({ title: "새 AI 연구가 던지는 질문", topic: "AI 트렌드",
+      content: "AI 연구를 볼 때 성능 수치만큼 중요한 건 어떤 문제를 풀려는지입니다. 원문에서 방법과 한계를 확인해 보세요. https://arxiv.org/abs/2601.12345",
+      rationale: "원문 결과를 단정하지 않고 개발 관점을 제시" }));
+    const missingConfirmation = await call("/public-trends/trend-ai-1/draft", env, deps, "POST", {});
+    expect(missingConfirmation.status).toBe(400);
+    expect(generateAi).not.toHaveBeenCalled();
+    const draftResponse = await call("/public-trends/trend-ai-1/draft", env, deps, "POST", { confirm: true });
+    expect(draftResponse.status).toBe(201);
+    expect(await draftResponse.json()).toMatchObject({ title: "새 AI 연구가 던지는 질문", status: "Draft", externalPublish: false,
+      sourcePermalink: "https://arxiv.org/abs/2601.12345", aiCalls: 1 });
+    expect(generateAi).toHaveBeenCalledTimes(1);
+    expect([...db.drafts.values()][0]).toMatchObject({ kind: "POST", status: "Draft", source_permalink: "https://arxiv.org/abs/2601.12345" });
+    expect([...db.drafts.values()][0]?.source_text).toContain("원문 링크: https://arxiv.org/abs/2601.12345");
+  });
+
+  it("does not automatically switch providers when a public-trend draft generation fails", async () => {
+    const { env, deps, generateAi, db } = setup(true);
+    db.publicTrends.set("trend-ai-2", { id: "trend-ai-2", source_key: "arxiv", category: "AI", title: "A new AI paper",
+      description: "A short public abstract.", permalink: "https://arxiv.org/abs/2601.12346", published_at_utc: null, fetched_at_utc: "2026-10-15T12:01:00.000Z" });
+    const fallback = vi.fn(async () => "should not be used");
+    deps.generateFallbackAi = fallback;
+    generateAi.mockRejectedValueOnce(new Error("selected provider unavailable"));
+
+    const response = await call("/public-trends/trend-ai-2/draft", env, deps, "POST", { confirm: true });
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ error: "ai_generation_failed" });
+    expect(generateAi).toHaveBeenCalledTimes(1);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(db.drafts.size).toBe(0);
   });
 });

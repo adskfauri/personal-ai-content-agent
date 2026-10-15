@@ -2182,7 +2182,11 @@ async function callAi(
   context: AiCallContext,
   maxTokens: number,
 ): Promise<string> {
-  const config = await loadAiConfig(env); const correlationId = crypto.randomUUID();
+  const loadedConfig = await loadAiConfig(env);
+  const config = action === "GROWTH_PUBLIC_TREND_DRAFT"
+    ? { ...loadedConfig, fallback: null, fallbackOnProviderError: false, fallbackOnLocalAiError: false }
+    : loadedConfig;
+  const correlationId = crypto.randomUUID();
   if (config.primary.provider === "LOCAL_AI_AGENT") {
     try {
       return await generateWithLocalAiAgent(env, action, prompt, maxTokens, () => assertAiQuota(env), config.primary.model);

@@ -5,6 +5,7 @@ const state = {
   candidates: [], candidateCounts: {}, selected: new Set(), mergeIds: [], mergePreview: null,
   files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null, promptEditorBaseline: '',
   growthFlags: null, growthDraftId: null, growthPendingVersion: null, growthRecommendations: [], growthKeywords: [], growthSources: [], growthShowIgnored: false, growthSeries: [],
+  growthPublicTrends: [], growthPublicTrendSelectedId: '',
   localAiActiveJobId: null
 };
 const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록', growth: 'Growth Studio' };
@@ -31,6 +32,11 @@ const errorLabels = {
   source_and_personal_point_required: '원 게시물과 내가 덧붙일 관점을 입력해주세요.', keyword_already_exists: '이미 등록된 키워드입니다.',
   radar_search_cooldown: '같은 검색 방식의 키워드는 15분 후 다시 검색할 수 있습니다.', keyword_limit_reached: '사용 가능한 키워드는 최대 30개입니다.',
   growth_ai_request_in_progress: '같은 내용의 AI 요청이 처리 중입니다. 잠시 후 다시 확인해주세요.', keyword_not_found: '키워드를 찾지 못했습니다.', invalid_keyword: '키워드는 2~80자로 입력해주세요.',
+  public_trend_sources_unavailable: '공식 트렌드 소스에 연결하지 못했습니다. 잠시 후 다시 시도해주세요.', public_trend_not_found: '선택한 공개 트렌드 항목이 만료되었거나 없습니다.',
+  public_trends_delete_confirmation_required: '저장 목록을 삭제하기 전에 확인해주세요.', public_trends_delete_failed: '공식 트렌드 저장 목록을 삭제하지 못했습니다.',
+  invalid_public_trend_category: '트렌드 분류 필터가 올바르지 않습니다.', invalid_public_trend_source: '트렌드 출처 필터가 올바르지 않습니다.', explicit_draft_confirmation_required: '초안 생성을 다시 확인해주세요.',
+  local_ai_model_unavailable: '선택한 Local AI 모델을 찾을 수 없거나 PC Agent가 오프라인입니다. 설정에서 Agent 상태를 확인하세요.', local_ai_disabled: 'Local AI가 꺼져 있습니다. 설정에서 Local AI와 Growth 사용을 켜거나 다른 Provider를 직접 선택하세요.',
+  local_ai_queue_full: 'Local AI 작업 대기열이 가득 찼습니다. 진행 중 작업이 끝난 뒤 다시 시도해주세요.',
   daily_ai_limit_exceeded: '오늘 AI 안전 한도에 도달했습니다. 원재료와 초안은 보존되었습니다.', ai_provider_failed: 'AI 제공자 요청이 실패했습니다. 설정·연결 상태를 확인해주세요.',
   ai_generation_failed: 'AI 생성 중 오류가 발생했습니다. 원재료와 초안은 보존되었습니다.',
   trend_item_not_found: '탐색 결과를 찾지 못했습니다.', invalid_trend_state: '탐색 결과 상태 변경 요청이 올바르지 않습니다.',
@@ -631,7 +637,7 @@ async function setGrowthPage(name) {
 }
 async function loadGrowthPage(name) {
   if (name === 'today') { const data = await api('/api/growth/overview'); renderGrowthOverview(data); }
-  if (name === 'explore') { await Promise.all([loadGrowthKeywords(), loadGrowthTrends()]); }
+  if (name === 'explore') { await Promise.all([loadGrowthKeywords(), loadGrowthTrends(), loadGrowthPublicTrends()]); }
   if (name === 'drafts') await Promise.all([loadGrowthDrafts(), loadGrowthRecycleSources()]);
   if (name === 'performance') { const data = await api('/api/growth/overview'); renderGrowthPerformance(data.performance); }
   if (name === 'series') await loadGrowthSeries();
@@ -710,6 +716,69 @@ async function checkGrowthThreadsConnection() {
   }
 }
 async function addGrowthKeyword() { const input = $('#growth-keyword-input'); try { await api('/api/growth/keywords', { method: 'POST', body: JSON.stringify({ keyword: input.value.trim() }) }); input.value = ''; await loadGrowthKeywords(); toast('키워드를 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function loadGrowthPublicTrends() {
+  const query = new URLSearchParams(); const category = $('#growth-public-trends-category').value; const source = $('#growth-public-trends-source').value;
+  if (category) query.set('category', category); if (source) query.set('source', source);
+  const queryString = query.toString();
+  try { const data = await api(`/api/growth/public-trends${queryString ? `?${queryString}` : ''}`); state.growthPublicTrends = data.items || []; renderGrowthPublicTrends(); }
+  catch (error) { $('#growth-public-trends-list').replaceChildren(el('p', 'muted', error.message)); }
+}
+function renderGrowthPublicTrends() {
+  const target = $('#growth-public-trends-list'); target.replaceChildren();
+  const sourceNames = { hackernews: 'Hacker News', arxiv: 'arXiv', cloudflare: 'Cloudflare' };
+  const categoryNames = { AI: 'AI', DEVELOPMENT: '개발' };
+  if (!state.growthPublicTrends.length) target.append(el('p', 'muted', '저장된 공식 트렌드가 없습니다. “최신 트렌드 가져오기”를 눌러 공개 소스에서 가져오세요.'));
+  state.growthPublicTrends.forEach(item => {
+    const card = el('article', `growth-trend-card growth-public-trend-card${state.growthPublicTrendSelectedId === item.id ? ' selected' : ''}`);
+    card.append(el('div', 'growth-trend-meta', `${sourceNames[item.source_key] || item.source_key} · ${categoryNames[item.category] || item.category}`));
+    card.append(el('h3', '', item.title));
+    if (item.description) card.append(el('p', '', item.description));
+    card.append(el('p', 'muted growth-public-trend-date', `게시/발표 ${item.published_at_utc ? fmt(item.published_at_utc) : '날짜 정보 없음'} · 수집 ${fmt(item.fetched_at_utc)}`));
+    const link = el('a', 'link-button', '원문 보기'); link.href = item.permalink; link.target = '_blank'; link.rel = 'noopener noreferrer'; card.append(link);
+    const select = document.createElement('input'); select.type = 'radio'; select.name = 'growth-public-trend'; select.value = item.id; select.checked = state.growthPublicTrendSelectedId === item.id; select.setAttribute('aria-label', `${item.title} 소재 선택`);
+    select.addEventListener('change', () => { state.growthPublicTrendSelectedId = item.id; renderGrowthPublicTrends(); });
+    const label = el('label', 'inline-check growth-public-trend-select'); label.append(select, el('span', '', '초안 소재로 선택')); card.append(label); target.append(card);
+  });
+  const selected = state.growthPublicTrends.find(item => item.id === state.growthPublicTrendSelectedId);
+  $('#growth-public-trends-selected').textContent = selected ? `선택됨 · ${sourceNames[selected.source_key] || selected.source_key} · 초안 생성 시에만 AI 호출` : '초안 소재를 하나 선택하세요.';
+  $('#growth-public-trends-draft').disabled = !selected;
+}
+async function refreshGrowthPublicTrends() {
+  const target = $('#growth-public-trends-refresh'); const status = $('#growth-public-trends-status');
+  if (target.disabled) return; target.disabled = true; status.textContent = '세 공식 공개 소스에서 목록을 가져오는 중입니다. AI는 호출하지 않습니다.';
+  try {
+    const result = await api('/api/growth/public-trends/refresh', { method: 'POST', body: '{}' });
+    const summary = (result.sources || []).map(source => `${source.sourceName} ${source.ok ? `${source.count}건` : '연결 실패'}`).join(' · ');
+    status.textContent = `${summary} · 저장/갱신 ${result.fetchedCount}건 · AI 미호출 · ${fmt(result.refreshedAtUtc)}`;
+    await loadGrowthPublicTrends();
+    toast(result.sources?.some(source => !source.ok) ? '일부 공식 소스만 갱신했습니다. 각 출처 상태를 확인해주세요.' : '공식 AI·개발 트렌드를 갱신했습니다. AI는 호출되지 않았습니다.', result.sources?.some(source => !source.ok) ? '' : 'success');
+  } catch (error) { status.textContent = error.message; toast(error.message, 'danger'); }
+  finally { target.disabled = false; }
+}
+async function deleteGrowthPublicTrends() {
+  if (!confirm('D1에 저장된 Hacker News, arXiv, Cloudflare 트렌드 목록을 모두 삭제할까요? 이미 만든 초안·후보·예약·게시 이력은 유지됩니다.')) return;
+  const target = $('#growth-public-trends-delete'); target.disabled = true;
+  try { const result = await api('/api/growth/public-trends', { method: 'DELETE', body: JSON.stringify({ confirm: true }) }); state.growthPublicTrendSelectedId = ''; await loadGrowthPublicTrends(); $('#growth-public-trends-status').textContent = `공개 트렌드 ${result.deletedCount}건을 삭제했습니다. 초안과 후보는 유지됩니다.`; toast('공식 트렌드 저장 목록을 삭제했습니다.', 'success'); }
+  catch (error) { toast(error.message, 'danger'); }
+  finally { target.disabled = false; }
+}
+async function createGrowthPublicTrendDraft() {
+  const id = state.growthPublicTrendSelectedId; const item = state.growthPublicTrends.find(row => row.id === id); const target = $('#growth-public-trends-draft');
+  if (!item || target.disabled) return;
+  if (!confirm(`“${item.title}”를 근거로 Threads 초안을 만들까요? 현재 선택된 AI Provider를 사용하며 실제 게시하지 않습니다.`)) return;
+  target.disabled = true; $('#growth-public-trends-status').textContent = '선택한 소재만 AI로 초안 작성 중입니다. 완료 전까지 게시되지 않습니다.';
+  try {
+    const draft = await api(`/api/growth/public-trends/${encodeURIComponent(id)}/draft`, { method: 'POST', body: JSON.stringify({ confirm: true }) });
+    state.growthDraftId = draft.id; state.growthPublicTrendSelectedId = '';
+    $('#growth-draft-title').value = draft.title; $('#growth-draft-topic').value = draft.topic; $('#growth-draft-kind').value = 'POST';
+    $('#growth-draft-content').value = draft.content; $('#growth-source-text').value = draft.sourceText; $('#growth-draft-permalink').value = draft.sourcePermalink;
+    $('#growth-draft-status').textContent = `저장됨 · ${draft.id.slice(0, 8)} · 공개 트렌드 소재`;
+    $('#growth-public-trends-status').textContent = `초안 저장됨 · ${draft.aiCalls ? 'AI 호출 1회' : '기존 결과 재사용'} · 검토 후 후보 등록 가능`;
+    syncGrowthDraftActions(); await loadGrowthDrafts(); renderGrowthPublicTrends(); await setGrowthPage('drafts');
+    toast('초안을 저장했습니다. 직접 수정하거나 기존 후보 관리에 등록할 수 있습니다. 게시되지는 않았습니다.', 'success');
+  } catch (error) { $('#growth-public-trends-status').textContent = error.message; toast(error.message, 'danger'); }
+  finally { target.disabled = false; }
+}
 async function loadGrowthTrends() { try { const data = await api(`/api/growth/trends${state.growthShowIgnored ? '?includeIgnored=true' : ''}`); renderGrowthTrends(data.items || []); $('#growth-toggle-ignored').textContent = state.growthShowIgnored ? '관심 없음 숨기기' : '관심 없음 보기'; } catch (error) { $('#growth-trends').replaceChildren(el('p', 'muted', error.message)); } }
 async function deleteGrowthTrend(id) {
   if (!window.confirm('이 검색 결과를 D1에서 삭제할까요? 복사해 둔 초안·후보·예약·게시 기록은 유지됩니다.')) return;
@@ -888,6 +957,10 @@ document.querySelectorAll('.growth-tabs button').forEach(item => item.addEventLi
 $('#growth-enable').addEventListener('click', enableGrowth); $('#growth-save-settings').addEventListener('click', saveGrowthSettings); $('#growth-refresh').addEventListener('click', loadGrowth);
 $('#growth-add-keyword').addEventListener('click', addGrowthKeyword); $('#growth-load-trends').addEventListener('click', loadGrowthTrends);
 $('#growth-delete-all-trends').addEventListener('click', deleteAllGrowthTrends);
+$('#growth-public-trends-refresh').addEventListener('click', refreshGrowthPublicTrends);
+$('#growth-public-trends-delete').addEventListener('click', deleteGrowthPublicTrends);
+$('#growth-public-trends-category').addEventListener('change', loadGrowthPublicTrends); $('#growth-public-trends-source').addEventListener('change', loadGrowthPublicTrends);
+$('#growth-public-trends-draft').addEventListener('click', createGrowthPublicTrendDraft);
 $('#growth-threads-check').addEventListener('click', checkGrowthThreadsConnection);
 $('#growth-toggle-ignored').addEventListener('click', () => { state.growthShowIgnored = !state.growthShowIgnored; loadGrowthTrends(); });
 $('#growth-load-sources').addEventListener('click', loadGrowthSources); $('#growth-import-source').addEventListener('click', importGrowthSource); $('#growth-strategy-button').addEventListener('click', analyzeGrowthStrategy);

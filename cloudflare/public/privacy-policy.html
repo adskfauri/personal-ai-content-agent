@@ -21,15 +21,17 @@
       <li><strong>Google 로그인:</strong> 로그인 계정 이메일, 세션 토큰의 해시, 세션 생성·만료·최근 사용 시각을 인증과 보안 목적으로 처리합니다. 브라우저 세션 원문은 HttpOnly 쿠키로 전달하고 D1에는 해시를 저장합니다.</li>
       <li><strong>Threads 연결:</strong> Threads 액세스 토큰은 Cloudflare Worker의 Secret으로만 사용합니다. D1이나 PWA 응답에 저장·노출하지 않습니다. 연결 확인 요청에서 받은 계정 식별자는 현재 코드상 보관하지 않습니다.</li>
       <li><strong>키워드 검색 결과:</strong> 사용자가 검색을 실행하면 검색어와 Threads 공개 게시물의 게시물 ID, 사용자명, 본문, 링크, 게시 시각 및 수집·열람·저장·숨김 상태를 D1에 저장합니다.</li>
+      <li><strong>공개 AI·개발 트렌드:</strong> 관리자가 직접 새로고침할 때 Hacker News 공식 API, arXiv RSS 및 Cloudflare 공식 RSS에서 공개된 제목, 설명, 분류, 원문 URL, 게시·발표 시각과 수집 시각을 D1에 저장합니다. 자동 수집은 실행하지 않습니다.</li>
       <li><strong>사용자가 입력한 콘텐츠 및 운영 이력:</strong> 등록한 원문, AI 초안·수정본, 후보·예약·게시 상태와 작업 이력, 서비스 설정 및 AI 사용량·오류 코드를 기능 제공과 운영을 위해 처리합니다. AI 작업 입력은 선택된 제공자와 비동기 작업 방식에 따라 D1 작업 큐에 일시 저장될 수 있습니다.</li>
     </ul>
 
     <h2>2. 이용 목적</h2>
-    <p>본인 Threads 계정 연결 확인, 사용자가 직접 실행한 키워드 검색 결과의 표시·관리, 사용자가 명시적으로 요청한 콘텐츠 요약·초안 생성, 후보 승인 및 예약·게시 처리, 인증과 장애 분석에 사용합니다. 검색은 사용자의 명시적 동작으로만 시작되며 자동 좋아요·팔로우·답글은 제공하지 않습니다.</p>
+    <p>본인 Threads 계정 연결 확인, 사용자가 직접 실행한 키워드 검색 결과의 표시·관리, 사용자가 직접 갱신한 공식 공개 트렌드 목록, 사용자가 명시적으로 요청한 콘텐츠 요약·초안 생성, 후보 승인 및 예약·게시 처리, 인증과 장애 분석에 사용합니다. 공개 트렌드 수집과 Threads 검색은 사용자의 명시적 동작으로만 시작됩니다. 자동 좋아요·팔로우·답글은 제공하지 않습니다.</p>
 
     <h2>3. 처리 위탁 및 외부 전송</h2>
     <ul>
       <li><strong>Cloudflare:</strong> Worker 실행, D1 저장 및 Workers AI를 선택한 요청의 추론에 사용합니다.</li>
+      <li><strong>공개 트렌드 출처:</strong> 사용자가 수동 갱신을 누를 때 Hacker News 공식 공개 API, arXiv RSS/Atom, Cloudflare 공식 RSS를 읽습니다. 이 출처에는 SocialAI의 관리자 정보나 AI 입력을 전송하지 않습니다.</li>
       <li><strong>Meta / Threads:</strong> 연결 확인, 사용자가 요청한 키워드 검색 및 승인된 게시 작업을 위해 API 요청을 전송합니다. 검색 결과는 Meta가 제공한 공개 게시물 정보입니다.</li>
       <li><strong>AI 제공자:</strong> AI 처리를 사용자가 요청한 경우 현재 선택된 Cloudflare Workers AI, 설정된 HTTPS Self-hosted provider, 또는 연결된 Local AI Agent/사용자 PC의 Ollama로 해당 작업 내용을 전송할 수 있습니다. AI 기능을 실행하지 않은 콘텐츠 입력은 AI로 보내지 않습니다.</li>
     </ul>
@@ -37,6 +39,7 @@
 
     <h2>4. 보관 및 삭제</h2>
     <p>검색 결과는 Growth Studio의 탐색 화면에서 개별 또는 전체 삭제할 수 있습니다. 삭제 작업은 D1의 해당 검색 결과 및 그 결과 ID에 연결된 상태 이벤트를 삭제합니다. 검색 결과를 초안에 복사했거나 후보·예약·게시 기록에 저장한 내용은 별도 데이터이므로 이 삭제만으로 제거되지 않습니다. 후보의 휴지통 이동은 소프트 삭제이며, 게시 기록과 Threads에 이미 게시된 글도 별도로 남습니다.</p>
+    <p>공개 AI·개발 트렌드의 저장 목록은 Growth Studio → 탐색 → AI·개발 트렌드 → “저장 목록 삭제”에서 로그인한 운영자가 수동 삭제할 수 있습니다. 이 작업은 해당 공개 피드 캐시만 삭제하고, 이미 만든 초안·후보·예약·게시 이력은 보존합니다. 자동 만료 기간은 설정되어 있지 않습니다.</p>
     <p>코드 확인 기준으로 검색 결과 외의 원재료, 후보, 초안, 게시·감사 기록에는 공통 자동 만료 기간이나 일괄 계정 삭제 기능이 현재 제공되지 않습니다. 후보 삭제는 소프트 삭제이므로 원래 행과 이력이 남을 수 있습니다. Google 세션은 7일 뒤 인증에 사용할 수 없지만 세션 이력 행의 별도 자동 정리는 확인되지 않았습니다. AI 캐시는 만료 시각이 지난 항목을 다음 AI 작업 중 정리합니다.</p>
     <p>검색 결과 외 데이터 삭제 요청을 위한 운영자 문의처는 App Review 제출 전에 확정·게시해야 합니다. Cloudflare D1의 플랫폼 백업/복구 이력은 요금제별 Cloudflare Time Travel 정책에 따라 삭제 직후에도 복구 가능 기간이 있을 수 있습니다.</p>
 
@@ -44,10 +47,10 @@
     <p>관리 API는 Google 로그인 또는 설정된 관리자 인증으로 보호합니다. Threads 및 AI 공급자 비밀 키는 Worker Secret으로 관리하고 D1에 저장하지 않습니다. 브라우저로 토큰을 전달하지 않으며, 요청에 대한 입력 검증과 민감정보 필터를 적용합니다.</p>
 
     <h2>6. 권리 행사 및 문의</h2>
-    <p>저장된 검색 결과는 로그인한 운영자가 Growth Studio에서 직접 삭제할 수 있습니다. 그 밖의 개인정보 열람·정정·삭제 요청과 문의를 위한 운영자 연락처는 아직 확정되지 않았습니다. 실제 App Review 또는 타인 이용을 시작하기 전에 운영자가 유효한 문의처를 기재해야 합니다.</p>
+    <p>저장된 Threads 검색 결과와 공개 트렌드 캐시는 로그인한 운영자가 Growth Studio에서 직접 삭제할 수 있습니다. 그 밖의 개인정보 열람·정정·삭제 요청과 문의를 위한 운영자 연락처는 아직 확정되지 않았습니다. 실제 App Review 또는 타인 이용을 시작하기 전에 운영자가 유효한 문의처를 기재해야 합니다.</p>
 
     <h2>Privacy summary (English)</h2>
-    <p>SocialAI is a personal content-management tool. It processes the administrator's Google account email and hashed session records; Threads credentials held as Cloudflare Worker Secrets; user-entered source text, drafts, candidates and operational history; and, when the administrator manually searches, public Threads post identifiers, usernames, text, URLs and timestamps. The app sends content to an AI provider only when the administrator explicitly requests AI processing. Depending on configuration, that provider may be Cloudflare Workers AI, a configured HTTPS provider, or the administrator's connected Local AI Agent and Ollama PC. Saved keyword-search results can be deleted individually or in bulk in Growth Studio. Copies placed in drafts, candidates, schedules, or publication history are separate and are not removed by deleting a search result. The controller's legal identity, country and contact details must be supplied by the operator before App Review; they are intentionally not fabricated here.</p>
+    <p>SocialAI is a personal content-management tool. It processes the administrator's Google account email and hashed session records; Threads credentials held as Cloudflare Worker Secrets; user-entered source text, drafts, candidates and operational history; public Threads search results when manually requested; and public trend titles, descriptions, links and dates fetched on demand from Hacker News, arXiv and Cloudflare. The app sends content to an AI provider only when the administrator explicitly requests AI processing. Depending on configuration, that provider may be Cloudflare Workers AI, a configured HTTPS provider, or the administrator's connected Local AI Agent and Ollama PC. Threads search results and public trend cache can be deleted in Growth Studio. Copies placed in drafts, candidates, schedules, or publication history are separate and remain. The controller's legal identity, country and contact details must be supplied by the operator before App Review; they are intentionally not fabricated here.</p>
 
     <footer class="policy-footer"><a href="/data-deletion">데이터 삭제 안내</a> · <a href="/">SocialAI로 돌아가기</a></footer>
   </main>

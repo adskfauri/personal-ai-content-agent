@@ -17,6 +17,7 @@
 
     <h2>저장되는 데이터</h2>
     <p>관리자가 직접 실행한 Threads 키워드 검색에서 받은 공개 게시물의 ID, 사용자명, 본문, permalink, 게시·수집 시각과 확인·저장·숨김 상태가 Cloudflare D1의 Growth Studio 검색 결과에 저장됩니다.</p>
+    <p>관리자가 직접 갱신한 Hacker News 공식 API, arXiv RSS/Atom, Cloudflare 공식 RSS의 공개 제목·설명·분류·원문 링크·게시 시각도 별도 공개 트렌드 캐시에 저장됩니다. 목록 확인만으로 AI는 실행되지 않습니다.</p>
 
     <h2>검색 결과 삭제 방법</h2>
     <ol>
@@ -27,16 +28,23 @@
     <p>두 작업 모두 D1의 검색 결과 행과 그 ID에 연결된 검색 결과 상태 이벤트만 제거합니다. 결과를 복사해 별도로 저장한 초안·추천·후보·예약·게시 이력은 보존되며 이 기능이 삭제하지 않습니다. 이미 Threads에 게시된 글도 삭제하지 않습니다. Meta의 게시물 삭제 기능과는 별도입니다.</p>
     <p>삭제 오류가 표시되면 재시도 전에 화면을 새로고침해 실제 목록 상태를 확인하세요. D1 데이터는 앱 데이터에서 제거되지만 Cloudflare의 플랫폼 복구 이력은 계정의 요금제·정책에 따라 일정 기간 남을 수 있습니다.</p>
 
+    <h2>공개 트렌드 목록 삭제 방법</h2>
+    <ol>
+      <li>SocialAI에 관리자 계정으로 로그인한 뒤 Growth Studio → 탐색을 엽니다.</li>
+      <li>“AI·개발 트렌드” 영역에서 “저장 목록 삭제”를 누르고 확인합니다.</li>
+    </ol>
+    <p>해당 작업은 D1에 저장된 공개 트렌드 캐시와 연결된 트렌드 수집 이벤트만 삭제합니다. 이 소재로 이미 만든 초안·후보·예약·게시 이력은 별도 자료이므로 유지됩니다. 공개 트렌드 캐시에는 자동 만료 기간이 없으며 운영자가 필요할 때 수동 삭제할 수 있습니다.</p>
+
     <h2>Threads 연결 해제</h2>
     <p>앱 운영자는 Cloudflare Worker의 THREADS_ACCESS_TOKEN Secret을 제거해 SocialAI의 Threads API 사용을 중지할 수 있습니다. 이 작업은 SocialAI가 토큰을 더 이상 사용하지 못하게 할 뿐 Meta에서 토큰 권한을 취소하는 것은 아닙니다. Meta 측 연결 권한도 취소하려면 Threads/Meta 계정 설정의 웹사이트 권한 또는 앱 권한 관리에서 burger.ai 연결을 직접 제거해야 합니다.</p>
 
     <h2>그 밖의 삭제 요청</h2>
     <p>현재 앱에는 검색 결과 외의 모든 개인정보를 대상으로 하는 통합 계정 삭제 요청 양식이 없습니다. 초안·후보·예약·로그인 정보 등 다른 데이터의 삭제 요청은 운영자에게 전달해야 하지만, 운영자의 실제 성명·국가·연락처가 아직 확정되지 않아 이 페이지에는 임의의 연락처를 적지 않았습니다. Meta App Review 제출 또는 타인 이용 전에 운영자가 연락처를 확정하고 이곳에 게시해야 합니다.</p>
 
-    <div class="notice policy-notice"><strong>검수 전 확인 사항</strong><br>이 안내는 현재 구현된 검색 결과 개별/전체 삭제만 셀프 서비스로 설명합니다. 전체 SocialAI 계정 및 연계 데이터의 자동 삭제를 제공한다고 주장하지 않습니다.</div>
+    <div class="notice policy-notice"><strong>검수 전 확인 사항</strong><br>이 안내는 Threads 검색 결과와 공개 트렌드 캐시의 개별/전체 삭제만 셀프 서비스로 설명합니다. 전체 SocialAI 계정 및 연계 데이터의 자동 삭제를 제공한다고 주장하지 않습니다.</div>
     <section class="policy-english">
       <h2>English summary</h2>
-      <p>An administrator can delete an individual saved Threads search result or all saved Growth Studio search results from Growth Studio → Explore. The operation removes the selected rows from D1 and their result-state events. It does not delete separate drafts, recommendations, candidates, schedules, publication history, or posts already published on Threads. Removing the Worker token stops SocialAI from using it but does not revoke Meta's authorization; revoke the app connection in Meta/Threads account settings as well. There is currently no unified self-service deletion form for all account data. The operator must provide a verified contact before submitting the app for review.</p>
+      <p>An administrator can delete an individual saved Threads search result or all saved Growth Studio search results from Growth Studio → Explore. The public trend cache from Hacker News, arXiv and Cloudflare can be cleared there as well. These operations do not delete separate drafts, candidates, schedules, publication history, or posts already published on Threads. Removing the Worker token stops SocialAI from using it but does not revoke Meta's authorization; revoke the app connection in Meta/Threads account settings as well. There is currently no unified self-service deletion form for all account data. The operator must provide a verified contact before submitting the app for review.</p>
     </section>
     <footer class="policy-footer"><a href="/privacy">개인정보 처리 안내</a> · <a href="/">SocialAI로 돌아가기</a></footer>
   </main>
