@@ -47,9 +47,10 @@ const migrationFiles = [
   "0006_publish_retries.sql",
   "0007_threads_writing_v2.sql",
   "0008_ai_providers.sql",
-  "0009_google_cloud_run_ai.sql",
   "0009_safety_overrides.sql",
+  "0010_ai_provider_observability.sql",
   "0010_growth_studio.sql",
+  "0012_google_cloud_run_ai.sql",
 ];
 
 let connection: SqliteConnection;
