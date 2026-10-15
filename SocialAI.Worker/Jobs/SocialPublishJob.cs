@@ -41,7 +41,7 @@ public sealed class SocialPublishJob(
                         x.Status == ContentStatus.Failed)
             .Where(x => !x.PublishLogs.Any(log =>
                 log.Platform == platform &&
-                (log.Status == PublishStatus.Success || log.Status == PublishStatus.DryRun)));
+                (log.Status == PublishStatus.Success || log.Status == PublishStatus.DryRun || log.Status == PublishStatus.Uncertain)));
 
         if (sequence.HasValue)
         {
@@ -62,6 +62,13 @@ public sealed class SocialPublishJob(
                 sequence);
             return;
         }
+
+        var previousStatus = content.Status;
+        var claimed = await query.Where(x => x.Id == content.Id)
+            .ExecuteUpdateAsync(update => update.SetProperty(x => x.Status, ContentStatus.Processing), cancellationToken);
+        if (claimed != 1) return;
+        content.Status = ContentStatus.Processing;
+        dbContext.Entry(content).Property(x => x.Status).OriginalValue = ContentStatus.Processing;
 
         var text = string.Equals(platform, "Threads", StringComparison.OrdinalIgnoreCase)
             ? content.ThreadsText
@@ -94,7 +101,7 @@ public sealed class SocialPublishJob(
         {
             logger.LogInformation("{Platform} publication started. ContentId={ContentId}", platform, content.Id);
             result = await publisher.PublishAsync(text, cancellationToken);
-            status = result.Success ? PublishStatus.Success : PublishStatus.Failed;
+            status = result.Success ? PublishStatus.Success : result.Uncertain ? PublishStatus.Uncertain : PublishStatus.Failed;
         }
 
         dbContext.PublishLogs.Add(new PublishLog
@@ -114,6 +121,7 @@ public sealed class SocialPublishJob(
         {
             UpdateContentStatus(content, platform, result.Success);
         }
+        else content.Status = previousStatus;
 
         await dbContext.SaveChangesAsync(cancellationToken);
 

@@ -43,5 +43,6 @@ public enum ContentStatus
     Published,
     PartialFailed,
     Blocked,
-    Failed
+    Failed,
+    Processing
 }

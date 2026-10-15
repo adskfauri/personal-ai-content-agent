@@ -21,6 +21,7 @@ interface GoogleClaims {
 }
 
 const SESSION_COOKIE = "socialai_session";
+const STATE_COOKIE = "socialai_oauth_state";
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
 
 export async function authConfig(request: Request, env: AuthEnv): Promise<Response> {
@@ -57,7 +58,10 @@ export async function startGoogleLogin(request: Request, env: AuthEnv): Promise<
     code_challenge_method: "S256",
     prompt: "select_account",
   }).toString();
-  return Response.redirect(url.toString(), 302);
+  return new Response(null, { status: 302, headers: {
+    Location: url.toString(),
+    "Set-Cookie": `${STATE_COOKIE}=${state}; Path=/api/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+  } });
 }
 
 export async function finishGoogleLogin(request: Request, env: AuthEnv): Promise<Response> {
@@ -65,11 +69,10 @@ export async function finishGoogleLogin(request: Request, env: AuthEnv): Promise
   const url = new URL(request.url);
   const state = url.searchParams.get("state") ?? "";
   const code = url.searchParams.get("code") ?? "";
-  if (!state || !code) return authFailure(url.origin, "로그인 응답이 올바르지 않습니다.");
+  if (!state || !code || cookie(request, STATE_COOKIE) !== state) return authFailure(url.origin, "로그인 응답이 올바르지 않습니다.");
   const stateHash = await sha256(state);
-  const row = await env.DB.prepare(`SELECT nonce,code_verifier,redirect_uri,expires_at_utc FROM oauth_states WHERE state_hash=?`)
+  const row = await env.DB.prepare(`DELETE FROM oauth_states WHERE state_hash=? RETURNING nonce,code_verifier,redirect_uri,expires_at_utc`)
     .bind(stateHash).first<{ nonce: string; code_verifier: string; redirect_uri: string; expires_at_utc: string }>();
-  await env.DB.prepare("DELETE FROM oauth_states WHERE state_hash=?").bind(stateHash).run();
   if (!row || Date.parse(row.expires_at_utc) <= Date.now()) return authFailure(url.origin, "로그인 요청이 만료되었습니다.");
 
   const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
@@ -100,6 +103,7 @@ export async function finishGoogleLogin(request: Request, env: AuthEnv): Promise
     VALUES(?,?,?,?,?)`).bind(await sha256(sessionToken), claims.email, now.toISOString(), expires.toISOString(), now.toISOString()).run();
   const response = new Response(null, { status: 302, headers: { Location: `${url.origin}/#home` } });
   response.headers.append("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_SECONDS}`);
+  response.headers.append("Set-Cookie", `${STATE_COOKIE}=; Path=/api/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
   return response;
 }
 
@@ -139,7 +143,7 @@ function googleEnabled(env: AuthEnv): boolean {
 }
 
 function legacyKeyAllowed(request: Request, env: AuthEnv): boolean {
-  return !googleEnabled(env) || isLocal(request);
+  return env.AUTH_MODE?.toUpperCase() !== "GOOGLE" || isLocal(request);
 }
 
 function isLocal(request: Request): boolean {
@@ -161,6 +165,7 @@ async function readSession(request: Request, env: AuthEnv): Promise<{ email: str
 }
 
 async function verifyGoogleIdToken(token: string, clientId: string): Promise<GoogleClaims | null> {
+  try {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const header = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[0]!))) as { alg?: string; kid?: string };
@@ -176,6 +181,7 @@ async function verifyGoogleIdToken(token: string, clientId: string): Promise<Goo
   const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   if (!validSignature || !["https://accounts.google.com", "accounts.google.com"].includes(claims.iss ?? "") || !audience.includes(clientId) || !claims.exp || claims.exp * 1000 <= Date.now()) return null;
   return claims;
+  } catch { return null; }
 }
 
 function authFailure(origin: string, message: string): Response {
@@ -186,7 +192,7 @@ function cookie(request: Request, name: string): string | null {
   const value = request.headers.get("cookie") ?? "";
   for (const part of value.split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
+    if (key === name) { try { return decodeURIComponent(rest.join("=")); } catch { return null; } }
   }
   return null;
 }

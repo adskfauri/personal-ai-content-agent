@@ -3,7 +3,7 @@ const state = {
   tab: location.hash.replace('#', '').split('/')[0] || 'home', apiKey: localStorage.getItem('socialai-key') || '', config: null,
   dashboard: null, candidateView: localStorage.getItem('socialai-candidate-filter') || 'pending', candidatePage: 1,
   candidates: [], candidateCounts: {}, selected: new Set(), mergeIds: [], mergePreview: null,
-  files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null,
+  files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null, promptEditorBaseline: '',
   growthFlags: null, growthDraftId: null, growthPendingVersion: null, growthRecommendations: [], growthKeywords: [], growthSources: [], growthShowIgnored: false, growthSeries: []
 };
 const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록', growth: 'Growth Studio' };
@@ -366,7 +366,9 @@ async function openSettings() {
 function renderAuthPanel() { const auth = state.auth || {}; $('#auth-status').textContent = auth.authenticated ? `${auth.email} 로그인됨` : auth.googleEnabled ? 'Google 로그인이 필요합니다.' : 'Google 인증 미설정 · 로컬/이전 키 모드'; $('#google-login').hidden = !auth.googleEnabled || auth.authenticated; $('#logout-button').hidden = !auth.authenticated; $('#legacy-key-field').hidden = auth.googleEnabled && !auth.localDevelopment; }
 async function saveSettings() {
   if (!state.auth?.googleEnabled || state.auth.localDevelopment) { state.apiKey = $('#admin-key').value.trim(); localStorage.setItem('socialai-key', state.apiKey); }
+  let promptSaved = false;
   try {
+    if ($('#prompt-content').value !== state.promptEditorBaseline) { await persistPromptDraft(); promptSaved = true; }
     await api('/api/settings', { method: 'PUT', body: JSON.stringify({
       writingStyle: $('#writing-style').value, dailyAiLimit: Number($('#daily-ai-limit').value), batchAiLimit: Number($('#batch-ai-limit').value),
       defaultSlotsKst: $('#default-slots').value.split(',').map(value => value.trim()).filter(Boolean),
@@ -382,13 +384,39 @@ async function saveSettings() {
       autoPublishNoResponse: $('#no-response-publish-enabled').checked, autoMaxPostsPerDay: Number($('#auto-max-posts').value),
       blockedTerms: $('#blocked-terms').value.split(',').map(value => value.trim()).filter(Boolean)
     }) });
-    $('#settings-dialog').close(); toast('설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
-  } catch (error) { toast(error.message, 'danger'); }
+    $('#settings-dialog').close(); toast(promptSaved ? `설정과 Prompt v${state.promptDraftVersion} 초안을 저장했습니다. 운영 적용은 별도 단계입니다.` : '설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
+  } catch (error) { toast(promptSaved ? `Prompt 초안은 저장했지만 설정 저장은 실패했습니다: ${error.message}` : error.message, 'danger'); }
 }
-async function testAiConnection() { const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted'; const provider = $('#ai-provider').value; const model = provider === 'GOOGLE_CLOUD_RUN' ? $('#cloud-run-model').value : $('#ai-model').value.trim(); const endpoint = provider === 'GOOGLE_CLOUD_RUN' ? (model === 'gemma-4-e2b' ? $('#cloud-run-gemma-endpoint').value : $('#cloud-run-qwen-endpoint').value) : $('#self-hosted-endpoint').value; try { const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider, model, endpoint: endpoint.trim() }) }); target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome(); } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; } }
+async function testAiConnection() {
+  const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted';
+  const provider = $('#ai-provider').value;
+  const model = provider === 'GOOGLE_CLOUD_RUN' ? $('#cloud-run-model').value : $('#ai-model').value.trim();
+  const endpoint = provider === 'GOOGLE_CLOUD_RUN'
+    ? (model === 'gemma-4-e2b' ? $('#cloud-run-gemma-endpoint').value : $('#cloud-run-qwen-endpoint').value)
+    : $('#self-hosted-endpoint').value;
+  try {
+    const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider, model, endpoint: endpoint.trim() }) });
+    target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome();
+  } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; }
+}
 function refreshAiProviderControls() { const provider = $('#ai-provider').value; const cloudRun = provider === 'GOOGLE_CLOUD_RUN'; $('#cloud-run-provider-fields').hidden = !cloudRun; $('#cloud-run-model-field').hidden = !cloudRun; $('#generic-ai-model-field').hidden = cloudRun; $('#self-hosted-endpoint-field').hidden = provider !== 'SELF_HOSTED'; }
-function loadPromptEditor() { const key = $('#prompt-key').value; const prompt = (state.prompts || []).find(item => item.prompt_key === key && item.status === 'Active') || (state.prompts || []).find(item => item.prompt_key === key); $('#prompt-content').value = prompt?.content || ''; state.promptDraftVersion = prompt?.status === 'Draft' ? prompt.version : null; $('#prompt-test-result').hidden = true; }
-async function savePromptDraft() { try { const result = await api('/api/prompts', { method: 'POST', body: JSON.stringify({ promptKey: $('#prompt-key').value, content: $('#prompt-content').value }) }); state.promptDraftVersion = result.version; toast(`Prompt v${result.version} 초안을 저장했습니다. 아직 운영에는 적용되지 않았습니다.`, 'success'); } catch (error) { toast(error.message, 'danger'); } }
+function loadPromptEditor() {
+  const key = $('#prompt-key').value;
+  const prompts = (state.prompts || []).filter(item => item.prompt_key === key);
+  const latest = (items, status) => items.filter(item => item.status === status).sort((left, right) => Number(right.version) - Number(left.version))[0];
+  const draft = latest(prompts, 'Draft'); const active = latest(prompts, 'Active');
+  const prompt = draft && Number(draft.version) > Number(active?.version || 0) ? draft : active || draft || prompts.sort((left, right) => Number(right.version) - Number(left.version))[0];
+  $('#prompt-content').value = prompt?.content || ''; state.promptEditorBaseline = prompt?.content || ''; state.promptDraftVersion = prompt?.status === 'Draft' ? prompt.version : null; $('#prompt-test-result').hidden = true;
+}
+async function persistPromptDraft() {
+  const promptKey = $('#prompt-key').value; const content = $('#prompt-content').value;
+  const result = await api('/api/prompts', { method: 'POST', body: JSON.stringify({ promptKey, content }) });
+  state.promptDraftVersion = result.version; state.promptEditorBaseline = result.content;
+  state.prompts = [...(state.prompts || []).filter(item => !(item.prompt_key === promptKey && item.version === result.version)), { prompt_key: promptKey, version: result.version, content: result.content, status: 'Draft' }];
+  $('#prompt-content').value = result.content;
+  return result;
+}
+async function savePromptDraft() { try { const result = await persistPromptDraft(); toast(`Prompt v${result.version} 초안을 저장했습니다. 아직 운영에는 적용되지 않았습니다.`, 'success'); } catch (error) { toast(error.message, 'danger'); } }
 async function testPrompt() { if (!state.promptDraftVersion) return toast('먼저 Prompt 초안을 저장해주세요.', 'danger'); const inboxId = $('#prompt-test-inbox').value.trim(); if (!inboxId) return toast('테스트할 Inbox ID를 입력해주세요.', 'danger'); try { const result = await api(`/api/prompts/${$('#prompt-key').value}/${state.promptDraftVersion}/test`, { method: 'POST', body: JSON.stringify({ inboxId }) }); const target = $('#prompt-test-result'); target.className = 'notice prompt-compare'; target.replaceChildren(); const current = el('div'); current.append(el('strong', '', `현재 v${result.current.version}`), el('p', '', result.current.result)); const draft = el('div'); draft.append(el('strong', '', `새 v${result.draft.version}`), el('p', '', result.draft.result)); target.append(current, draft); target.hidden = false; toast('비교 테스트 완료 · Candidate는 생성하지 않았습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 async function activatePrompt() { if (!state.promptDraftVersion) return toast('적용할 초안 버전이 없습니다.', 'danger'); if (!confirm(`Prompt v${state.promptDraftVersion}을 다음 AI 요청부터 운영에 적용할까요?`)) return; try { await api(`/api/prompts/${$('#prompt-key').value}/${state.promptDraftVersion}/activate`, { method: 'POST', body: '{}' }); const prompts = await api('/api/prompts'); state.prompts = prompts.items; state.promptDraftVersion = null; loadPromptEditor(); toast('운영 Prompt를 변경했습니다. 재배포는 필요하지 않습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 async function logoutApp() { try { await fetch('/api/auth/logout', { method: 'POST' }); location.reload(); } catch (error) { toast(error.message, 'danger'); } }
