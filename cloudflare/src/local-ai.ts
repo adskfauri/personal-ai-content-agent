@@ -47,6 +47,12 @@ export class LocalAiPendingError extends Error {
   constructor(readonly jobId: string) { super("Local AI job queued"); this.name = "LocalAiPendingError"; }
 }
 
+export class LocalAiJobFailedError extends Error {
+  constructor(readonly code: string, message: string, readonly retryable: boolean) {
+    super(message); this.name = "LocalAiJobFailedError";
+  }
+}
+
 export class LocalAiUnavailableError extends Error {
   constructor(readonly code: string, message: string) { super(message); this.name = "LocalAiUnavailableError"; }
 }
@@ -109,6 +115,44 @@ export async function queueGrowthStudioAi(env: LocalAiEnv, action: string, promp
   const job = await enqueueJob(env, { jobType: "GROWTH", action, prompt, maxTokens, modelId,
     idempotencyKey: `growth:${promptKey}`, cacheKey: promptKey });
   throw new LocalAiPendingError(job.id);
+}
+
+/**
+ * Runs a normal SocialAI generation request through the desktop agent's durable queue.
+ * The content API retries the original request after polling; the stable idempotency key
+ * makes that retry consume the completed result instead of scheduling duplicate inference.
+ */
+export async function generateWithLocalAiAgent(env: LocalAiEnv, action: string, prompt: string, maxTokens: number,
+  ensureQuota: () => Promise<void>, selectedModelId?: string, allowDisabled = false): Promise<string> {
+  const settings = await readSettings(env);
+  if (!allowDisabled && settings.enabled !== "true") throw new LocalAiUnavailableError("local_ai_disabled", "Local AI is disabled");
+  const modelId = await resolveModel(env, "DIRECT", selectedModelId || settings.selectedModelId, action);
+  if (!modelId) throw new LocalAiUnavailableError("local_ai_model_unavailable", "선택한 Local AI 모델이 설치되어 있지 않거나 Agent가 오프라인입니다.");
+  const cacheKey = await sha256(`provider:${action}:${modelId}:${prompt}`);
+  const idempotencyKey = `provider:${cacheKey}`;
+  const existing = await env.DB.prepare(`SELECT id,status,result_text,error_code,error_message,retryable FROM local_ai_jobs
+    WHERE idempotency_key=? LIMIT 1`).bind(idempotencyKey).first<Pick<LocalAiJobRow,
+      "id" | "status" | "result_text" | "error_code" | "error_message" | "retryable">>();
+  if (existing) return localAiJobResult(env, existing, idempotencyKey);
+
+  await ensureQuota();
+  const job = await enqueueJob(env, { jobType: "AI_PROVIDER", action, prompt, maxTokens, modelId, idempotencyKey, cacheKey });
+  const created = await env.DB.prepare(`SELECT id,status,result_text,error_code,error_message,retryable FROM local_ai_jobs
+    WHERE id=? LIMIT 1`).bind(job.id).first<Pick<LocalAiJobRow,
+      "id" | "status" | "result_text" | "error_code" | "error_message" | "retryable">>();
+  if (!created) throw new LocalAiUnavailableError("local_ai_job_lost", "Local AI 작업을 확인할 수 없습니다.");
+  return localAiJobResult(env, created, idempotencyKey);
+}
+
+async function localAiJobResult(env: LocalAiEnv,
+  job: Pick<LocalAiJobRow, "id" | "status" | "result_text" | "error_code" | "error_message" | "retryable">,
+  idempotencyKey: string): Promise<string> {
+  if (job.status === "COMPLETED" && job.result_text) return job.result_text;
+  if (job.status === "PENDING" || job.status === "RUNNING") throw new LocalAiPendingError(job.id);
+  await env.DB.prepare("UPDATE local_ai_jobs SET idempotency_key=NULL,updated_at_utc=? WHERE id=? AND idempotency_key=?")
+    .bind(new Date().toISOString(), job.id, idempotencyKey).run();
+  throw new LocalAiJobFailedError(job.error_code || "local_ai_job_failed",
+    job.error_message || "Local AI 작업이 완료되지 않았습니다.", job.retryable === 1);
 }
 
 async function getLocalAiSettings(env: LocalAiEnv): Promise<Response> {

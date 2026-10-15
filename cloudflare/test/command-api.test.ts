@@ -52,6 +52,7 @@ const migrationFiles = [
   "0010_growth_studio.sql",
   "0012_google_cloud_run_ai.sql",
   "0013_local_ai_agent.sql",
+  "0014_disable_cloud_run_provider.sql",
 ];
 
 let connection: SqliteConnection;
@@ -144,79 +145,26 @@ describe("shared Command API integration", () => {
     expect(await bodyOf(accepted)).toMatchObject({ intent: "GET_STATUS", ok: true });
   });
 
-  it("records Cloud Run usage and atomically blocks daily, monthly-request, CPU and memory budgets", async () => {
-    const pair = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
-    const der = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
-    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der))}\n-----END PRIVATE KEY-----`;
-    Object.assign(env, { GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ type: "service_account",
-      client_email: "socialai-test@example.iam.gserviceaccount.com", private_key: pem }) });
-    for (const [key, value] of Object.entries({
-      ai_provider: "GOOGLE_CLOUD_RUN", ai_model: "gemma-4-e2b",
-      google_cloud_run_gemma_endpoint: "https://socialai-budget-test.a.run.app",
-      google_cloud_run_daily_request_limit: "10", google_cloud_run_monthly_request_limit: "10",
-      google_cloud_run_monthly_cpu_seconds_limit: "90000", google_cloud_run_monthly_memory_gib_seconds_limit: "180000",
-    })) connection.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`)
-      .run(key, value, new Date().toISOString());
-
-    const originalFetch = globalThis.fetch;
-    let modelCalls = 0;
-    globalThis.fetch = async (input, init) => {
-      const url = String(input);
-      if (url === "https://oauth2.googleapis.com/token") return Response.json({ id_token: "test-id-token", expires_in: 3600 });
-      if (url === "https://socialai-budget-test.a.run.app/v1/chat/completions") {
-        modelCalls++;
-        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-id-token");
-        return Response.json({ choices: [{ message: { content: JSON.stringify({ posts: [{
-          title: "복잡한 흐름을 나누는 방법",
-          content: "복잡한 기능을 작게 나누면 변경 범위를 좁힐 수 있습니다. 먼저 입력 검증과 실행을 분리하고, 각 단계의 결과를 기록하면 문제가 생겼을 때 원인을 찾고 안전하게 재시도하기 쉬워집니다.",
-        }] }) } }] });
-      }
-      throw new Error(`unexpected fetch ${url}`);
-    };
-    try {
-      const first = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-allowed` });
-      expect(first.status).toBe(201);
-      const success = connection.prepare(`SELECT provider,model,success,reservation_state,duration_ms,cpu_seconds_estimated,
-        memory_gib_seconds_estimated,requested_provider FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN' AND cost_blocked=0`).get() as Record<string, unknown>;
-      expect(success).toMatchObject({ provider: "GOOGLE_CLOUD_RUN", model: "gemma-4-e2b", success: 1,
-        reservation_state: "RECORDED", requested_provider: "GOOGLE_CLOUD_RUN" });
-      expect(Number(success.cpu_seconds_estimated)).toBeGreaterThan(0);
-      expect(Number(success.memory_gib_seconds_estimated)).toBeGreaterThan(0);
-
-      const updateBudget = (key: string, value: number) => connection.prepare(
-        "UPDATE system_settings SET setting_value=?,updated_at_utc=? WHERE setting_key=?")
-        .run(String(value), new Date().toISOString(), key);
-      updateBudget("google_cloud_run_monthly_cpu_seconds_limit", Number(success.cpu_seconds_estimated));
-      const cpuBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-cpu-blocked` });
-      expect(cpuBlocked.status).toBe(429);
-      expect(await bodyOf(cpuBlocked)).toMatchObject({ error: "cloud_run_budget_exceeded", originalPreserved: true });
-
-      updateBudget("google_cloud_run_monthly_cpu_seconds_limit", 90000);
-      updateBudget("google_cloud_run_monthly_memory_gib_seconds_limit", Number(success.memory_gib_seconds_estimated));
-      const memoryBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-memory-blocked` });
-      expect(memoryBlocked.status).toBe(429);
-      expect(await bodyOf(memoryBlocked)).toMatchObject({ error: "cloud_run_budget_exceeded", originalPreserved: true });
-
-      updateBudget("google_cloud_run_monthly_memory_gib_seconds_limit", 180000);
-      updateBudget("google_cloud_run_monthly_request_limit", 1);
-      const monthlyBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-monthly-blocked` });
-      expect(monthlyBlocked.status).toBe(429);
-
-      updateBudget("google_cloud_run_monthly_request_limit", 10);
-      updateBudget("google_cloud_run_daily_request_limit", 1);
-      const dailyBlocked = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} cloudrun-daily-blocked` });
-      expect(dailyBlocked.status).toBe(429);
-      expect(await bodyOf(dailyBlocked)).toMatchObject({ error: "cloud_run_budget_exceeded", originalPreserved: true });
-      expect(modelCalls).toBe(1);
-      const blocked = connection.prepare(`SELECT COUNT(*) count FROM ai_usage WHERE provider='GOOGLE_CLOUD_RUN'
-        AND cost_blocked=1 AND reservation_state='BLOCKED' AND error_code='CLOUD_RUN_LIMIT_EXCEEDED'`).get() as { count: number };
-      expect(blocked.count).toBe(4);
-      const input = connection.prepare(`SELECT COUNT(*) count FROM content_inputs WHERE raw_content LIKE '%cloudrun-%'`).get() as { count: number };
-      expect(input.count).toBe(5);
-    } finally {
-      globalThis.fetch = originalFetch;
+  it("retires legacy Cloud Run selection to Cloudflare and hides its settings", async () => {
+    env.AUTH_MODE = "LEGACY";
+    for (const [key, value] of Object.entries({ ai_provider: "GOOGLE_CLOUD_RUN", ai_model: "gemma-4-e2b",
+      google_cloud_run_gemma_endpoint: "https://unused.a.run.app", google_cloud_run_daily_request_limit: "10" })) {
+      connection.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,?,?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`)
+        .run(key, value, new Date().toISOString());
     }
+    const settings = await bodyOf(await apiRequest("/api/settings"));
+    expect(settings).toMatchObject({ aiProvider: "CLOUDFLARE_WORKERS_AI", aiModel: "test-model" });
+    expect(settings.googleCloudRunGemmaEndpoint).toBeUndefined();
+    expect(settings.google_cloud_run_daily_request_limit).toBeUndefined();
+
+    const first = await call({ intent: "REGISTER_CANDIDATE", sourceType: "Codex", source: `${source} legacy-cloudrun` });
+    expect(first.status).toBe(201);
+    const usage = connection.prepare("SELECT provider,model,success,requested_provider FROM ai_usage ORDER BY created_at_utc DESC LIMIT 1")
+      .get() as Record<string, unknown>;
+    expect(usage).toMatchObject({ provider: "CLOUDFLARE_WORKERS_AI", model: "test-model", success: 1,
+      requested_provider: "CLOUDFLARE_WORKERS_AI" });
+    expect(await apiRequest("/api/settings", "PUT", { aiProvider: "GOOGLE_CLOUD_RUN" })).toMatchObject({ status: 400 });
   });
 
   it("registers, schedules, lists, cancels and skips a candidate through one endpoint", async () => {
@@ -451,6 +399,46 @@ describe("opt-in Local AI Agent queue", () => {
     expect(stored).toMatchObject({ status: "COMPLETED", result: "AI 테스트 응답입니다." });
     const usage = connection.prepare("SELECT provider,model,success,local_ai_job_id FROM ai_usage WHERE local_ai_job_id=?").get(queued.jobId);
     expect(usage).toMatchObject({ provider: "LOCAL_AI_AGENT", model: "gemma4:26b", success: 1, local_ai_job_id: queued.jobId });
+  });
+
+  it("runs the normal Inbox content preview through the selected Local AI model and resumes without duplicate inference", async () => {
+    env.AUTH_MODE = "LEGACY";
+    const inventory = { agentId: "provider-agent-001", displayName: "Mock Provider Agent", runtimeReady: true,
+      models: [{ modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }] };
+    const poll = async () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify(inventory),
+    }), env as never, { waitUntil: () => undefined } as never);
+    await poll();
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+    await apiRequest("/api/settings", "PUT", { aiProvider: "LOCAL_AI_AGENT", aiModel: "gemma4:26b" });
+
+    const inputResponse = await apiRequest("/api/content-inputs", "POST", { sourceType: "Codex", content: source });
+    const inputId = (await bodyOf(inputResponse)).id as string;
+    const generate = () => apiRequest(`/api/content-inputs/${inputId}/generate`, "POST", { confirm: true, mode: "Threads" });
+    const pendingResponse = await generate();
+    expect(pendingResponse.status).toBe(202);
+    const pending = await bodyOf(pendingResponse);
+    const claim = await bodyOf(await poll());
+    expect(claim.job).toMatchObject({ jobId: pending.jobId, modelId: "gemma4:26b", jobType: "AI_PROVIDER" });
+    const result = JSON.stringify({ posts: [{ title: "작은 검증의 힘",
+      content: "AI가 만든 코드는 바로 반영하기보다 작은 테스트로 먼저 검증하는 편이 안전합니다. 실패 지점을 좁히면 수정과 회귀 확인도 훨씬 수월해집니다." }] });
+    const completion = await worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${pending.jobId}/complete`, {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: inventory.agentId, leaseToken: claim.job.leaseToken, status: "COMPLETED", result,
+        metrics: { totalDurationMs: 1400, outputTokens: 40, tokensPerSecond: 28 } }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    expect(completion.status).toBe(200);
+
+    const resumed = await generate();
+    expect(resumed.status).toBe(200);
+    const preview = await bodyOf(resumed);
+    expect(preview.posts[0]).toMatchObject({ title: "작은 검증의 힘" });
+    const save = await apiRequest(`/api/content-inputs/${inputId}/candidates`, "POST", { posts: preview.posts });
+    expect(save.status).toBe(201);
+    expect(connection.prepare("SELECT COUNT(*) AS count FROM local_ai_jobs WHERE job_type='AI_PROVIDER'").get()).toMatchObject({ count: 1 });
+    expect(connection.prepare("SELECT provider,model,success,requested_provider FROM ai_usage WHERE local_ai_job_id=?").get(pending.jobId))
+      .toMatchObject({ provider: "LOCAL_AI_AGENT", model: "gemma4:26b", success: 1, requested_provider: "LOCAL_AI_AGENT" });
   });
 
   it("resumes a Growth Studio request from its completed async job without a second inference", async () => {
