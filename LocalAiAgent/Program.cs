@@ -28,8 +28,9 @@ if (string.IsNullOrWhiteSpace(settings.AgentKey))
 
 using var cancellation = new CancellationTokenSource();
 Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; cancellation.Cancel(); };
-using var workerHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(90) };
-using var ollamaHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(settings.RequestTimeoutSeconds + 30) };
+using var workerHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(90) };
+using var ollamaHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+{ Timeout = TimeSpan.FromSeconds(settings.RequestTimeoutSeconds + 30) };
 var ollama = new OllamaClient(ollamaHttp, settings.OllamaBaseUri);
 var runner = new LocalAiAgentRunner(settings, workerHttp, ollama);
 Console.WriteLine("Local AI Agent started. It only polls the configured HTTPS Worker and calls Ollama on loopback. Press Ctrl+C to stop.");

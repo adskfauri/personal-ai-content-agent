@@ -53,6 +53,8 @@ const migrationFiles = [
   "0012_google_cloud_run_ai.sql",
   "0013_local_ai_agent.sql",
   "0014_disable_cloud_run_provider.sql",
+  "0015_local_ai_model_catalog.sql",
+  "0016_local_ai_job_agent_target.sql",
 ];
 
 let connection: SqliteConnection;
@@ -401,17 +403,84 @@ describe("opt-in Local AI Agent queue", () => {
     expect(usage).toMatchObject({ provider: "LOCAL_AI_AGENT", model: "gemma4:26b", success: 1, local_ai_job_id: queued.jobId });
   });
 
+  it("lets the dashboard manage installed generation and auto-selection eligibility without enabling embeddings", async () => {
+    env.AUTH_MODE = "LEGACY";
+    await worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: "metadata-agent-001", runtimeReady: true, models: [
+        { modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }, { modelId: "nomic-embed-text:latest", sizeBytes: 274_000_000 },
+      ] }),
+    }), env as never, { waitUntil: () => undefined } as never);
+    const editable = await apiRequest("/api/local-ai/models/gemma4%3A26b", "PUT", { displayName: "Gemma 글쓰기",
+      grade: "고급", category: "글쓰기", description: "테스트용 표시", caution: "속도는 별도 측정", recommendedTasks: ["CONTENT_GENERATION"],
+      generationEnabled: true, autoSelect: true });
+    expect(editable.status).toBe(200);
+    expect((await bodyOf(editable)).models.find((model: any) => model.modelId === "gemma4:26b"))
+      .toMatchObject({ displayName: "Gemma 글쓰기", generationEnabled: true, autoSelect: true });
+    const unsafe = await apiRequest("/api/local-ai/models/nomic-embed-text%3Alatest", "PUT", { displayName: "Embedding",
+      grade: "전용", category: "임베딩", description: "검색 전용", caution: "생성 불가", recommendedTasks: ["EMBEDDING"],
+      generationEnabled: true, autoSelect: true });
+    expect(unsafe.status).toBe(400);
+    expect(await bodyOf(unsafe)).toMatchObject({ error: "embedding_model_cannot_generate" });
+    const invalidDefault = await apiRequest("/api/local-ai/settings", "PUT", { selectedModelId: "nomic-embed-text:latest" });
+    expect(invalidDefault.status).toBe(400);
+    expect(await bodyOf(invalidDefault)).toMatchObject({ error: "local_ai_embedding_model_not_generatable" });
+  });
+
+  it("keeps model inventory and queue leases scoped to the explicitly selected Agent", async () => {
+    env.AUTH_MODE = "LEGACY";
+    const inventories = [
+      { agentId: "agent-first-0001", displayName: "First PC", runtimeReady: true, models: [{ modelId: "gemma4:26b", sizeBytes: 18_000 }] },
+      { agentId: "agent-second-01", displayName: "Second PC", runtimeReady: true, models: [{ modelId: "llama3.1:8b", sizeBytes: 4_900 }] },
+    ];
+    const poll = (inventory: typeof inventories[number]) => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify(inventory),
+    }), env as never, { waitUntil: () => undefined } as never);
+    await poll(inventories[0]!);
+    await poll(inventories[1]!);
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
+
+    const firstJob = await bodyOf(await apiRequest("/api/local-ai/jobs", "POST", { modelId: "gemma4:26b", prompt: "first agent only" }));
+    const wrongAgentClaim = await bodyOf(await poll(inventories[1]!));
+    expect(wrongAgentClaim).toMatchObject({ job: null });
+    const firstClaim = await bodyOf(await poll(inventories[0]!));
+    expect(firstClaim.job).toMatchObject({ jobId: firstJob.jobId, modelId: "gemma4:26b" });
+    await worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${firstJob.jobId}/complete`, {
+      method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
+      body: JSON.stringify({ agentId: inventories[0]!.agentId, leaseToken: firstClaim.job.leaseToken,
+        status: "COMPLETED", result: "완료", metrics: {} }),
+    }), env as never, { waitUntil: () => undefined } as never);
+
+    const switched = await bodyOf(await apiRequest("/api/local-ai/settings", "PUT", {
+      activeAgentId: inventories[1]!.agentId, selectedModelId: "llama3.1:8b",
+    }));
+    expect(switched).toMatchObject({ activeAgentId: inventories[1]!.agentId, selectedAgentId: inventories[1]!.agentId });
+    expect(switched.models.find((model: any) => model.modelId === "llama3.1:8b")).toMatchObject({ installed: true });
+    const secondJob = await bodyOf(await apiRequest("/api/local-ai/jobs", "POST", { modelId: "llama3.1:8b", prompt: "second agent only" }));
+    expect((await bodyOf(await poll(inventories[0]!))).job).toBeNull();
+    expect((await bodyOf(await poll(inventories[1]!))).job).toMatchObject({ jobId: secondJob.jobId, modelId: "llama3.1:8b" });
+  });
+
+  it("does not let the Cloudflare Worker call the Ollama loopback endpoint directly", async () => {
+    const sources = await Promise.all(["index.ts", "local-ai.ts", "ai-provider.ts"].map(async (file) =>
+      await readFile(new URL(`../src/${file}`, import.meta.url), "utf8") as string));
+    const literalInternalFetch = /fetch\s*\(\s*[`'\"]https?:\/\/(?:localhost|127\.0\.0\.1|10\.|192\.168\.)/i;
+    expect(sources.join("\n")).not.toMatch(literalInternalFetch);
+    expect(sources.join("\n")).not.toMatch(/fetch\s*\(\s*[`'\"]http:\/\/[^`'\"]*:11434/i);
+  });
+
   it("runs the normal Inbox content preview through the selected Local AI model and resumes without duplicate inference", async () => {
     env.AUTH_MODE = "LEGACY";
     const inventory = { agentId: "provider-agent-001", displayName: "Mock Provider Agent", runtimeReady: true,
-      models: [{ modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }] };
+      models: [{ modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }, { modelId: "llama3.1:8b", sizeBytes: 4_900_000_000 }] };
     const poll = async () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
       method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
       body: JSON.stringify(inventory),
     }), env as never, { waitUntil: () => undefined } as never);
     await poll();
-    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
-    await apiRequest("/api/settings", "PUT", { aiProvider: "LOCAL_AI_AGENT", aiModel: "gemma4:26b" });
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, mode: "QUALITY", selectedModelId: "llama3.1:8b" });
+    await apiRequest("/api/settings", "PUT", { aiProvider: "LOCAL_AI_AGENT", aiModel: "llama3.1:8b" });
 
     const inputResponse = await apiRequest("/api/content-inputs", "POST", { sourceType: "Codex", content: source });
     const inputId = (await bodyOf(inputResponse)).id as string;
@@ -444,8 +513,10 @@ describe("opt-in Local AI Agent queue", () => {
   it("resumes a Growth Studio request from its completed async job without a second inference", async () => {
     env.AUTH_MODE = "LEGACY";
     await apiRequest("/api/growth/settings", "PUT", { enabled: true });
-    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, growthEnabled: true, mode: "DIRECT", selectedModelId: "gemma4:26b" });
-    const inventory = { agentId: "growth-agent-001", displayName: "Mock Agent", runtimeReady: true, models: [{ modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }] };
+    await apiRequest("/api/local-ai/settings", "PUT", { enabled: true, growthEnabled: true, mode: "AUTO", selectedModelId: "gemma4:26b" });
+    const inventory = { agentId: "growth-agent-001", displayName: "Mock Agent", runtimeReady: true, models: [
+      { modelId: "gemma4:26b", sizeBytes: 18_000_000_000 }, { modelId: "qwen3.5:35b-a3b", sizeBytes: 22_000_000_000 },
+    ] };
     const poll = async () => worker.fetch(new Request("https://agent.example/api/local-ai/agent/poll", {
       method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" }, body: JSON.stringify(inventory),
     }), env as never, { waitUntil: () => undefined } as never);
@@ -455,7 +526,7 @@ describe("opt-in Local AI Agent queue", () => {
     expect(queuedResponse.status).toBe(202);
     const queued = await bodyOf(queuedResponse);
     const claim = await bodyOf(await poll());
-    expect(claim.job.jobId).toBe(queued.jobId);
+    expect(claim.job).toMatchObject({ jobId: queued.jobId, modelId: "qwen3.5:35b-a3b", jobType: "GROWTH" });
     await worker.fetch(new Request(`https://agent.example/api/local-ai/agent/jobs/${queued.jobId}/complete`, {
       method: "POST", headers: { "content-type": "application/json", "x-local-ai-agent-key": "agent-secret-for-test" },
       body: JSON.stringify({ agentId: inventory.agentId, leaseToken: claim.job.leaseToken, status: "COMPLETED",

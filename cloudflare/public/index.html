@@ -167,7 +167,7 @@
         <div class="field-grid"><label>기본 Provider<select id="ai-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="SELF_HOSTED">Self-hosted (OpenAI-compatible)</option><option value="LOCAL_AI_AGENT">Local AI Agent (내 PC Ollama)</option></select></label><label id="generic-ai-model-field">기본 Model<input id="ai-model" maxlength="200" placeholder="예: @cf/meta/llama-3.1-8b-instruct"></label><label id="local-ai-provider-model-field" hidden>Local AI 모델<select id="local-ai-provider-model"></select></label></div>
         <label id="self-hosted-endpoint-field">Self-hosted HTTPS Endpoint<input id="self-hosted-endpoint" type="url" placeholder="https://ai.example.com"></label>
         <p id="ai-secret-status" class="notice">인증키는 D1에 저장하지 않습니다. 필요하면 SELF_HOSTED_AI_API_KEY를 Cloudflare Worker Secret으로 등록하세요. Ollama 11434 포트를 인터넷에 직접 공개하지 마세요.</p>
-        <p id="local-ai-provider-help" class="muted" hidden>기본 Inbox·후보 AI 작업이 선택 모델로 Local AI Agent 대기열에 들어갑니다. 요청은 PC의 Agent가 온라인이 될 때 처리됩니다. 모델은 아래 Local AI 설정에서 설치된 모델을 선택하세요.</p>
+        <p id="local-ai-provider-help" class="muted" hidden>Inbox·후보 AI 요청은 아래 모델 선택 방식(Quality/Speed/Auto/Direct)을 따릅니다. 선택한 기본 모델은 Direct 모드에서 사용하며, 실제 처리에는 PC Agent가 온라인이어야 합니다.</p>
         <div class="field-grid"><label>Fallback Provider<select id="ai-fallback-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="NONE">사용 안 함</option></select></label><label>Fallback Model<input id="ai-fallback-model" maxlength="200" placeholder="기본 Workers AI 모델"></label></div>
         <label class="inline-check"><input id="ai-fallback-enabled" type="checkbox"> Self-hosted 일시 장애 시 Cloudflare로 전환 (timeout / 연결 실패 / 5xx만)</label>
         <div class="button-row"><button type="button" id="ai-test-connection" class="secondary">연결 테스트</button><span id="ai-test-result" class="muted" role="status"></span></div>
@@ -176,7 +176,9 @@
         <div class="section-heading"><div><p class="kicker">LOCAL AI AGENT</p><h3 id="local-ai-heading">내 PC Ollama 연결</h3></div><button type="button" id="local-ai-refresh" class="text-button">상태 새로고침</button></div>
         <p id="local-ai-status" class="notice">Local AI 설정을 확인하고 있습니다.</p>
         <div class="field-grid"><label class="inline-check"><input id="local-ai-enabled" type="checkbox"> Local AI 사용</label><label class="inline-check"><input id="local-ai-growth-enabled" type="checkbox"> Growth Studio에서 사용</label></div>
+        <div class="field-grid"><label>기본 Agent<select id="local-ai-agent"></select></label><span class="muted">Agent를 바꾸면 해당 PC의 모델 목록과 새 작업 대상만 전환됩니다. 실행·자동 시작 설정은 변경하지 않습니다.</span></div>
         <div class="field-grid"><label>모델 선택 방식<select id="local-ai-mode"><option value="QUALITY">품질 우선</option><option value="SPEED">속도 우선</option><option value="AUTO">작업별 자동 선택</option><option value="DIRECT">직접 선택 모델</option></select></label><label>기본 모델<select id="local-ai-model"></select></label></div>
+        <p id="local-ai-mode-help" class="muted" role="status"></p>
         <label class="inline-check"><input id="local-ai-fallback-enabled" type="checkbox"> Ollama 장애 후 재시도 소진 시 Cloudflare Workers AI로 대체 (추가 무료 사용량 사용)</label>
         <div class="button-row"><button type="button" id="local-ai-save" class="primary">Local AI 설정 저장</button><span id="local-ai-queue" class="muted" role="status"></span></div>
         <details class="local-ai-model-details"><summary>모델 등급·용도·설치 상태</summary><div id="local-ai-model-list" class="local-ai-model-list"></div></details>

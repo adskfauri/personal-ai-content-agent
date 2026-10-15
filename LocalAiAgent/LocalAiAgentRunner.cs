@@ -7,7 +7,9 @@ namespace SocialAI.LocalAiAgent;
 public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient workerHttp, OllamaClient ollama, string? agentId = null)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private readonly string _agentId = agentId ?? Guid.NewGuid().ToString("N");
+    private readonly string _agentId = agentId ?? AgentIdentityStore.GetOrCreate();
+    private string? _lastInventoryFingerprint;
+    private DateTimeOffset? _lastInventoryReportedUtc;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -23,7 +25,15 @@ public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient worker
                     runtimeError = "OLLAMA_UNAVAILABLE";
                 }
 
-                var job = await PollAsync(models, runtimeError, cancellationToken);
+                var fingerprint = models is null ? null : InventoryFingerprint(models);
+                var shouldReportInventory = models is not null && (fingerprint != _lastInventoryFingerprint
+                    || _lastInventoryReportedUtc is null || DateTimeOffset.UtcNow - _lastInventoryReportedUtc >= TimeSpan.FromMinutes(15));
+                var job = await PollAsync(shouldReportInventory ? models : null, runtimeError, cancellationToken);
+                if (shouldReportInventory)
+                {
+                    _lastInventoryFingerprint = fingerprint;
+                    _lastInventoryReportedUtc = DateTimeOffset.UtcNow;
+                }
                 if (job is not null)
                 {
                     await ProcessJobAsync(job, models ?? [], cancellationToken);
@@ -47,14 +57,15 @@ public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient worker
 
     private async Task<AgentJob?> PollAsync(IReadOnlyList<OllamaModel>? models, string? runtimeError, CancellationToken cancellationToken)
     {
-        var request = new
+        var request = new Dictionary<string, object?>
         {
-            agentId = _agentId,
-            displayName = "Local AI Agent",
-            runtimeReady = models is not null,
-            errorCode = runtimeError,
-            models = models?.Select(model => new { modelId = model.ModelId, sizeBytes = model.SizeBytes, modifiedAtUtc = model.ModifiedAtUtc }).ToArray(),
+            ["agentId"] = _agentId,
+            ["displayName"] = "Local AI Agent",
+            ["runtimeReady"] = runtimeError is null,
         };
+        if (runtimeError is not null) request["errorCode"] = runtimeError;
+        if (models is not null) request["models"] = models.Select(model => new
+            { modelId = model.ModelId, sizeBytes = model.SizeBytes, modifiedAtUtc = model.ModifiedAtUtc }).ToArray();
         using var response = await PostAsync("api/local-ai/agent/poll", request, cancellationToken);
         if (response.StatusCode == HttpStatusCode.Unauthorized) throw new AgentAuthenticationException();
         if (!response.IsSuccessStatusCode) throw new HttpRequestException("SocialAI Agent poll failed with HTTP " + (int)response.StatusCode);
@@ -129,6 +140,10 @@ public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient worker
         request.Headers.Add("X-Local-AI-Agent-Key", settings.AgentKey);
         return await workerHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
     }
+
+    private static string InventoryFingerprint(IReadOnlyList<OllamaModel> models) => string.Join("\n", models
+        .OrderBy(model => model.ModelId, StringComparer.Ordinal)
+        .Select(model => $"{model.ModelId}\t{model.SizeBytes}\t{model.ModifiedAtUtc?.ToUniversalTime():O}"));
 
     private sealed class PollResponse { public PollJob? Job { get; init; } }
     private sealed class PollJob

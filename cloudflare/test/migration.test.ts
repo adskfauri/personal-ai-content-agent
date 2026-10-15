@@ -9,6 +9,8 @@ const files = [
   "0005_zero_touch_gap_filler.sql", "0006_publish_retries.sql", "0007_threads_writing_v2.sql", "0008_ai_providers.sql", "0009_safety_overrides.sql",
   "0010_ai_provider_observability.sql", "0010_growth_studio.sql", "0012_google_cloud_run_ai.sql", "0013_local_ai_agent.sql",
   "0014_disable_cloud_run_provider.sql",
+  "0015_local_ai_model_catalog.sql",
+  "0016_local_ai_job_agent_target.sql",
 ];
 
 describe("additive D1 migrations", () => {
@@ -31,6 +33,10 @@ describe("additive D1 migrations", () => {
     expect(database.prepare("PRAGMA table_info(local_ai_agents)").all().map((row: any) => row.name)).toContain("runtime_ready");
     expect(database.prepare("SELECT setting_value FROM system_settings WHERE setting_key='local_ai_enabled'").get()).toMatchObject({ setting_value: "false" });
     expect(database.prepare("SELECT generation_enabled FROM local_ai_model_metadata WHERE model_id='nomic-embed-text:latest'").get()).toMatchObject({ generation_enabled: 0 });
+    expect(database.prepare("SELECT grade,auto_select FROM local_ai_model_metadata WHERE model_id='qwen3.5:27b'").get())
+      .toMatchObject({ grade: "최고급 · 미검증", auto_select: 0 });
+    expect(database.prepare("SELECT generation_enabled,auto_select FROM local_ai_model_metadata WHERE model_id='gpt-oss:20b'").get())
+      .toMatchObject({ generation_enabled: 1, auto_select: 0 });
     expect(database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='candidate_reservation_update'").get()).toBeTruthy();
     expect(database.prepare("PRAGMA foreign_key_check").all()).toHaveLength(0);
   });
@@ -59,7 +65,7 @@ describe("additive D1 migrations", () => {
 
   it("retires Cloud Run settings and selection without deleting AI history", async () => {
     const database = new DatabaseSync(":memory:"); databases.push(database);
-    for (const file of files.slice(0, -1)) database.exec(await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
+    for (const file of files.slice(0, files.indexOf("0014_disable_cloud_run_provider.sql"))) database.exec(await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
     database.prepare("UPDATE system_settings SET setting_value='GOOGLE_CLOUD_RUN' WHERE setting_key='ai_provider'").run();
     database.prepare("UPDATE system_settings SET setting_value='gemma-4-e2b' WHERE setting_key='ai_model'").run();
     database.prepare("INSERT INTO ai_usage(id,usage_date,model,purpose,created_at_utc,provider,success,usage_month) VALUES('old','2026-10-15','gemma-4-e2b','test',CURRENT_TIMESTAMP,'GOOGLE_CLOUD_RUN',1,'2026-10')").run();
@@ -68,6 +74,21 @@ describe("additive D1 migrations", () => {
     expect(database.prepare("SELECT setting_value FROM system_settings WHERE setting_key='ai_model'").get()).toMatchObject({ setting_value: "@cf/meta/llama-3.2-3b-instruct" });
     expect(database.prepare("SELECT COUNT(*) count FROM system_settings WHERE setting_key LIKE 'google_cloud_run_%'").get()).toMatchObject({ count: 0 });
     expect(database.prepare("SELECT id,provider FROM ai_usage WHERE id='old'").get()).toMatchObject({ id: "old", provider: "GOOGLE_CLOUD_RUN" });
+  });
+
+  it("adds Agent targeting without changing jobs already in the queue", async () => {
+    const database = new DatabaseSync(":memory:"); databases.push(database);
+    for (const file of files.slice(0, files.indexOf("0016_local_ai_job_agent_target.sql"))) {
+      database.exec(await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
+    }
+    const now = new Date().toISOString();
+    database.prepare(`INSERT INTO local_ai_jobs(id,job_type,action,model_id,prompt,max_tokens,temperature,status,attempts,max_attempts,
+      available_at_utc,created_at_utc,updated_at_utc) VALUES('old-job','TEST','TEST','gemma4:26b','source',8,.4,'PENDING',0,3,?,?,?)`)
+      .run(now, now, now);
+    database.exec(await readFile(new URL("../migrations/0016_local_ai_job_agent_target.sql", import.meta.url), "utf8"));
+    expect(database.prepare("SELECT id,status,target_agent_id FROM local_ai_jobs WHERE id='old-job'").get())
+      .toMatchObject({ id: "old-job", status: "PENDING", target_agent_id: null });
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toHaveLength(0);
   });
 
   it("rolls back a candidate change when its slot is already reserved", async () => {

@@ -5,11 +5,12 @@ public sealed record AgentSettings
     public AgentSettings(Uri apiBaseUri, Uri ollamaBaseUri, string agentKey, bool enabled,
         int pollIntervalSeconds, int requestTimeoutSeconds)
     {
-        if (apiBaseUri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(apiBaseUri.UserInfo) || !string.IsNullOrEmpty(apiBaseUri.Fragment))
-            throw new InvalidOperationException("SocialAI Worker URL must use HTTPS and must not contain credentials or a fragment.");
+        if (apiBaseUri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(apiBaseUri.UserInfo)
+            || !string.IsNullOrEmpty(apiBaseUri.Query) || !string.IsNullOrEmpty(apiBaseUri.Fragment))
+            throw new InvalidOperationException("SocialAI Worker URL must use HTTPS and must not contain credentials, a query, or a fragment.");
         if (ollamaBaseUri.Scheme != Uri.UriSchemeHttp || !ollamaBaseUri.IsLoopback || ollamaBaseUri.Port != 11434 || !string.IsNullOrEmpty(ollamaBaseUri.UserInfo))
             throw new InvalidOperationException("Ollama must use HTTP loopback on port 11434; remote endpoints are forbidden.");
-        if (pollIntervalSeconds is < 2 or > 60) throw new ArgumentOutOfRangeException(nameof(pollIntervalSeconds));
+        if (pollIntervalSeconds is < 30 or > 60) throw new ArgumentOutOfRangeException(nameof(pollIntervalSeconds));
         if (requestTimeoutSeconds is < 30 or > 900) throw new ArgumentOutOfRangeException(nameof(requestTimeoutSeconds));
         ApiBaseUri = apiBaseUri; OllamaBaseUri = ollamaBaseUri; AgentKey = agentKey;
         Enabled = enabled; PollIntervalSeconds = pollIntervalSeconds; RequestTimeoutSeconds = requestTimeoutSeconds;
@@ -44,7 +45,7 @@ public sealed record AgentSettings
             key = WindowsCredentialStore.Read();
         }
 
-        var poll = ParseBoundedInt("SOCIALAI_LOCAL_AI_POLL_SECONDS", 5, 2, 60);
+        var poll = ParseBoundedInt("SOCIALAI_LOCAL_AI_POLL_SECONDS", 30, 30, 60);
         var timeout = ParseBoundedInt("SOCIALAI_LOCAL_AI_TIMEOUT_SECONDS", 600, 30, 900);
         return new AgentSettings(apiUri, ollamaUri, key ?? string.Empty,
             string.Equals(Environment.GetEnvironmentVariable("SOCIALAI_LOCAL_AI_ENABLED"), "true", StringComparison.OrdinalIgnoreCase),

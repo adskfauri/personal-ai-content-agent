@@ -73,7 +73,9 @@ const benchmarkPrompts: Record<string, { title: string; action: string; prompt: 
 };
 
 export async function routeLocalAiUserApi(request: Request, env: LocalAiEnv, url: URL): Promise<Response | null> {
-  if (url.pathname === "/api/local-ai/settings" && request.method === "GET") return getLocalAiSettings(env);
+  if (url.pathname === "/api/local-ai/settings" && request.method === "GET") {
+    return getLocalAiSettings(env, url.searchParams.get("agentId") ?? undefined);
+  }
   if (url.pathname === "/api/local-ai/settings" && request.method === "PUT") return saveLocalAiSettings(request, env);
   if (url.pathname === "/api/local-ai/jobs" && request.method === "POST") return createUserJob(request, env);
   if (url.pathname === "/api/local-ai/benchmarks/run" && request.method === "POST") return createBenchmarkJob(request, env);
@@ -112,7 +114,7 @@ export async function queueGrowthStudioAi(env: LocalAiEnv, action: string, promp
   }
   const promptKey = await sha256(`${action}:${prompt}`);
   const modelId = await resolveModel(env, settings.mode, settings.selectedModelId, action);
-  const job = await enqueueJob(env, { jobType: "GROWTH", action, prompt, maxTokens, modelId,
+  const job = await enqueueJob(env, { jobType: "GROWTH", action, prompt, maxTokens, modelId, targetAgentId: await readActiveAgentId(env),
     idempotencyKey: `growth:${promptKey}`, cacheKey: promptKey });
   throw new LocalAiPendingError(job.id);
 }
@@ -126,7 +128,9 @@ export async function generateWithLocalAiAgent(env: LocalAiEnv, action: string, 
   ensureQuota: () => Promise<void>, selectedModelId?: string, allowDisabled = false): Promise<string> {
   const settings = await readSettings(env);
   if (!allowDisabled && settings.enabled !== "true") throw new LocalAiUnavailableError("local_ai_disabled", "Local AI is disabled");
-  const modelId = await resolveModel(env, "DIRECT", selectedModelId || settings.selectedModelId, action);
+  // Connection tests explicitly target the model picked in the test control. Normal
+  // SocialAI requests honor the configured QUALITY / SPEED / AUTO / DIRECT policy.
+  const modelId = await resolveModel(env, allowDisabled ? "DIRECT" : settings.mode, selectedModelId || settings.selectedModelId, action);
   if (!modelId) throw new LocalAiUnavailableError("local_ai_model_unavailable", "선택한 Local AI 모델이 설치되어 있지 않거나 Agent가 오프라인입니다.");
   const cacheKey = await sha256(`provider:${action}:${modelId}:${prompt}`);
   const idempotencyKey = `provider:${cacheKey}`;
@@ -136,7 +140,8 @@ export async function generateWithLocalAiAgent(env: LocalAiEnv, action: string, 
   if (existing) return localAiJobResult(env, existing, idempotencyKey);
 
   await ensureQuota();
-  const job = await enqueueJob(env, { jobType: "AI_PROVIDER", action, prompt, maxTokens, modelId, idempotencyKey, cacheKey });
+  const job = await enqueueJob(env, { jobType: "AI_PROVIDER", action, prompt, maxTokens, modelId,
+    targetAgentId: await readActiveAgentId(env), idempotencyKey, cacheKey });
   const created = await env.DB.prepare(`SELECT id,status,result_text,error_code,error_message,retryable FROM local_ai_jobs
     WHERE id=? LIMIT 1`).bind(job.id).first<Pick<LocalAiJobRow,
       "id" | "status" | "result_text" | "error_code" | "error_message" | "retryable">>();
@@ -155,11 +160,19 @@ async function localAiJobResult(env: LocalAiEnv,
     job.error_message || "Local AI 작업이 완료되지 않았습니다.", job.retryable === 1);
 }
 
-async function getLocalAiSettings(env: LocalAiEnv): Promise<Response> {
+async function getLocalAiSettings(env: LocalAiEnv, previewAgentId?: string): Promise<Response> {
   const settings = await readSettings(env);
-  const agent = await env.DB.prepare(`SELECT agent_id,display_name,last_seen_utc,runtime_ready,last_error FROM local_ai_agents
-    ORDER BY last_seen_utc DESC LIMIT 1`).first<{ agent_id: string; display_name: string; last_seen_utc: string; runtime_ready: number; last_error: string | null }>();
-  const installed = await readInstalledModels(env);
+  const agentsResult = await env.DB.prepare(`SELECT a.agent_id,a.display_name,a.last_seen_utc,a.runtime_ready,a.last_error,
+    EXISTS(SELECT 1 FROM local_ai_jobs j WHERE j.agent_id=a.agent_id AND j.status='RUNNING') AS busy
+    FROM local_ai_agents a
+    ORDER BY last_seen_utc DESC`).all<{ agent_id: string; display_name: string; last_seen_utc: string; runtime_ready: number; last_error: string | null; busy: number }>();
+  const agents = agentsResult.results;
+  const activeAgentId = await readSetting(env, "local_ai_active_agent_id", "");
+  const selectedAgentId = previewAgentId && agents.some((item) => item.agent_id === previewAgentId)
+    ? previewAgentId
+    : activeAgentId && agents.some((item) => item.agent_id === activeAgentId) ? activeAgentId : agents[0]?.agent_id ?? "";
+  const agent = agents.find((item) => item.agent_id === selectedAgentId) ?? null;
+  const installed = await readInstalledModels(env, selectedAgentId);
   const metadata = await readMetadata(env);
   const models = await mergeInventory(env, metadata, installed);
   const queue = await env.DB.prepare(`SELECT
@@ -170,11 +183,20 @@ async function getLocalAiSettings(env: LocalAiEnv): Promise<Response> {
     .first<{ pending: number | null; running: number | null; failed: number | null }>();
   const lastSeen = agent?.last_seen_utc ? Date.parse(agent.last_seen_utc) : 0;
   return json({ enabled: settings.enabled === "true", growthEnabled: settings.growthEnabled === "true",
-    mode: settings.mode, selectedModelId: settings.selectedModelId,
+    mode: settings.mode, selectedModelId: settings.selectedModelId, activeAgentId: activeAgentId || selectedAgentId,
+    selectedAgentId, agents: agents.map((item) => {
+      const online = Date.now() - Date.parse(item.last_seen_utc) <= 90_000;
+      const runtimeReady = item.runtime_ready === 1;
+      return { id: item.agent_id, name: item.display_name, lastSeenUtc: item.last_seen_utc, online, runtimeReady,
+        status: !online ? "OFFLINE" : !runtimeReady ? "ERROR" : item.busy ? "BUSY" : "ONLINE", lastError: item.last_error };
+    }),
     fallbackEnabled: settings.fallbackEnabled === "true", agentKeyConfigured: Boolean(env.LOCAL_AI_AGENT_KEY),
     agent: agent ? { id: agent.agent_id, name: agent.display_name, lastSeenUtc: agent.last_seen_utc,
-      online: Number.isFinite(lastSeen) && Date.now() - lastSeen <= 45_000,
-      runtimeReady: agent.runtime_ready === 1, lastError: agent.last_error } : null,
+      online: Number.isFinite(lastSeen) && Date.now() - lastSeen <= 90_000,
+      runtimeReady: agent.runtime_ready === 1,
+      status: !Number.isFinite(lastSeen) || Date.now() - lastSeen > 90_000 ? "OFFLINE"
+        : agent.runtime_ready !== 1 ? "ERROR" : agent.busy ? "BUSY" : "ONLINE",
+      lastError: agent.last_error } : null,
     models, queue: { pending: Number(queue?.pending ?? 0), running: Number(queue?.running ?? 0), failed: Number(queue?.failed ?? 0) } });
 }
 
@@ -198,6 +220,13 @@ async function saveLocalAiSettings(request: Request, env: LocalAiEnv): Promise<R
     if (typeof body.selectedModelId !== "string" || body.selectedModelId.length > 200) return json({ error: "invalid_local_ai_model" }, 400);
     allowed.local_ai_selected_model = body.selectedModelId;
   }
+  if (body.activeAgentId !== undefined) {
+    if (typeof body.activeAgentId !== "string" || !/^[\w.-]{8,80}$/.test(body.activeAgentId)) return json({ error: "invalid_local_ai_agent" }, 400);
+    const agent = await env.DB.prepare("SELECT 1 AS found FROM local_ai_agents WHERE agent_id=? LIMIT 1")
+      .bind(body.activeAgentId).first<{ found: number }>();
+    if (!agent) return json({ error: "local_ai_agent_not_found" }, 404);
+    allowed.local_ai_active_agent_id = body.activeAgentId;
+  }
   if (body.fallbackEnabled !== undefined) {
     if (typeof body.fallbackEnabled !== "boolean") return json({ error: "invalid_local_ai_fallback" }, 400);
     allowed.local_ai_fallback_enabled = String(body.fallbackEnabled);
@@ -212,10 +241,18 @@ async function saveLocalAiSettings(request: Request, env: LocalAiEnv): Promise<R
     return json({ error: "enable_local_ai_first" }, 400);
   }
   if (allowed.local_ai_selected_model) {
-    const found = await env.DB.prepare(`SELECT 1 AS found FROM local_ai_agent_models WHERE model_id=? LIMIT 1`)
-      .bind(allowed.local_ai_selected_model).first<{ found: number }>();
-    const known = (await readMetadata(env)).some((item) => item.modelId === allowed.local_ai_selected_model);
+    const targetAgentId = allowed.local_ai_active_agent_id ?? await readSetting(env, "local_ai_active_agent_id", "");
+    const found = targetAgentId
+      ? await env.DB.prepare(`SELECT 1 AS found FROM local_ai_agent_models WHERE agent_id=? AND model_id=? LIMIT 1`)
+        .bind(targetAgentId, allowed.local_ai_selected_model).first<{ found: number }>()
+      : null;
+    const metadata = await readMetadata(env);
+    const selectedMetadata = metadata.find((item) => item.modelId === allowed.local_ai_selected_model);
+    const known = Boolean(selectedMetadata);
     if (!found && !known) return json({ error: "unknown_local_ai_model" }, 400);
+    if (selectedMetadata?.generationEnabled === false || /embed|embedding/i.test(allowed.local_ai_selected_model)) {
+      return json({ error: "local_ai_embedding_model_not_generatable" }, 400);
+    }
   }
   const now = new Date().toISOString();
   await env.DB.batch(Object.entries(allowed).map(([key, value]) => env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc)
@@ -237,7 +274,7 @@ async function createUserJob(request: Request, env: LocalAiEnv): Promise<Respons
   if (!modelId) return json({ error: "local_ai_agent_or_selected_model_unavailable" }, 503);
   try {
     const job = await enqueueJob(env, { jobType: "TEST", action, prompt, maxTokens: boundedInteger(body.maxTokens, 128, 8, 1000),
-      modelId, idempotencyKey: validIdempotencyKey(body.idempotencyKey) });
+      modelId, targetAgentId: await readActiveAgentId(env), idempotencyKey: validIdempotencyKey(body.idempotencyKey) });
     return json({ jobId: job.id, modelId: job.modelId, status: job.status }, 202);
   } catch (error) { return errorResponse(error); }
 }
@@ -253,13 +290,13 @@ async function createBenchmarkJob(request: Request, env: LocalAiEnv): Promise<Re
   if (!scenario) return json({ error: "invalid_benchmark_scenario" }, 400);
   try {
     const job = await enqueueJob(env, { jobType: "BENCHMARK", action: scenario.action, prompt: scenario.prompt,
-      maxTokens: 500, modelId, idempotencyKey: validIdempotencyKey(body.idempotencyKey) });
+      maxTokens: 500, modelId, targetAgentId: await readActiveAgentId(env), idempotencyKey: validIdempotencyKey(body.idempotencyKey) });
     return json({ jobId: job.id, modelId, scenario: body.scenario, title: scenario.title, status: job.status }, 202);
   } catch (error) { return errorResponse(error); }
 }
 
 async function enqueueJob(env: LocalAiEnv, input: { jobType: string; action: string; prompt: string; maxTokens: number; modelId: string;
-  idempotencyKey?: string; cacheKey?: string }): Promise<{ id: string; modelId: string; status: string }> {
+  targetAgentId?: string | null; idempotencyKey?: string; cacheKey?: string }): Promise<{ id: string; modelId: string; status: string }> {
   const safety = sanitize(input.prompt, await blockedTerms(env));
   if (safety.reasons.length) throw new LocalAiUnavailableError("local_ai_privacy_blocked", "민감정보가 포함된 입력은 Local AI로 전송하지 않습니다.");
   const active = await env.DB.prepare(`SELECT COUNT(*) AS count FROM local_ai_jobs WHERE status IN ('PENDING','RUNNING')`)
@@ -267,10 +304,10 @@ async function enqueueJob(env: LocalAiEnv, input: { jobType: string; action: str
   if (Number(active?.count ?? 0) >= 20) throw new LocalAiUnavailableError("local_ai_queue_full", "Local AI 대기 작업이 가득 찼습니다.");
   const id = crypto.randomUUID(); const now = new Date().toISOString();
   try {
-    await env.DB.prepare(`INSERT INTO local_ai_jobs(id,job_type,action,model_id,prompt,max_tokens,temperature,status,attempts,max_attempts,
+    await env.DB.prepare(`INSERT INTO local_ai_jobs(id,job_type,action,model_id,target_agent_id,prompt,max_tokens,temperature,status,attempts,max_attempts,
       available_at_utc,idempotency_key,cache_key,created_at_utc,updated_at_utc)
-      VALUES(?,?,?,?,?,?,0.4,'PENDING',0,3,?,?,?,?,?)`)
-      .bind(id, input.jobType, input.action, input.modelId, safety.sanitizedContent, input.maxTokens,
+      VALUES(?,?,?,?,?,?,?,0.4,'PENDING',0,3,?,?,?,?,?)`)
+      .bind(id, input.jobType, input.action, input.modelId, input.targetAgentId ?? null, safety.sanitizedContent, input.maxTokens,
         now, input.idempotencyKey ?? null, input.cacheKey ?? null, now, now).run();
   } catch (error) {
     if (input.idempotencyKey) {
@@ -317,14 +354,22 @@ async function updateLocalAiMetadata(modelId: string, request: Request, env: Loc
     || typeof body.description !== "string" || body.description.length > 500
     || !Array.isArray(body.recommendedTasks) || body.recommendedTasks.length > 12
     || body.recommendedTasks.some((item: unknown) => typeof item !== "string" || item.length > 64)
-    || typeof body.caution !== "string" || body.caution.length > 400) return json({ error: "invalid_model_metadata" }, 400);
+    || typeof body.caution !== "string" || body.caution.length > 400
+    || (body.generationEnabled !== undefined && typeof body.generationEnabled !== "boolean")
+    || (body.autoSelect !== undefined && typeof body.autoSelect !== "boolean")) return json({ error: "invalid_model_metadata" }, 400);
+  const existing = (await readMetadata(env)).find((item) => item.modelId === modelId);
+  const generationEnabled = body.generationEnabled ?? existing?.generationEnabled ?? !/embed|embedding/i.test(modelId);
+  const autoSelect = body.autoSelect ?? existing?.autoSelect ?? false;
+  if (/embed|embedding/i.test(modelId) && generationEnabled) return json({ error: "embedding_model_cannot_generate" }, 400);
+  if (autoSelect && !generationEnabled) return json({ error: "auto_select_requires_generation" }, 400);
   const now = new Date().toISOString();
   await env.DB.prepare(`INSERT INTO local_ai_model_metadata(model_id,display_name,grade,category,description,recommended_tasks_json,
-    caution,generation_enabled,auto_select,sort_order,updated_at_utc) VALUES(?,?,?,?,?,?,?,1,0,1000,?)
+    caution,generation_enabled,auto_select,sort_order,updated_at_utc) VALUES(?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(model_id) DO UPDATE SET display_name=excluded.display_name,grade=excluded.grade,category=excluded.category,
     description=excluded.description,recommended_tasks_json=excluded.recommended_tasks_json,caution=excluded.caution,
-    updated_at_utc=excluded.updated_at_utc`)
-    .bind(modelId, body.displayName.trim(), body.grade, body.category, body.description.trim(), JSON.stringify(body.recommendedTasks), body.caution.trim(), now).run();
+    generation_enabled=excluded.generation_enabled,auto_select=excluded.auto_select,updated_at_utc=excluded.updated_at_utc`)
+    .bind(modelId, body.displayName.trim(), body.grade, body.category, body.description.trim(), JSON.stringify(body.recommendedTasks),
+      body.caution.trim(), generationEnabled ? 1 : 0, autoSelect ? 1 : 0, existing?.sortOrder ?? 1000, now).run();
   return getLocalAiSettings(env);
 }
 
@@ -344,6 +389,8 @@ async function pollAgent(request: Request, env: LocalAiEnv): Promise<Response> {
     env.DB.prepare(`INSERT INTO local_ai_agents(agent_id,display_name,last_seen_utc,runtime_ready,last_error,created_at_utc,updated_at_utc)
       VALUES(?,?,?,?,?,?,?) ON CONFLICT(agent_id) DO UPDATE SET display_name=excluded.display_name,last_seen_utc=excluded.last_seen_utc,
       runtime_ready=excluded.runtime_ready,last_error=excluded.last_error,updated_at_utc=excluded.updated_at_utc`).bind(agentId, displayName, now, runtimeReady ? 1 : 0, runtimeError, now, now),
+    env.DB.prepare(`INSERT OR IGNORE INTO system_settings(setting_key,setting_value,updated_at_utc)
+      VALUES('local_ai_active_agent_id',?,?)`).bind(agentId, now),
     env.DB.prepare(`UPDATE local_ai_jobs SET status=CASE WHEN attempts>=max_attempts THEN 'FAILED' ELSE 'PENDING' END,
       agent_id=NULL,lease_token=NULL,lease_expires_at_utc=NULL,error_code='AGENT_LEASE_EXPIRED',retryable=1,
       error_message='Agent lease expired; the job was recovered for a bounded retry.',updated_at_utc=?
@@ -358,18 +405,20 @@ async function pollAgent(request: Request, env: LocalAiEnv): Promise<Response> {
       VALUES(?,?,?,?,?)`).bind(agentId, item.modelId, item.sizeBytes, item.modifiedAtUtc ?? null, now));
   }
   await env.DB.batch(statements);
-  if (await readSetting(env, "local_ai_enabled", "false") !== "true") return json({ job: null, enabled: false, pollAfterSeconds: 5 });
-  if (!runtimeReady) return json({ job: null, enabled: true, runtimeReady: false, pollAfterSeconds: 15 });
-
+  if (await readSetting(env, "local_ai_enabled", "false") !== "true") return json({ job: null, enabled: false, pollAfterSeconds: 30 });
+  if (!runtimeReady) return json({ job: null, enabled: true, runtimeReady: false, pollAfterSeconds: 30 });
   const leaseToken = crypto.randomUUID(); const leaseExpires = new Date(Date.now() + 20 * 60_000).toISOString();
   const claimed = await env.DB.prepare(`UPDATE local_ai_jobs SET status='RUNNING',attempts=attempts+1,agent_id=?,lease_token=?,
     lease_expires_at_utc=?,started_at_utc=COALESCE(started_at_utc,?),updated_at_utc=?
     WHERE id=(SELECT id FROM local_ai_jobs WHERE status='PENDING' AND available_at_utc<=?
-      AND NOT EXISTS(SELECT 1 FROM local_ai_jobs WHERE status='RUNNING') ORDER BY created_at_utc LIMIT 1)
+      AND NOT EXISTS(SELECT 1 FROM local_ai_jobs WHERE status='RUNNING')
+      AND (target_agent_id IS NULL OR target_agent_id=?)
+      AND EXISTS(SELECT 1 FROM local_ai_agent_models WHERE agent_id=? AND model_id=local_ai_jobs.model_id)
+      ORDER BY created_at_utc LIMIT 1)
       AND status='PENDING'
     RETURNING id,job_type,action,model_id,prompt,max_tokens,temperature,attempts`)
-    .bind(agentId, leaseToken, leaseExpires, now, now, now).first<Record<string, unknown>>();
-  if (!claimed) return json({ job: null, enabled: true, pollAfterSeconds: 5 });
+    .bind(agentId, leaseToken, leaseExpires, now, now, now, agentId, agentId).first<Record<string, unknown>>();
+  if (!claimed) return json({ job: null, enabled: true, pollAfterSeconds: 30 });
   return json({ enabled: true, pollAfterSeconds: 1, job: { jobId: claimed.id, jobType: claimed.job_type,
     action: claimed.action, modelId: claimed.model_id, prompt: claimed.prompt, maxTokens: claimed.max_tokens,
     temperature: claimed.temperature, attempt: claimed.attempts, leaseToken, leaseExpiresAtUtc: leaseExpires } });
@@ -452,11 +501,21 @@ async function resolveModel(env: LocalAiEnv, mode: LocalAiMode, selectedModelId:
   return modelId;
 }
 
-async function readInstalledModels(env: LocalAiEnv): Promise<InstalledLocalAiModel[]> {
+async function readInstalledModels(env: LocalAiEnv, agentId?: string): Promise<InstalledLocalAiModel[]> {
+  const selectedAgentId = agentId ?? await readSetting(env, "local_ai_active_agent_id", "");
   const rows = await env.DB.prepare(`SELECT am.model_id,am.size_bytes,am.modified_at_utc FROM local_ai_agent_models am
-    JOIN local_ai_agents a ON a.agent_id=am.agent_id WHERE a.last_seen_utc=(SELECT MAX(last_seen_utc) FROM local_ai_agents)
-    ORDER BY am.size_bytes`).all<{ model_id: string; size_bytes: number; modified_at_utc: string | null }>();
+    JOIN local_ai_agents a ON a.agent_id=am.agent_id
+    WHERE am.agent_id=COALESCE(NULLIF(?,''),(SELECT agent_id FROM local_ai_agents ORDER BY last_seen_utc DESC LIMIT 1))
+    ORDER BY am.size_bytes`).bind(selectedAgentId).all<{ model_id: string; size_bytes: number; modified_at_utc: string | null }>();
   return rows.results.map((row) => ({ modelId: row.model_id, sizeBytes: row.size_bytes, modifiedAtUtc: row.modified_at_utc }));
+}
+
+async function readActiveAgentId(env: LocalAiEnv): Promise<string | null> {
+  const configured = await readSetting(env, "local_ai_active_agent_id", "");
+  if (configured) return configured;
+  const latest = await env.DB.prepare("SELECT agent_id FROM local_ai_agents ORDER BY last_seen_utc DESC LIMIT 1")
+    .first<{ agent_id: string }>();
+  return latest?.agent_id ?? null;
 }
 
 async function readMetadata(env: LocalAiEnv): Promise<LocalAiModelMetadata[]> {

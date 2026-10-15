@@ -27,7 +27,7 @@ describe("Local AI model catalog and routing", () => {
     ];
     expect(selectLocalAiModel("QUALITY", "gemma4:31b", "GROWTH_REWRITE", LOCAL_AI_MODEL_CATALOG, installed)).toBe("gemma4:26b");
     expect(selectLocalAiModel("SPEED", "", "SUMMARY", LOCAL_AI_MODEL_CATALOG, installed)).toBe("llama3.1:8b");
-    expect(selectLocalAiModel("AUTO", "", "TECHNICAL_ANALYSIS", LOCAL_AI_MODEL_CATALOG, installed)).toBe("gemma4:26b");
+    expect(selectLocalAiModel("AUTO", "", "TECHNICAL_ANALYSIS", LOCAL_AI_MODEL_CATALOG, installed)).toBe("llama3.1:8b");
     expect(selectLocalAiModel("DIRECT", "unknown:latest", "TEST", LOCAL_AI_MODEL_CATALOG, installed)).toBe("unknown:latest");
     expect(selectLocalAiModel("DIRECT", "nomic-embed-text:latest", "TEST", LOCAL_AI_MODEL_CATALOG, installed)).toBeNull();
   });
@@ -40,5 +40,15 @@ describe("Local AI model catalog and routing", () => {
     expect(selectLocalAiModel("SPEED", "", "GENERAL_DRAFT", LOCAL_AI_MODEL_CATALOG, installed,
       [{ modelId: "gemma4:31b", tokensPerSecond: 8 }, { modelId: "llama3.1:8b", tokensPerSecond: 3 }]))
       .toBe("gemma4:31b");
+  });
+
+  it("keeps quality-first and task-auto routing distinct", () => {
+    const metadata = [
+      { modelId: "high:latest", displayName: "High", grade: "최고급", category: "general", description: "", recommendedTasks: ["CONTENT_GENERATION"], caution: "", generationEnabled: true, autoSelect: true, sortOrder: 1 },
+      { modelId: "summary:latest", displayName: "Summary", grade: "중간", category: "summary", description: "", recommendedTasks: ["CONTENT_SUMMARY"], caution: "", generationEnabled: true, autoSelect: true, sortOrder: 2 },
+    ];
+    const installed = metadata.map((model) => ({ modelId: model.modelId, sizeBytes: 1000, modifiedAtUtc: null }));
+    expect(selectLocalAiModel("QUALITY", "", "CONTENT_SUMMARY", metadata, installed)).toBe("high:latest");
+    expect(selectLocalAiModel("AUTO", "", "CONTENT_SUMMARY", metadata, installed)).toBe("summary:latest");
   });
 });

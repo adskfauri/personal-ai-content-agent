@@ -76,9 +76,31 @@ public sealed class OllamaClientTests
     public void RequiresHttpsForTheWorkerAndKeepsTheAgentDisabledUnlessExplicitlyEnabled()
     {
         Assert.Throws<InvalidOperationException>(() => new AgentSettings(new Uri("http://worker.example"),
-            new Uri("http://127.0.0.1:11434"), "secret", true, 5, 600));
+            new Uri("http://127.0.0.1:11434"), "secret", true, 30, 600));
         Assert.False(new AgentSettings(new Uri("https://worker.example"), new Uri("http://127.0.0.1:11434"),
-            "secret", false, 5, 600).Enabled);
+            "secret", false, 30, 600).Enabled);
+        Assert.Throws<InvalidOperationException>(() => new AgentSettings(new Uri("https://worker.example?redirect=1"),
+            new Uri("http://127.0.0.1:11434"), "secret", false, 30, 600));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AgentSettings(new Uri("https://worker.example"),
+            new Uri("http://127.0.0.1:11434"), "secret", false, 15, 600));
+    }
+
+    [Fact]
+    public void PersistsTheSameOpaqueAgentIdentityAcrossRestarts()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "SocialAI-AgentIdentityTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var first = AgentIdentityStore.GetOrCreate(directory);
+            var second = AgentIdentityStore.GetOrCreate(directory);
+
+            Assert.Equal(first, second);
+            Assert.Matches("^[a-f0-9]{32}$", first);
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
     }
 
     private static HttpResponseMessage Json(string value) => new(HttpStatusCode.OK)

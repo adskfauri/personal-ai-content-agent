@@ -351,8 +351,8 @@ async function openSettings() {
   $('#settings-dialog').showModal();
   loadLocalAiPanel().catch(error => { $('#local-ai-status').textContent = `Local AI 상태를 불러오지 못했습니다: ${error.message}`; });
 }
-async function loadLocalAiPanel() {
-  const data = await api('/api/local-ai/settings');
+async function loadLocalAiPanel(previewAgentId = '') {
+  const data = await api(`/api/local-ai/settings${previewAgentId ? `?agentId=${encodeURIComponent(previewAgentId)}` : ''}`);
   state.localAiSettings = data;
   $('#local-ai-enabled').checked = data.enabled;
   $('#local-ai-growth-enabled').checked = data.growthEnabled;
@@ -360,9 +360,20 @@ async function loadLocalAiPanel() {
   $('#local-ai-fallback-enabled').checked = data.fallbackEnabled;
   $('#local-ai-fallback-enabled').disabled = !data.enabled;
   $('#local-ai-mode').value = data.mode || 'QUALITY';
+  updateLocalAiModeHelp();
+  const agentSelect = $('#local-ai-agent'); agentSelect.replaceChildren();
+  for (const item of data.agents || []) {
+    const stateName = item.status === 'ONLINE' ? '온라인' : item.status === 'BUSY' ? '작업 중' : item.status === 'ERROR' ? '오류' : '오프라인';
+    agentSelect.add(new Option(`${item.name} · ${stateName}`, item.id));
+  }
+  if (!agentSelect.options.length) agentSelect.add(new Option('Agent 연결 후 선택 가능', ''));
+  agentSelect.value = data.selectedAgentId || '';
+  agentSelect.disabled = !(data.agents || []).length;
   $('#local-ai-queue').textContent = `대기 ${data.queue.pending} · 실행 ${data.queue.running} · 실패 ${data.queue.failed}`;
   const agent = data.agent;
-  const agentState = !agent?.online ? '오프라인' : agent.runtimeReady ? '온라인 · Ollama 준비됨' : `연결됨 · Ollama 응답 없음${agent.lastError ? ` (${agent.lastError})` : ''}`;
+  const agentState = agent?.status === 'BUSY' ? '작업 처리 중'
+    : agent?.status === 'ERROR' ? `Agent 오류 · Ollama 응답 없음${agent.lastError ? ` (${agent.lastError})` : ''}`
+      : agent?.status === 'ONLINE' ? '온라인 · Ollama 준비됨' : '오프라인';
   $('#local-ai-status').textContent = `${agentState} · Worker Secret ${data.agentKeyConfigured ? '등록됨' : '미등록'}${agent?.lastSeenUtc ? ` · 마지막 신호 ${fmt(agent.lastSeenUtc)}` : ''}`;
   $('#local-ai-status').className = `notice ${agent?.online && agent.runtimeReady && data.agentKeyConfigured ? 'success' : ''}`;
   const modelSelect = $('#local-ai-model'); modelSelect.replaceChildren();
@@ -395,7 +406,8 @@ function renderLocalAiModels(models) {
     card.append(heading, el('p', '', model.description), el('p', 'muted', `추천: ${(model.recommendedTasks || []).join(' · ') || '용도 미분류'}${model.sizeBytes ? ` · ${formatBytes(model.sizeBytes)}` : ''}`));
     if (model.caution) card.append(el('p', 'muted', `주의: ${model.caution}`));
     if (model.benchmark?.result_status === 'MEASURED') card.append(el('p', 'success', `실측 ${Number(model.benchmark.tokens_per_second || 0).toFixed(2)} tokens/s · ${Math.round(model.benchmark.total_duration_ms || 0)}ms`));
-    const editor = el('details', 'local-ai-model-editor'); editor.append(el('summary', '', '표시 정보 편집'));
+    if (!model.installed) { target.append(card); continue; }
+    const editor = el('details', 'local-ai-model-editor'); editor.append(el('summary', '', '모델 사용 및 표시 정보 편집'));
     const fields = {};
     for (const [key, label, value, maxLength] of [
       ['displayName','표시명',model.displayName,80], ['grade','등급',model.grade,32], ['category','분류',model.category,48],
@@ -404,12 +416,20 @@ function renderLocalAiModels(models) {
       const field = el('label', '', label); const input = key === 'description' || key === 'caution' ? el('textarea') : el('input');
       input.value = value || ''; input.maxLength = maxLength; field.append(input); editor.append(field); fields[key] = input;
     }
-    editor.append(button('모델 표시 정보 저장', async () => {
+    const generationEnabled = el('input'); generationEnabled.type = 'checkbox'; generationEnabled.checked = model.generationEnabled;
+    const autoSelect = el('input'); autoSelect.type = 'checkbox'; autoSelect.checked = model.autoSelect;
+    const generationLabel = el('label', 'inline-check', 'AI 생성에 사용'); generationLabel.prepend(generationEnabled);
+    const autoSelectLabel = el('label', 'inline-check', '품질/속도/자동 선택 후보로 사용'); autoSelectLabel.prepend(autoSelect);
+    editor.append(generationLabel, autoSelectLabel);
+    generationEnabled.addEventListener('change', () => { if (!generationEnabled.checked) autoSelect.checked = false; });
+    autoSelect.addEventListener('change', () => { if (autoSelect.checked) generationEnabled.checked = true; });
+    editor.append(button('모델 사용 정보 저장', async () => {
       try {
         await api(`/api/local-ai/models/${encodeURIComponent(model.modelId)}`, { method: 'PUT', body: JSON.stringify({
           displayName: fields.displayName.value, grade: fields.grade.value, category: fields.category.value,
           description: fields.description.value, caution: fields.caution.value,
           recommendedTasks: fields.recommendedTasks.value.split(',').map(value => value.trim()).filter(Boolean),
+          generationEnabled: generationEnabled.checked, autoSelect: autoSelect.checked,
         }) });
         await loadLocalAiPanel(); toast('모델 표시 정보를 저장했습니다.', 'success');
       } catch (error) { toast(error.message, 'danger'); }
@@ -421,9 +441,12 @@ function formatBytes(value) { const bytes = Number(value); if (!Number.isFinite(
 async function saveLocalAiSettings() {
   const buttonElement = $('#local-ai-save'); buttonElement.disabled = true;
   try {
+    const selectedModelId = $('#local-ai-model').value;
+    const activeAgentId = $('#local-ai-agent').value;
     const result = await api('/api/local-ai/settings', { method: 'PUT', body: JSON.stringify({ enabled: $('#local-ai-enabled').checked,
       growthEnabled: $('#local-ai-growth-enabled').checked, fallbackEnabled: $('#local-ai-fallback-enabled').checked,
-      mode: $('#local-ai-mode').value, selectedModelId: $('#local-ai-model').value }) });
+      mode: $('#local-ai-mode').value, ...(activeAgentId ? { activeAgentId } : {}),
+      ...(selectedModelId ? { selectedModelId } : {}) }) });
     state.localAiSettings = result; state.aiProviderModel = result.selectedModelId;
     if ($('#ai-provider').value === 'LOCAL_AI_AGENT') $('#ai-model').value = result.selectedModelId;
     await loadLocalAiPanel(); toast('Local AI 설정을 저장했습니다. Agent 자동 실행이나 모델 다운로드는 하지 않았습니다.', 'success');
@@ -501,8 +524,8 @@ async function saveSettings() {
     const model = provider === 'LOCAL_AI_AGENT' ? $('#local-ai-provider-model').value : $('#ai-model').value.trim();
     if (provider === 'LOCAL_AI_AGENT') {
       if (!model) throw new Error('Local AI Agent에 연결하고 생성 모델을 설치한 뒤 선택해주세요.');
-      $('#local-ai-model').value = model; $('#local-ai-mode').value = 'DIRECT'; $('#local-ai-enabled').checked = true;
-      await api('/api/local-ai/settings', { method: 'PUT', body: JSON.stringify({ enabled: true, mode: 'DIRECT', selectedModelId: model,
+      $('#local-ai-model').value = model; $('#local-ai-enabled').checked = true;
+      await api('/api/local-ai/settings', { method: 'PUT', body: JSON.stringify({ enabled: true, selectedModelId: model,
         growthEnabled: $('#local-ai-growth-enabled').checked, fallbackEnabled: $('#local-ai-fallback-enabled').checked }) });
     }
     await api('/api/settings', { method: 'PUT', body: JSON.stringify({
@@ -529,6 +552,15 @@ async function testAiConnection() {
   } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; }
 }
 function refreshAiProviderControls() { const provider = $('#ai-provider').value; const local = provider === 'LOCAL_AI_AGENT'; $('#local-ai-provider-model-field').hidden = !local; $('#local-ai-provider-help').hidden = !local; $('#generic-ai-model-field').hidden = local; $('#self-hosted-endpoint-field').hidden = provider !== 'SELF_HOSTED'; }
+function updateLocalAiModeHelp() {
+  const guidance = {
+    QUALITY: '자동 선택 허용 모델 중 초기 등급을 우선합니다. 등급은 벤치마크 점수가 아니며 실제 품질을 보장하지 않습니다.',
+    SPEED: '최근 실측 tokens/s가 있으면 가장 빠른 모델, 측정 전에는 저장 크기가 작은 모델을 우선합니다.',
+    AUTO: '요청 작업과 모델의 추천 용도가 맞는지를 먼저 보고, 같으면 등급과 우선순위를 사용합니다.',
+    DIRECT: '아래 기본 모델을 그대로 사용합니다. 설치되지 않았거나 생성 금지된 모델은 작업을 받지 않습니다.',
+  };
+  $('#local-ai-mode-help').textContent = guidance[$('#local-ai-mode').value] || guidance.QUALITY;
+}
 function loadPromptEditor() {
   const key = $('#prompt-key').value;
   const prompts = (state.prompts || []).filter(item => item.prompt_key === key);
@@ -817,13 +849,15 @@ $('#selection-clear').addEventListener('click', () => { state.selected.clear(); 
 $('#ai-provider').addEventListener('change', refreshAiProviderControls);
 $('#local-ai-provider-model').addEventListener('change', () => {
   state.aiProviderModel = $('#local-ai-provider-model').value;
-  $('#local-ai-model').value = state.aiProviderModel; $('#local-ai-mode').value = 'DIRECT';
+  $('#local-ai-model').value = state.aiProviderModel;
 });
 $('#local-ai-model').addEventListener('change', () => {
   const model = $('#local-ai-model').value; if (!model) return;
   $('#local-ai-provider-model').value = model; state.aiProviderModel = model;
-  if ($('#local-ai-mode').value !== 'DIRECT') $('#local-ai-mode').value = 'DIRECT';
 });
+$('#local-ai-mode').addEventListener('change', updateLocalAiModeHelp);
+$('#local-ai-agent').addEventListener('change', () => loadLocalAiPanel($('#local-ai-agent').value)
+  .catch(error => { $('#local-ai-status').textContent = `Agent 모델 목록을 불러오지 못했습니다: ${error.message}`; }));
 $('#local-ai-refresh').addEventListener('click', () => loadLocalAiPanel().catch(error => toast(error.message, 'danger')));
 $('#local-ai-save').addEventListener('click', saveLocalAiSettings);
 $('#local-ai-enabled').addEventListener('change', () => { const enabled = $('#local-ai-enabled').checked; $('#local-ai-growth-enabled').disabled = !enabled; $('#local-ai-fallback-enabled').disabled = !enabled; if (!enabled) { $('#local-ai-growth-enabled').checked = false; $('#local-ai-fallback-enabled').checked = false; } });
