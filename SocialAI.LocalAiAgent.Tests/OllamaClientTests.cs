@@ -45,6 +45,7 @@ public sealed class OllamaClientTests
             Assert.Equal("/api/chat", request.RequestUri?.AbsolutePath);
             var body = request.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
             Assert.Contains("\"stream\":false", body);
+            Assert.Contains("\"think\":false", body);
             Assert.Contains("\"model\":\"gemma4:26b\"", body);
             Assert.Contains("Only a fixed prompt", body);
             Assert.DoesNotContain("tools", body);

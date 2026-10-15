@@ -107,7 +107,7 @@ export async function localAiGrowthEnabled(env: LocalAiEnv): Promise<boolean> {
     && await readSetting(env, "local_ai_growth_enabled", "false") === "true";
 }
 
-export async function queueGrowthStudioAi(env: LocalAiEnv, action: string, prompt: string, maxTokens: number): Promise<never> {
+export async function queueGrowthStudioAi(env: LocalAiEnv, action: string, prompt: string, maxTokens: number): Promise<string> {
   const settings = await readSettings(env);
   if (settings.enabled !== "true" || settings.growthEnabled !== "true") {
     throw new LocalAiUnavailableError("local_ai_disabled", "Local AI is disabled");
@@ -116,6 +116,18 @@ export async function queueGrowthStudioAi(env: LocalAiEnv, action: string, promp
   const modelId = await resolveModel(env, settings.mode, settings.selectedModelId, action);
   const job = await enqueueJob(env, { jobType: "GROWTH", action, prompt, maxTokens, modelId, targetAgentId: await readActiveAgentId(env),
     idempotencyKey: `growth:${promptKey}`, cacheKey: promptKey });
+  if (job.status === "COMPLETED") {
+    const completed = await env.DB.prepare("SELECT result_text FROM local_ai_jobs WHERE id=? AND status='COMPLETED'")
+      .bind(job.id).first<{ result_text: string | null }>();
+    if (completed?.result_text) return completed.result_text;
+    throw new LocalAiJobFailedError("LOCAL_AI_EMPTY_RESULT", "Completed Local AI job did not contain a result.", false);
+  }
+  if (["FAILED", "CANCELLED", "EXPIRED"].includes(job.status)) {
+    const failed = await env.DB.prepare(`SELECT error_code,error_message,retryable FROM local_ai_jobs WHERE id=?`)
+      .bind(job.id).first<{ error_code: string | null; error_message: string | null; retryable: number }>();
+    throw new LocalAiJobFailedError(failed?.error_code || "LOCAL_AI_JOB_FAILED",
+      failed?.error_message || "Local AI job did not complete.", failed?.retryable === 1);
+  }
   throw new LocalAiPendingError(job.id);
 }
 

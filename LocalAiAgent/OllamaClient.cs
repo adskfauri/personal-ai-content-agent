@@ -44,6 +44,9 @@ public sealed class OllamaClient
         {
             model = job.ModelId,
             messages = new[] { new { role = "user", content = job.Prompt } },
+            // Gemma 4 can spend a short output budget entirely in its hidden thinking channel,
+            // leaving message.content empty. Agent jobs need a user-facing result in content.
+            think = false,
             stream = false,
             keep_alive = "5m",
             options = new { num_predict = job.MaxTokens, temperature = job.Temperature },

@@ -4,11 +4,24 @@ This is an opt-in .NET 10 process that polls the existing SocialAI Worker over H
 
 ## Approval boundary
 
-The current machine is company-owned. Do not run the Agent against the personal SocialAI service, send company content, update Ollama, pull models, or register a startup task until the organization explicitly approves those actions. Source/build/mock validation does not require starting Ollama or making network requests.
+The current machine is company-owned. On 2026-10-15, the user explicitly confirmed that the organization approved operating a personal AI development environment on this PC, including the Local AI Agent communicating with the personal SocialAI Worker to exchange the installed-model inventory and AI test results. The user also confirmed authority to attest to that approval. Based on this user-provided confirmation, the Local AI Agent may be run for that stated scope.
+
+This approval does not authorize sending company content, changing company-managed settings, installing/pulling/deleting Ollama models, registering automatic startup, or publishing to Threads. Keep Worker authentication in Windows Credential Manager and Cloudflare Worker Secrets; keep Ollama bound to loopback. Do not expose prompts or API keys in logs or reports. Actual Threads publishing remains explicitly out of scope.
+
+## Current verification (2026-10-15)
+
+- The Worker endpoint and Agent authentication were already configured before this verification; those setup steps were not repeated.
+- The Agent is running in the foreground for this session, reports ONLINE, and has synchronized all 9 installed Ollama models. No automatic startup was registered.
+- A Dashboard test completed with `gemma4:31b`; D1 recorded provider `LOCAL_AI_AGENT`, success, and the model test result. No Threads API call was made.
+- A Growth Studio request completed local inference with `qwen3.5:35b-a3b` (the current `QUALITY` mode's task/model selection) and produced three draft suggestions. A completed-idempotent-job handling fix was deployed as Worker version `799a47d2-fc24-449a-a377-76cfad72bb3c`; all three suggestions then appeared in the dashboard and were saved as Growth recommendations. They were not turned into SocialAI candidates.
+- Cloudflare verification passed: 113 Worker tests and TypeScript check. Local Agent verification passed: 11 tests. Gemma 4 31B returned a Dashboard test result; Growth Studio used Qwen 3.5 35B-A3B because `QUALITY` mode selects the task/model tier rather than forcing the manually selected Dashboard test model.
+- Do not treat a Growth suggestion or Dashboard test as a published post. No actual Threads publishing was performed.
 
 The initial Local AI feature flag is off. Cloudflare Fallback is independently opt-in and uses the existing Workers AI quota controls; it does not redirect to a paid provider. The Agent persists an opaque per-user ID under the OS application-data directory so restarts retain the same inventory and queue identity; `SOCIALAI_LOCAL_AI_AGENT_ID` can deliberately replace it. No Agent startup registration, local firewall change, or Ollama model management endpoint is installed by this project.
 
-## After approval and Worker deployment
+## Initial setup reference (already completed for the current installation)
+
+The following steps describe first-time setup for another authorized installation. The current installation already has its Worker authentication configured and was started as described below.
 
 1. Provision the matching `LOCAL_AI_AGENT_KEY` as a Cloudflare Worker Secret through the approved deployment process. The key is not a D1 setting and must not be pasted into the PWA or committed.
 2. In a terminal for the approved Windows user, enter the same key into Windows Credential Manager. Input is hidden:
