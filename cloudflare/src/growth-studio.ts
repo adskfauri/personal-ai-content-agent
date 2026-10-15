@@ -65,6 +65,79 @@ function isThreadsPermalink(value: string): boolean {
   } catch { return false; }
 }
 
+type MetaGraphError = { message?: unknown; type?: unknown; code?: unknown; error_subcode?: unknown };
+type ThreadsFailureKind = "threads_token_expired" | "threads_token_invalid_or_expired" | "threads_token_permission_missing"
+  | "threads_app_review_required" | "threads_permission_check_required" | "threads_rate_limited"
+  | "threads_api_unavailable" | "threads_search_failed";
+
+function safeMetaErrorDetails(value: unknown): { message: string; type?: string; code?: number; subcode?: number } {
+  const root = value && typeof value === "object" ? value as { error?: unknown } : {};
+  const error = root.error && typeof root.error === "object" ? root.error as MetaGraphError : {};
+  const numberOrUndefined = (candidate: unknown): number | undefined => {
+    const number = typeof candidate === "number" ? candidate : typeof candidate === "string" && /^\d+$/.test(candidate) ? Number(candidate) : NaN;
+    return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+  };
+  const type = typeof error.type === "string" && /^[A-Za-z0-9_]{1,80}$/.test(error.type) ? error.type : undefined;
+  return {
+    message: typeof error.message === "string" ? error.message.slice(0, 1000) : "",
+    ...(type ? { type } : {}),
+    ...(numberOrUndefined(error.code) !== undefined ? { code: numberOrUndefined(error.code) } : {}),
+    ...(numberOrUndefined(error.error_subcode) !== undefined ? { subcode: numberOrUndefined(error.error_subcode) } : {}),
+  };
+}
+
+function classifyThreadsFailure(status: number, meta: ReturnType<typeof safeMetaErrorDetails>): ThreadsFailureKind {
+  const message = meta.message.toLowerCase();
+  if (status === 429) return "threads_rate_limited";
+  if (status >= 500) return "threads_api_unavailable";
+  if (meta.code === 190) {
+    return meta.subcode === 463 || /session has expired|token has expired|access token.*expired/.test(message)
+      ? "threads_token_expired" : "threads_token_invalid_or_expired";
+  }
+  if (meta.code === 10 || /app review|advanced access|application does not have permission/.test(message)) return "threads_app_review_required";
+  if (meta.code === 200 || /missing.*permission|permission.*required|does not have.*permission/.test(message)) return "threads_token_permission_missing";
+  if (status === 401) return "threads_token_invalid_or_expired";
+  if (status === 403) return "threads_permission_check_required";
+  return "threads_search_failed";
+}
+
+async function readThreadsError(response: Response): Promise<ReturnType<typeof safeMetaErrorDetails>> {
+  const body = await response.text().catch(() => "");
+  let payload: unknown = null;
+  try { payload = JSON.parse(body.slice(0, 8192)); } catch { /* Meta may return a non-JSON error body. */ }
+  return safeMetaErrorDetails(payload);
+}
+
+function threadsFailureResponse(kind: ThreadsFailureKind, status: number, meta: ReturnType<typeof safeMetaErrorDetails>, requiredPermission: string): Response {
+  return response({ error: kind, upstreamStatus: status, requiredPermission,
+    ...(meta.code !== undefined ? { metaErrorCode: meta.code } : {}),
+    ...(meta.subcode !== undefined ? { metaErrorSubcode: meta.subcode } : {}),
+    ...(meta.type ? { metaErrorType: meta.type } : {}), externalSearchStarted: true },
+  kind === "threads_rate_limited" ? 429 : kind === "threads_token_expired" || kind === "threads_token_invalid_or_expired"
+    || kind === "threads_token_permission_missing" || kind === "threads_app_review_required" || kind === "threads_permission_check_required" ? 424 : 502);
+}
+
+async function checkThreadsConnection(env: GrowthEnv): Promise<Response> {
+  if (!env.THREADS_ACCESS_TOKEN) return response({ error: "threads_account_not_connected", connected: false, externalRequestStarted: false }, 424);
+  let upstream: Response;
+  try {
+    upstream = await fetch("https://graph.threads.net/v1.0/me?fields=id", {
+      headers: { Authorization: `Bearer ${env.THREADS_ACCESS_TOKEN}`, accept: "application/json" }, signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    return response({ error: "threads_api_unavailable", connected: null, externalRequestStarted: true }, 502);
+  }
+  if (!upstream.ok) {
+    const meta = await readThreadsError(upstream);
+    const error = classifyThreadsFailure(upstream.status, meta);
+    return response({ error, connected: false, upstreamStatus: upstream.status,
+      requiredPermission: "threads_basic", ...(meta.code !== undefined ? { metaErrorCode: meta.code } : {}),
+      ...(meta.subcode !== undefined ? { metaErrorSubcode: meta.subcode } : {}), externalRequestStarted: true },
+    error === "threads_rate_limited" ? 429 : 424);
+  }
+  return response({ connected: true, tokenValidNow: true, threadsBasic: "confirmed", keywordSearch: "not_checked", checkedAtUtc: new Date().toISOString() });
+}
+
 function postKind(value: unknown): GrowthKind | null {
   return value === "POST" || value === "REPLY" || value === "QUOTE" ? value : null;
 }
@@ -569,7 +642,7 @@ async function listKeywords(env: GrowthEnv): Promise<Response> {
 async function searchRadar(keywordId: string, request: Request, env: GrowthEnv): Promise<Response> {
   const keyword = await env.DB.prepare("SELECT id,keyword FROM growth_keywords WHERE id=? AND enabled=1").bind(keywordId).first<{ id: string; keyword: string }>();
   if (!keyword) return response({ error: "enabled_keyword_required" }, 404);
-  if (!env.THREADS_ACCESS_TOKEN) return response({ error: "threads_token_not_configured", requiredPermission: "threads_keyword_search", externalSearchStarted: false }, 424);
+  if (!env.THREADS_ACCESS_TOKEN) return response({ error: "threads_account_not_connected", requiredPermission: "threads_basic,threads_keyword_search", externalSearchStarted: false }, 424);
   const body = await request.json().catch(() => null) as { confirm?: boolean; searchType?: string } | null;
   if (body?.confirm !== true) return response({ error: "explicit_search_confirmation_required" }, 400);
   const searchType = body.searchType === "RECENT" ? "RECENT" : "TOP";
@@ -587,14 +660,17 @@ async function searchRadar(keywordId: string, request: Request, env: GrowthEnv):
   try {
     upstream = await fetch(url, { headers: { Authorization: `Bearer ${env.THREADS_ACCESS_TOKEN}`, accept: "application/json" }, signal: AbortSignal.timeout(12000) });
   } catch {
-    return response({ error: "threads_search_unavailable", detail: "연결 실패 또는 시간 초과", requiredPermission: "threads_keyword_search" }, 502);
+    await recordEvent(env, "RADAR_SEARCH_FAILED", "keyword", attemptId, { keywordId, searchType, error: "threads_api_unavailable" });
+    return response({ error: "threads_api_unavailable", requiredPermission: "threads_basic,threads_keyword_search", externalSearchStarted: true }, 502);
   }
   if (!upstream.ok) {
-    const status = upstream.status;
-    return response({ error: status === 401 || status === 403 ? "threads_keyword_permission_required" : status === 429 ? "threads_rate_limited" : "threads_search_failed",
-      upstreamStatus: status, requiredPermission: "threads_keyword_search", externalSearchStarted: true }, status === 401 || status === 403 ? 424 : status === 429 ? 429 : 502);
+    const status = upstream.status; const meta = await readThreadsError(upstream); const error = classifyThreadsFailure(status, meta);
+    await recordEvent(env, "RADAR_SEARCH_FAILED", "keyword", attemptId, { keywordId, searchType, upstreamStatus: status,
+      error, ...(meta.code !== undefined ? { metaErrorCode: meta.code } : {}), ...(meta.subcode !== undefined ? { metaErrorSubcode: meta.subcode } : {}) });
+    return threadsFailureResponse(error, status, meta, "threads_basic,threads_keyword_search");
   }
   const payload = await upstream.json().catch(() => null) as { data?: Array<Record<string, unknown>> } | null;
+  const resultCount = Array.isArray(payload?.data) ? payload.data.length : 0;
   const saved: Array<Record<string, unknown>> = [];
   for (const item of payload?.data ?? []) {
     const postText = text(item.text, 10000); const permalink = text(item.permalink, 500); const externalId = text(item.id, 160);
@@ -609,8 +685,8 @@ async function searchRadar(keywordId: string, request: Request, env: GrowthEnv):
     saved.push({ id: savedRow?.id ?? id, username: text(item.username, 100), permalink, postText,
       publishedAtUtc: text(item.timestamp, 80), fetchedAtUtc: fetchedAt, seenAtUtc: savedRow?.seen_at_utc ?? null, savedAtUtc: savedRow?.saved_at_utc ?? null });
   }
-  await recordEvent(env, "RADAR_SEARCHED", "keyword", keywordId, { resultCount: saved.length, searchType });
-  return response({ keyword: keyword.keyword, items: saved, count: saved.length, source: "Threads API", aiCalled: false }, 200);
+  await recordEvent(env, "RADAR_SEARCHED", "keyword", keywordId, { resultCount: saved.length, metaResultCount: resultCount, searchType });
+  return response({ keyword: keyword.keyword, items: saved, count: saved.length, resultCount, source: "Threads API", aiCalled: false }, 200);
 }
 
 async function addSeries(request: Request, env: GrowthEnv, deps: GrowthDependencies): Promise<Response> {
@@ -694,6 +770,45 @@ async function updateTrendState(id: string, request: Request, env: GrowthEnv): P
   return response({ id, seenAtUtc: item.seen_at_utc, savedAtUtc: item.saved_at_utc, ignoredAtUtc: item.ignored_at_utc });
 }
 
+async function deleteTrend(id: string, request: Request, env: GrowthEnv): Promise<Response> {
+  if (!id) return response({ error: "trend_item_not_found" }, 404);
+  const body = await request.json().catch(() => null) as { confirm?: unknown } | null;
+  if (body?.confirm !== true) return response({ error: "trend_delete_confirmation_required" }, 400);
+  try {
+    const current = await env.DB.prepare("SELECT id FROM growth_trend_items WHERE id=?").bind(id).first<{ id: string }>();
+    if (!current) return response({ error: "trend_item_not_found" }, 404);
+    const now = new Date().toISOString();
+    const results = await env.DB.batch([
+      env.DB.prepare("INSERT INTO growth_events(id,event_type,entity_type,entity_id,details_json,created_at_utc) VALUES(?,'TREND_RESULTS_DELETED','privacy_request',NULL,'{}',?)")
+        .bind(crypto.randomUUID(), now),
+      env.DB.prepare("DELETE FROM growth_events WHERE entity_type='trend_item' AND entity_id=?").bind(id),
+      env.DB.prepare("DELETE FROM growth_trend_items WHERE id=?").bind(id),
+    ]);
+    const deletedCount = Number(results[2]?.meta?.changes ?? 0);
+    if (!deletedCount) return response({ error: "trend_item_not_found" }, 404);
+    return response({ id, deleted: true, deletedCount });
+  } catch {
+    return response({ error: "trend_delete_failed" }, 500);
+  }
+}
+
+async function deleteAllTrends(request: Request, env: GrowthEnv): Promise<Response> {
+  const body = await request.json().catch(() => null) as { confirm?: unknown } | null;
+  if (body?.confirm !== true) return response({ error: "trend_delete_confirmation_required" }, 400);
+  try {
+    const now = new Date().toISOString();
+    const results = await env.DB.batch([
+      env.DB.prepare("INSERT INTO growth_events(id,event_type,entity_type,entity_id,details_json,created_at_utc) VALUES(?,'TREND_RESULTS_DELETED','privacy_request',NULL,'{}',?)")
+        .bind(crypto.randomUUID(), now),
+      env.DB.prepare("DELETE FROM growth_events WHERE entity_type='trend_item'"),
+      env.DB.prepare("DELETE FROM growth_trend_items"),
+    ]);
+    return response({ deleted: true, deletedCount: Number(results[2]?.meta?.changes ?? 0) });
+  } catch {
+    return response({ error: "trend_delete_failed" }, 500);
+  }
+}
+
 export async function routeGrowthStudio(request: Request, env: GrowthEnv, url: URL, deps: GrowthDependencies): Promise<Response | null> {
   if (!url.pathname.startsWith("/api/growth/")) return null;
   const path = url.pathname.slice("/api/growth".length);
@@ -710,9 +825,13 @@ export async function routeGrowthStudio(request: Request, env: GrowthEnv, url: U
     await recordEvent(env, "SETTINGS_UPDATED", "settings", null, { autoReplyEnabled: false });
     return response({ flags: await getFlags(env) });
   }
+  if (path === "/trends" && request.method === "DELETE") return deleteAllTrends(request, env);
+  const trendDelete = path.match(/^\/trends\/([^/]+)$/);
+  if (trendDelete && request.method === "DELETE") return deleteTrend(decodeURIComponent(trendDelete[1] ?? ""), request, env);
   if (!flags.enabled) return response({ error: "growth_studio_disabled", settingsEndpoint: "/api/growth/settings" }, 423);
 
   if (path === "/overview" && request.method === "GET") return response(await overview(env));
+  if (path === "/threads/connection" && request.method === "GET") return checkThreadsConnection(env);
   if (path === "/sources" && request.method === "GET") return listSourceMaterials(env, deps);
   if (path === "/analytics/strategy" && request.method === "POST") return analyzePerformance(env, deps);
   if (path === "/recommendations" && request.method === "POST") return recommend(request, env, deps);

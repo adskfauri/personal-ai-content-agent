@@ -91,9 +91,11 @@
           <section class="panel"><div class="section-heading"><div><p class="kicker">NEXT STEP</p><h2>오늘 할 일</h2></div></div><div id="growth-next-steps" class="compact-list"></div></section>
         </section>
         <section class="growth-page" data-growth-page="explore">
-          <section class="panel"><div class="section-heading"><div><p class="kicker">OFFICIAL API · MANUAL ONLY</p><h2>키워드 레이더</h2></div></div><p class="notice">검색은 사용자가 버튼을 눌렀을 때 Threads 공식 API만 호출합니다. 검색 결과는 참고자료이며 자동 게시나 자동 답글에 사용하지 않습니다. 앱에 `threads_keyword_search` 권한이 없으면 결과를 가져올 수 없습니다.</p>
-            <div class="field-grid"><label>키워드 추가<input id="growth-keyword-input" maxlength="80" placeholder="예: AI 에이전트"></label><button id="growth-add-keyword" class="secondary growth-action-align">키워드 저장</button></div><div id="growth-keywords" class="growth-keywords"></div>
-          </section><section class="panel"><div class="section-heading"><div><p class="kicker">SAVED RESULTS</p><h2>최근 탐색 결과</h2></div><div class="growth-results-actions"><button id="growth-toggle-ignored" class="text-button">관심 없음 보기</button><button id="growth-load-trends" class="text-button">불러오기</button></div></div><div id="growth-trends" class="compact-list"></div></section>
+          <section class="panel"><div class="section-heading"><div><p class="kicker">OFFICIAL API · MANUAL ONLY</p><h2>키워드 레이더</h2></div></div><p class="notice">검색은 사용자가 버튼을 눌렀을 때 Threads 공식 API만 호출합니다. 검색 결과는 참고자료이며 자동 게시나 자동 답글에 사용하지 않습니다. 공개 검색은 `threads_basic` 및 `threads_keyword_search` 권한과 앱 접근 승인이 필요할 수 있습니다.</p>
+            <div class="field-grid"><label>키워드 추가<input id="growth-keyword-input" maxlength="80" placeholder="예: AI 에이전트"></label><button id="growth-add-keyword" class="secondary growth-action-align">키워드 저장</button></div>
+            <div class="field-grid"><button id="growth-threads-check" class="secondary">Threads 연결 확인</button><p id="growth-threads-status" class="muted" role="status">연결 점검은 읽기 전용입니다. 키워드 검색 권한은 실제 검색 또는 Meta 토큰 디버거에서 확인합니다.</p></div>
+            <div id="growth-keywords" class="growth-keywords"></div>
+          </section><section class="panel"><div class="section-heading"><div><p class="kicker">SAVED RESULTS</p><h2>최근 탐색 결과</h2></div><div class="growth-results-actions"><button id="growth-toggle-ignored" class="text-button">관심 없음 보기</button><button id="growth-load-trends" class="text-button">불러오기</button><button id="growth-delete-all-trends" class="text-button danger-text">저장된 검색 결과 모두 삭제</button></div></div><p class="muted">검색 결과를 삭제해도 초안·후보·예약·게시 기록은 별도 데이터로 유지됩니다.</p><div id="growth-trends" class="compact-list"></div></section>
         </section>
         <section class="growth-page" data-growth-page="drafts">
           <section class="panel growth-editor"><div class="section-heading"><div><p class="kicker">EDITOR</p><h2>초안 편집</h2></div><span id="growth-draft-status" class="tiny-status">새 초안</span></div>
@@ -134,6 +136,7 @@
     <button data-tab="history"><span class="nav-icon">✓</span><span>게시 기록</span></button>
     <button data-tab="growth"><span class="nav-icon">✳</span><span>Growth</span></button>
   </nav>
+  <footer class="public-policy-links"><a href="/privacy">개인정보 처리 안내</a><a href="/data-deletion">데이터 삭제 안내</a></footer>
 
   <dialog id="candidate-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="kicker">CANDIDATE</p><h2 id="candidate-dialog-title">후보 상세</h2></div><button value="cancel" class="close-button" aria-label="닫기">×</button></div><div id="candidate-detail" class="dialog-scroll"></div></form></dialog>
   <dialog id="merge-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="kicker">AI MERGE</p><h2>게시글 합치기</h2></div><button value="cancel" class="close-button">×</button></div><div id="merge-sources" class="sortable-list"></div><p id="merge-warning" class="warning" hidden></p><label>합친 결과<textarea id="merge-content" rows="10" maxlength="800"></textarea></label><label>원본 처리<select id="merge-disposition"><option value="keep">원본 유지</option><option value="archive">원본 보관</option><option value="exclude">검토 대상에서 제외</option></select></label><div class="button-row"><button type="button" id="regenerate-merge" class="secondary">다시 생성</button><button type="button" id="save-merge" class="primary">새 후보로 저장</button></div></form></dialog>

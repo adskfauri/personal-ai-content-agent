@@ -10,7 +10,11 @@
 		"binding": "ASSETS",
 		"run_worker_first": [
 			"/api/*",
-			"/health"
+			"/health",
+			"/privacy",
+			"/privacy/",
+			"/data-deletion",
+			"/data-deletion/"
 		]
 	},
 	"d1_databases": [

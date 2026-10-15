@@ -18,7 +18,14 @@ const errorLabels = {
   candidate_requires_length_review: 'Threads 글자 수 제한을 확인하고 직접 수정해주세요.', prompt_test_required: '적용 전에 원재료로 비교 테스트를 실행해주세요.',
   self_hosted_endpoint_required: 'Self-hosted HTTPS Endpoint를 입력해주세요.', secret_must_be_worker_secret: 'API Key는 설정 화면이 아니라 Cloudflare Worker Secret에 등록해야 합니다.',
   growth_studio_disabled: 'Growth Studio를 먼저 켜주세요.', growth_radar_disabled: '키워드 레이더 기능이 꺼져 있습니다.',
-  threads_token_not_configured: 'Threads 액세스 토큰이 서버에 설정되지 않았습니다.', threads_keyword_permission_required: 'Meta 앱의 threads_keyword_search 권한이 필요합니다.',
+  threads_token_not_configured: 'Threads 액세스 토큰이 서버에 설정되지 않았습니다.', threads_keyword_permission_required: 'Threads API 권한 상태를 확인해야 합니다.',
+  threads_account_not_connected: 'Threads 계정 토큰이 서버에 연결되지 않았습니다.', threads_token_expired: 'Threads 액세스 토큰이 만료되었습니다. Meta에서 다시 연결하거나 토큰을 갱신해주세요.',
+  threads_token_invalid_or_expired: 'Threads 액세스 토큰이 유효하지 않거나 만료·철회되었습니다. Meta 토큰 디버거에서 확인해주세요.',
+  threads_token_permission_missing: '액세스 토큰에 필요한 Threads 권한이 없습니다. threads_basic 및 threads_keyword_search 권한을 확인해주세요.',
+  threads_app_review_required: 'Meta 앱 권한 또는 App Review/Advanced Access 승인이 필요할 수 있습니다. 개발자 콘솔에서 확인해주세요.',
+  threads_permission_check_required: 'Meta가 권한을 거부했지만 응답만으로 원인을 확정할 수 없습니다. 토큰 권한, 앱 승인, 앱 역할을 확인해주세요.',
+  threads_api_unavailable: 'Meta Threads API에 연결할 수 없거나 일시 장애가 발생했습니다. 잠시 후 다시 시도해주세요.',
+  threads_rate_limited: 'Meta 검색 요청 한도에 도달했습니다. 잠시 후 다시 시도해주세요.',
   engagement_drafts_disabled: '답글·인용 초안 기능이 꺼져 있습니다.', automatic_replies_not_supported: '자동 답글은 안전상 활성화할 수 없습니다.',
   growth_ai_invalid_response: 'AI 응답 형식이 맞지 않습니다. 다시 시도해주세요.', growth_ai_posts_failed_validation: 'AI 결과가 개인정보 또는 글자 수 검사를 통과하지 못했습니다.',
   source_and_personal_point_required: '원 게시물과 내가 덧붙일 관점을 입력해주세요.', keyword_already_exists: '이미 등록된 키워드입니다.',
@@ -27,6 +34,7 @@ const errorLabels = {
   daily_ai_limit_exceeded: '오늘 AI 안전 한도에 도달했습니다. 원재료와 초안은 보존되었습니다.', ai_provider_failed: 'AI 제공자 요청이 실패했습니다. 설정·연결 상태를 확인해주세요.',
   ai_generation_failed: 'AI 생성 중 오류가 발생했습니다. 원재료와 초안은 보존되었습니다.',
   trend_item_not_found: '탐색 결과를 찾지 못했습니다.', invalid_trend_state: '탐색 결과 상태 변경 요청이 올바르지 않습니다.',
+  trend_delete_confirmation_required: '삭제 확인이 필요합니다.', trend_delete_failed: '검색 결과를 삭제하지 못했습니다. 데이터베이스 상태를 확인하고 다시 시도해주세요.',
   draft_not_editable: '보관 또는 후보 등록된 초안은 수정할 수 없습니다.', draft_already_promoted: '이 초안은 이미 후보 관리에 등록되어 있습니다.',
   published_candidate_not_found: '재활용할 실제 게시 이력을 찾지 못했습니다.'
 };
@@ -664,11 +672,57 @@ async function loadGrowthKeywords() {
 async function searchGrowthKeyword(item, searchType) {
   if (!state.growthFlags?.radarEnabled) return toast('Growth 설정에서 키워드 레이더를 먼저 켜주세요.', 'danger');
   if (!confirm(`Threads 공식 API에서 “${item.keyword}” 키워드의 ${searchType} 결과를 검색할까요?`)) return;
-  try { const result = await api(`/api/growth/keywords/${encodeURIComponent(item.id)}/search`, { method: 'POST', body: JSON.stringify({ confirm: true, searchType }) }); await loadGrowthTrends(); toast(`${searchType} 검색 결과 ${result.count}건을 저장했습니다.`, 'success'); }
-  catch (error) { toast(error.data?.error === 'threads_keyword_permission_required' ? 'Meta 앱에 threads_keyword_search 권한이 없거나 승인되지 않았습니다.' : error.message, 'danger'); }
+  try {
+    const result = await api(`/api/growth/keywords/${encodeURIComponent(item.id)}/search`, { method: 'POST', body: JSON.stringify({ confirm: true, searchType }) });
+    await loadGrowthTrends();
+    if (result.resultCount === 0) toast('검색 요청은 성공했지만 결과가 없습니다. 키워드 범위·민감어 여부를 확인해주세요.');
+    else if (result.count === 0) toast(`Meta가 ${result.resultCount}건을 반환했지만 유효한 Threads 게시물 링크를 찾지 못했습니다.`);
+    else toast(`${searchType} 검색 결과 ${result.count}건을 저장했습니다.`, 'success');
+  }
+  catch (error) { const message = growthThreadsErrorMessage(error.data); $('#growth-threads-status').textContent = message; toast(message, 'danger'); }
+}
+function growthThreadsErrorMessage(data) {
+  if (!data || typeof data !== 'object') return 'Threads 검색에 실패했습니다. 잠시 후 다시 시도해주세요.';
+  const messages = {
+    threads_account_not_connected: 'Threads 계정 미연결: Worker에 Threads 액세스 토큰이 설정되어 있지 않습니다.',
+    threads_token_expired: '액세스 토큰 만료: Meta에서 Threads 계정을 다시 연결하거나 토큰을 갱신해주세요.',
+    threads_token_invalid_or_expired: '액세스 토큰 무효/만료/철회: Meta Access Token Debugger에서 유효성과 만료일을 확인해주세요.',
+    threads_token_permission_missing: `토큰 권한 없음: ${data.requiredPermission || 'threads_basic 또는 threads_keyword_search'} 권한이 토큰에 부여됐는지 확인해주세요.`,
+    threads_app_review_required: '앱 권한/심사 확인 필요: Meta 개발자 콘솔에서 threads_keyword_search 접근 수준, App Review 승인, 앱 상태와 테스트 역할을 확인해주세요.',
+    threads_permission_check_required: 'Meta 권한 거부: 응답만으로 토큰 권한과 앱 심사 중 어느 쪽인지 확정할 수 없습니다. 아래 Meta 오류 코드를 확인해주세요.',
+    threads_api_unavailable: 'Meta API 일시 장애 또는 네트워크 연결 실패: 잠시 후 다시 시도해주세요.',
+    threads_rate_limited: 'Meta API 요청 한도 초과: 재시도 전에 제한 시간이 지나기를 기다려주세요.',
+    threads_search_failed: 'Threads 키워드 검색 실패: Meta 응답 코드와 요청 설정을 확인해주세요.'
+  };
+  const base = messages[data.error] || errorLabels[data.error] || 'Threads 검색에 실패했습니다.';
+  const code = Number.isInteger(data.metaErrorCode) ? ` Meta code ${data.metaErrorCode}${Number.isInteger(data.metaErrorSubcode) ? ` / subcode ${data.metaErrorSubcode}` : ''}.` : '';
+  const http = Number.isInteger(data.upstreamStatus) ? ` HTTP ${data.upstreamStatus}.` : '';
+  return `${base}${http}${code}`;
+}
+async function checkGrowthThreadsConnection() {
+  const target = $('#growth-threads-status'); target.textContent = 'Threads 연결을 확인하고 있습니다…';
+  try {
+    const result = await api('/api/growth/threads/connection');
+    target.textContent = `연결 정상 · 토큰은 현재 유효 · threads_basic 확인됨 · threads_keyword_search는 아직 확인되지 않음 (${fmt(result.checkedAtUtc)})`;
+    toast('Threads 계정 연결과 기본 권한을 확인했습니다. 검색 권한은 TOP/RECENT 검색에서 판별됩니다.', 'success');
+  } catch (error) {
+    const message = growthThreadsErrorMessage(error.data); target.textContent = message; toast(message, 'danger');
+  }
 }
 async function addGrowthKeyword() { const input = $('#growth-keyword-input'); try { await api('/api/growth/keywords', { method: 'POST', body: JSON.stringify({ keyword: input.value.trim() }) }); input.value = ''; await loadGrowthKeywords(); toast('키워드를 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 async function loadGrowthTrends() { try { const data = await api(`/api/growth/trends${state.growthShowIgnored ? '?includeIgnored=true' : ''}`); renderGrowthTrends(data.items || []); $('#growth-toggle-ignored').textContent = state.growthShowIgnored ? '관심 없음 숨기기' : '관심 없음 보기'; } catch (error) { $('#growth-trends').replaceChildren(el('p', 'muted', error.message)); } }
+async function deleteGrowthTrend(id) {
+  if (!window.confirm('이 검색 결과를 D1에서 삭제할까요? 복사해 둔 초안·후보·예약·게시 기록은 유지됩니다.')) return;
+  try { await api(`/api/growth/trends/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) }); await loadGrowthTrends(); toast('검색 결과를 삭제했습니다.', 'success'); }
+  catch (error) { toast(error.message, 'danger'); }
+}
+async function deleteAllGrowthTrends() {
+  if (!window.confirm('저장된 모든 Growth Studio 검색 결과를 D1에서 삭제합니다. 초안·후보·예약·게시 기록은 유지됩니다. 이 작업은 되돌릴 수 없습니다. 계속할까요?')) return;
+  const target = $('#growth-delete-all-trends'); target.disabled = true;
+  try { const result = await api('/api/growth/trends', { method: 'DELETE', body: JSON.stringify({ confirm: true }) }); await loadGrowthTrends(); toast(`검색 결과 ${result.deletedCount || 0}건을 삭제했습니다.`, 'success'); }
+  catch (error) { toast(error.message, 'danger'); }
+  finally { target.disabled = false; }
+}
 function renderGrowthTrends(items) {
   const target = $('#growth-trends'); target.replaceChildren(); if (!items.length) return target.append(el('p', 'muted', '검색 결과가 없습니다.'));
   items.forEach(item => { const card = el('article', 'growth-trend-card'); const postText = item.postText || item.post_text || ''; const saved = Boolean(item.savedAtUtc || item.saved_at_utc); const seen = Boolean(item.seenAtUtc || item.seen_at_utc);
@@ -677,6 +731,7 @@ function renderGrowthTrends(items) {
     const link = el('a', 'link-button', 'Threads에서 보기'); link.href = item.permalink; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.addEventListener('click', () => { api(`/api/growth/trends/${encodeURIComponent(item.id)}/state`, { method: 'PUT', body: JSON.stringify({ seen: true }) }).catch(() => {}); }); card.append(link);
     card.append(button(saved ? '관심 저장 해제' : '관심 글 저장', async () => { try { await api(`/api/growth/trends/${encodeURIComponent(item.id)}/state`, { method: 'PUT', body: JSON.stringify({ saved: !saved }) }); await loadGrowthTrends(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
     card.append(button(ignored ? '관심 있음으로 복원' : '관심 없음', async () => { try { await api(`/api/growth/trends/${encodeURIComponent(item.id)}/state`, { method: 'PUT', body: JSON.stringify({ ignored: !ignored }) }); await loadGrowthTrends(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
+    card.append(button('검색 결과 삭제', () => deleteGrowthTrend(item.id), 'text-button danger-text'));
     card.append(button('내 콘텐츠 소재로', () => useTrendAsSource(item), 'secondary'), button('답글 초안 만들기', () => createGrowthEngagementDraft(item, 'REPLY'), 'secondary'), button('인용 초안 만들기', () => createGrowthEngagementDraft(item, 'QUOTE'), 'secondary')); target.append(card); });
 }
 function useTrendAsSource(item) { state.growthDraftId = null; $('#growth-source-text').value = item.postText || item.post_text || ''; $('#growth-draft-title').value = `Threads 소재 · ${item.keyword || '관심 글'}`; $('#growth-draft-topic').value = item.keyword || ''; $('#growth-draft-permalink').value = item.permalink || ''; $('#growth-draft-kind').value = 'POST'; syncGrowthDraftActions(); $('#growth-draft-status').textContent = '탐색 소재 불러옴 · 저장 전'; setGrowthPage('drafts'); }
@@ -832,6 +887,8 @@ document.querySelectorAll('.bottom-nav button').forEach(item => item.addEventLis
 document.querySelectorAll('.growth-tabs button').forEach(item => item.addEventListener('click', () => setGrowthPage(item.dataset.growthTab)));
 $('#growth-enable').addEventListener('click', enableGrowth); $('#growth-save-settings').addEventListener('click', saveGrowthSettings); $('#growth-refresh').addEventListener('click', loadGrowth);
 $('#growth-add-keyword').addEventListener('click', addGrowthKeyword); $('#growth-load-trends').addEventListener('click', loadGrowthTrends);
+$('#growth-delete-all-trends').addEventListener('click', deleteAllGrowthTrends);
+$('#growth-threads-check').addEventListener('click', checkGrowthThreadsConnection);
 $('#growth-toggle-ignored').addEventListener('click', () => { state.growthShowIgnored = !state.growthShowIgnored; loadGrowthTrends(); });
 $('#growth-load-sources').addEventListener('click', loadGrowthSources); $('#growth-import-source').addEventListener('click', importGrowthSource); $('#growth-strategy-button').addEventListener('click', analyzeGrowthStrategy);
 $('#growth-generate-recommendations').addEventListener('click', generateGrowthRecommendations); $('#growth-save-draft').addEventListener('click', async () => { try { await persistGrowthDraft(); toast('초안을 저장했습니다. 자동 게시되지 않습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } });

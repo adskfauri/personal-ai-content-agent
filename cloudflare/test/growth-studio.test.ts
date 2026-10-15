@@ -16,14 +16,18 @@ class Statement {
 class Database {
   settings = new Map<string, string>();
   drafts = new Map<string, Row>();
+  trends = new Map<string, Row>();
+  failBatch = false;
   recommendations: Row[] = [];
   cache = new Map<string, string>();
   writes: string[] = [];
+  events: Row[] = [];
   prepare(sql: string): Statement { return new Statement(this, sql); }
-  async batch(statements: Statement[]): Promise<D1Result[]> { const results: D1Result[] = []; for (const statement of statements) results.push(await statement.run()); return results; }
+  async batch(statements: Statement[]): Promise<D1Result[]> { if (this.failBatch) throw new Error("simulated D1 failure"); const results: D1Result[] = []; for (const statement of statements) results.push(await statement.run()); return results; }
   first(sql: string, values: unknown[]): Row | null {
     if (sql.includes("FROM growth_ai_cache")) { const value = this.cache.get(String(values[0])); return value ? { response_json: value } : null; }
     if (sql.includes("FROM growth_drafts WHERE id=?")) return this.drafts.get(String(values[0])) ?? null;
+    if (sql.includes("FROM growth_trend_items WHERE id=?")) return this.trends.get(String(values[0])) ?? null;
     if (sql.includes("FROM growth_keywords WHERE id=? AND enabled=1")) return { id: values[0], keyword: "AI" };
     if (sql.includes("COALESCE(MAX(version)")) return { version: 0 };
     if (sql.includes("COUNT(*) total") && sql.includes("growth_drafts")) return { total: this.drafts.size, drafts: this.drafts.size, promoted: 0 };
@@ -35,11 +39,30 @@ class Database {
     if (sql.includes("FROM growth_settings")) return [...this.settings].map(([setting_key, setting_value]) => ({ setting_key, setting_value }));
     if (sql.includes("FROM growth_recommendations")) return this.recommendations.filter((item) => item.source_hash === values[0]).slice(0, 3);
     if (sql.includes("FROM growth_drafts")) return [...this.drafts.values()];
+    if (sql.includes("FROM growth_trend_items")) return [...this.trends.values()];
     if (sql.includes("FROM content_inputs")) return [];
     return [];
   }
   run(sql: string, values: unknown[]): D1Result {
     this.writes.push(sql);
+    if (sql.includes("INSERT INTO growth_events") && sql.includes("TREND_RESULTS_DELETED")) this.events.push({ event_type: "TREND_RESULTS_DELETED", entity_type: "privacy_request", entity_id: null });
+    else if (sql.includes("INSERT INTO growth_events")) this.events.push({ event_type: values[1], entity_id: values[3], details_json: values[4] });
+    if (sql.includes("DELETE FROM growth_events WHERE entity_type='trend_item' AND entity_id=?")) {
+      const before = this.events.length; this.events = this.events.filter((item) => !(item.entity_type === "trend_item" && item.entity_id === values[0]));
+      return { success: true, meta: { changes: before - this.events.length } } as D1Result;
+    }
+    if (sql.includes("DELETE FROM growth_events WHERE entity_type='trend_item'")) {
+      const before = this.events.length; this.events = this.events.filter((item) => item.entity_type !== "trend_item");
+      return { success: true, meta: { changes: before - this.events.length } } as D1Result;
+    }
+    if (sql.includes("DELETE FROM growth_trend_items WHERE id=?")) {
+      const deleted = this.trends.delete(String(values[0]));
+      return { success: true, meta: { changes: deleted ? 1 : 0 } } as D1Result;
+    }
+    if (sql.includes("DELETE FROM growth_trend_items")) {
+      const deleted = this.trends.size; this.trends.clear();
+      return { success: true, meta: { changes: deleted } } as D1Result;
+    }
     if (sql.includes("INSERT INTO growth_settings")) this.settings.set(String(values[0]), String(values[1]));
     if (sql.includes("INSERT OR IGNORE INTO growth_ai_cache")) {
       if (this.cache.has(String(values[0]))) return { success: true, meta: { changes: 0 } } as D1Result;
@@ -128,23 +151,84 @@ describe("Growth Studio safety and usage", () => {
     db.settings.set("radar_enabled", "true");
     const response = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "TOP" });
     expect(response.status).toBe(424);
-    expect(await response.json()).toMatchObject({ error: "threads_token_not_configured", externalSearchStarted: false });
+    expect(await response.json()).toMatchObject({ error: "threads_account_not_connected", externalSearchStarted: false });
     expect(generateAi).not.toHaveBeenCalled();
   });
 
-  it("maps missing Threads search permission to a gated response", async () => {
+  it("surfaces Meta error codes without exposing its message or the bearer token", async () => {
     const { env, deps, db } = setup(true);
     db.settings.set("radar_enabled", "true"); env.THREADS_ACCESS_TOKEN = "test-only-token";
     const fetchMock = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) =>
-      new Response(JSON.stringify({ error: { message: "permission required" } }), { status: 403 }));
+      new Response(JSON.stringify({ error: { message: "Application does not have permission for this action", type: "OAuthException", code: 10, error_subcode: 123 } }), { status: 403 }));
     vi.stubGlobal("fetch", fetchMock);
     try {
       const response = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "RECENT" });
       expect(response.status).toBe(424);
-      expect(await response.json()).toMatchObject({ error: "threads_keyword_permission_required", externalSearchStarted: true });
+      const body = await response.json() as Record<string, unknown>;
+      expect(body).toMatchObject({ error: "threads_app_review_required", upstreamStatus: 403, metaErrorCode: 10, metaErrorSubcode: 123,
+        metaErrorType: "OAuthException", requiredPermission: "threads_basic,threads_keyword_search", externalSearchStarted: true });
+      expect(JSON.stringify(body)).not.toContain("test-only-token");
+      expect(JSON.stringify(body)).not.toContain("Application does not have permission");
       const requestUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
+      expect(requestUrl.pathname).toBe("/v1.0/keyword_search");
+      expect(requestUrl.searchParams.get("q")).toBe("AI");
       expect(requestUrl.searchParams.get("search_type")).toBe("RECENT");
       expect(requestUrl.searchParams.get("fields")).toBe("id,username,text,timestamp,permalink");
+      expect(requestUrl.searchParams.get("limit")).toBe("25");
+      const event = db.events.find((item) => item.event_type === "RADAR_SEARCH_FAILED");
+      expect(event && JSON.parse(String(event.details_json))).toMatchObject({ searchType: "RECENT", upstreamStatus: 403, error: "threads_app_review_required", metaErrorCode: 10, metaErrorSubcode: 123 });
+      expect(String(event?.details_json)).not.toContain("Application does not have permission");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("distinguishes an expired token from a missing keyword scope", async () => {
+    const { env, deps, db } = setup(true); db.settings.set("radar_enabled", "true"); env.THREADS_ACCESS_TOKEN = "test-only-token";
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: { message: "Permissions error", type: "OAuthException", code: 200 } }), { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const permission = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "TOP" });
+      expect(await permission.json()).toMatchObject({ error: "threads_token_permission_missing", metaErrorCode: 200 });
+      vi.unstubAllGlobals();
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "Session has expired", type: "OAuthException", code: 190, error_subcode: 463 } }), { status: 401 })));
+      const expired = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "RECENT" });
+      expect(await expired.json()).toMatchObject({ error: "threads_token_expired", metaErrorCode: 190, metaErrorSubcode: 463 });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("provides a read-only Threads connection check that confirms basic access only", async () => {
+    const { env, deps } = setup(true); env.THREADS_ACCESS_TOKEN = "test-only-token";
+    const fetchMock = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) => new Response(JSON.stringify({ id: "sensitive-user-id", username: "private_handle" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const response = await call("/threads/connection", env, deps);
+      const body = await response.json() as Record<string, unknown>;
+      expect(body).toMatchObject({ connected: true, tokenValidNow: true, threadsBasic: "confirmed", keywordSearch: "not_checked" });
+      expect(JSON.stringify(body)).not.toContain("sensitive-user-id");
+      expect(JSON.stringify(body)).not.toContain("private_handle");
+      expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://graph.threads.net/v1.0/me?fields=id");
+      expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ headers: { Authorization: "Bearer test-only-token" } });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("reports a successful empty search separately from an API permission failure", async () => {
+    const { env, deps, db } = setup(true); db.settings.set("radar_enabled", "true"); env.THREADS_ACCESS_TOKEN = "test-only-token";
+    const fetchMock = vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) => new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const response = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "TOP" });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ count: 0, resultCount: 0, source: "Threads API" });
+      expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get("search_type")).toBe("TOP");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("classifies Meta server errors as temporary service failures", async () => {
+    const { env, deps, db } = setup(true); db.settings.set("radar_enabled", "true"); env.THREADS_ACCESS_TOKEN = "test-only-token";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "Temporary failure", code: 2 } }), { status: 503 })));
+    try {
+      const response = await call("/keywords/keyword-1/search", env, deps, "POST", { confirm: true, searchType: "TOP" });
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({ error: "threads_api_unavailable", upstreamStatus: 503 });
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -234,5 +318,50 @@ describe("Growth Studio safety and usage", () => {
     expect(await first.json()).toMatchObject({ title: "작은 자동화부터 검증하기", aiCalls: 1, candidateCreated: false });
     expect(db.writes.some((sql) => sql.includes("INSERT INTO candidates"))).toBe(false);
     expect(generateAi).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires explicit confirmation and deletes one saved result plus only its state events", async () => {
+    const { env, deps, db } = setup(true);
+    db.trends.set("trend-1", { id: "trend-1", post_text: "개별 삭제 대상", permalink: "https://threads.net/post/1" });
+    db.trends.set("trend-2", { id: "trend-2", post_text: "보존 대상", permalink: "https://threads.net/post/2" });
+    db.events.push({ event_type: "TREND_STATE_UPDATED", entity_type: "trend_item", entity_id: "trend-1" });
+    db.events.push({ event_type: "TREND_STATE_UPDATED", entity_type: "trend_item", entity_id: "trend-2" });
+    db.events.push({ event_type: "CANDIDATE_APPROVED", entity_type: "candidate", entity_id: "candidate-1" });
+    const missingConfirmation = await call("/trends/trend-1", env, deps, "DELETE", {});
+    expect(missingConfirmation.status).toBe(400);
+    expect(db.trends.size).toBe(2);
+    const deleted = await call("/trends/trend-1", env, deps, "DELETE", { confirm: true });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ id: "trend-1", deleted: true, deletedCount: 1 });
+    expect([...db.trends.keys()]).toEqual(["trend-2"]);
+    expect(db.events.some((item) => item.entity_id === "trend-1")).toBe(false);
+    expect(db.events.some((item) => item.entity_type === "trend_item" && item.entity_id === "trend-2")).toBe(true);
+    expect(db.events.some((item) => item.entity_type === "candidate" && item.entity_id === "candidate-1")).toBe(true);
+  });
+
+  it("deletes all saved search results without touching drafts or candidates", async () => {
+    const { env, deps, db } = setup(true);
+    db.trends.set("trend-1", { id: "trend-1", post_text: "검색 결과" });
+    db.trends.set("trend-2", { id: "trend-2", post_text: "다른 검색 결과" });
+    db.drafts.set("draft-1", { id: "draft-1", content: "복사된 초안" });
+    db.events.push({ event_type: "TREND_STATE_UPDATED", entity_type: "trend_item", entity_id: "trend-1" });
+    db.events.push({ event_type: "CANDIDATE_APPROVED", entity_type: "candidate", entity_id: "candidate-1" });
+    const deleted = await call("/trends", env, deps, "DELETE", { confirm: true });
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ deleted: true, deletedCount: 2 });
+    expect(db.trends.size).toBe(0);
+    expect(db.drafts.has("draft-1")).toBe(true);
+    expect(db.events.some((item) => item.entity_type === "trend_item")).toBe(false);
+    expect(db.events.some((item) => item.entity_type === "candidate")).toBe(true);
+  });
+
+  it("returns a safe failure response when the D1 delete transaction fails", async () => {
+    const { env, deps, db } = setup(true);
+    db.trends.set("trend-1", { id: "trend-1", post_text: "보존되어야 하는 검색 결과" });
+    db.failBatch = true;
+    const response = await call("/trends/trend-1", env, deps, "DELETE", { confirm: true });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "trend_delete_failed" });
+    expect(db.trends.has("trend-1")).toBe(true);
   });
 });

@@ -69,6 +69,11 @@ export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
+      const publicPage = publicLegalPage(url.pathname);
+      if (publicPage) {
+        if (request.method !== "GET" && request.method !== "HEAD") return withAssetSecurity(new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } }));
+        return withAssetSecurity(await env.ASSETS.fetch(new Request(new URL(publicPage, url), { method: request.method })));
+      }
       if (url.pathname.startsWith("/api/local-ai/agent/")) return routeLocalAiAgentApi(request, env, url);
       if (url.pathname === "/health") return json({ status: "healthy", platform: "cloudflare", publishMode: publishMode(env) });
       if (url.pathname === "/api/auth/config" && request.method === "GET") return authConfig(request, env);
@@ -2263,6 +2268,12 @@ async function authorize(request: Request, env: Env, collectorAllowed: boolean):
   if (!supplied) return false; const suppliedHash = await sha256(supplied); const expected = collectorAllowed ? [env.ADMIN_KEY, env.COLLECTOR_KEY] : [env.ADMIN_KEY];
   for (const value of expected.filter(Boolean)) if ((await sha256(value)) === suppliedHash) return true; return false; }
 function sameOriginOrNonBrowser(request: Request, url: URL): boolean { const origin = request.headers.get("origin"); return !origin || origin === url.origin; }
+function publicLegalPage(pathname: string): string | null {
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  if (path === "/privacy") return "/privacy-policy.html";
+  if (path === "/data-deletion") return "/data-deletion.html";
+  return null;
+}
 function withAssetSecurity(response: Response): Response { const secured = new Response(response.body, response); secured.headers.set("X-Content-Type-Options", "nosniff");
   secured.headers.set("X-Frame-Options", "DENY"); secured.headers.set("Referrer-Policy", "no-referrer"); secured.headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   secured.headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"); return secured; }
