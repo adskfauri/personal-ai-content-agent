@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 const files = [
   "0001_initial.sql", "0002_content_operations.sql", "0003_inbox_prompts_auth.sql", "0004_collection_defaults.sql",
   "0005_zero_touch_gap_filler.sql", "0006_publish_retries.sql", "0007_threads_writing_v2.sql", "0008_ai_providers.sql", "0009_safety_overrides.sql",
+  "0010_ai_provider_observability.sql", "0010_growth_studio.sql", "0012_google_cloud_run_ai.sql",
 ];
 
 describe("additive D1 migrations", () => {
@@ -18,6 +19,11 @@ describe("additive D1 migrations", () => {
     for (const file of files) database.exec(await readFile(new URL(`../migrations/${file}`, import.meta.url), "utf8"));
     const tables = database.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row: any) => row.name);
     expect(tables).toContain("safety_overrides");
+    const aiColumns = database.prepare("PRAGMA table_info(ai_usage)").all().map((row: any) => row.name);
+    expect(aiColumns).toContain("requested_provider");
+    expect(aiColumns).toContain("usage_month");
+    expect(aiColumns).toContain("reservation_state");
+    expect(tables).toContain("growth_settings");
     expect(database.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='candidate_reservation_update'").get()).toBeTruthy();
     expect(database.prepare("PRAGMA foreign_key_check").all()).toHaveLength(0);
   });
