@@ -3,9 +3,10 @@ const state = {
   tab: location.hash.replace('#', '').split('/')[0] || 'home', apiKey: localStorage.getItem('socialai-key') || '', config: null,
   dashboard: null, candidateView: localStorage.getItem('socialai-candidate-filter') || 'pending', candidatePage: 1,
   candidates: [], candidateCounts: {}, selected: new Set(), mergeIds: [], mergePreview: null,
-  files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null, promptEditorBaseline: ''
+  files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null, promptEditorBaseline: '',
+  growthFlags: null, growthDraftId: null, growthPendingVersion: null, growthRecommendations: [], growthKeywords: [], growthSources: [], growthShowIgnored: false, growthSeries: []
 };
-const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록' };
+const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록', growth: 'Growth Studio' };
 const filterLabels = { pending: '확인 필요', all: '전체', approved: '승인됨', scheduled: '예약됨', published: '게시됨', rejected: '거절됨', failed: '실패', trash: '휴지통' };
 const errorLabels = {
   unauthorized: '개인 API 키를 확인해주세요.', content_required: '원문을 입력해주세요.', content_too_large: '원문이 너무 깁니다.',
@@ -13,8 +14,21 @@ const errorLabels = {
   schedule_conflict: '같은 예약 시각에 다른 게시글이 있습니다.', schedule_must_be_future: '현재보다 미래 시간을 선택해주세요.',
   explicit_confirmation_required: '실행 여부를 다시 확인해주세요.', concurrent_update: '다른 작업과 겹쳤습니다. 새로고침 후 다시 시도해주세요.',
   daily_ai_limit_exceeded: '오늘 AI 호출 한도에 도달했습니다.', batch_limit_exceeded: '한 번에 처리할 수 있는 수를 초과했습니다.',
+  cloud_run_budget_exceeded: '이번 달 Cloud Run 무료 사용량 안전 한도에 도달해 요청을 차단했습니다. 원문은 보존했습니다.',
   candidate_requires_length_review: 'Threads 글자 수 제한을 확인하고 직접 수정해주세요.', prompt_test_required: '적용 전에 원재료로 비교 테스트를 실행해주세요.',
-  self_hosted_endpoint_required: 'Self-hosted HTTPS Endpoint를 입력해주세요.', secret_must_be_worker_secret: 'API Key는 설정 화면이 아니라 Cloudflare Worker Secret에 등록해야 합니다.'
+  self_hosted_endpoint_required: 'Self-hosted HTTPS Endpoint를 입력해주세요.', secret_must_be_worker_secret: 'API Key는 설정 화면이 아니라 Cloudflare Worker Secret에 등록해야 합니다.',
+  growth_studio_disabled: 'Growth Studio를 먼저 켜주세요.', growth_radar_disabled: '키워드 레이더 기능이 꺼져 있습니다.',
+  threads_token_not_configured: 'Threads 액세스 토큰이 서버에 설정되지 않았습니다.', threads_keyword_permission_required: 'Meta 앱의 threads_keyword_search 권한이 필요합니다.',
+  engagement_drafts_disabled: '답글·인용 초안 기능이 꺼져 있습니다.', automatic_replies_not_supported: '자동 답글은 안전상 활성화할 수 없습니다.',
+  growth_ai_invalid_response: 'AI 응답 형식이 맞지 않습니다. 다시 시도해주세요.', growth_ai_posts_failed_validation: 'AI 결과가 개인정보 또는 글자 수 검사를 통과하지 못했습니다.',
+  source_and_personal_point_required: '원 게시물과 내가 덧붙일 관점을 입력해주세요.', keyword_already_exists: '이미 등록된 키워드입니다.',
+  radar_search_cooldown: '같은 검색 방식의 키워드는 15분 후 다시 검색할 수 있습니다.', keyword_limit_reached: '사용 가능한 키워드는 최대 30개입니다.',
+  growth_ai_request_in_progress: '같은 내용의 AI 요청이 처리 중입니다. 잠시 후 다시 확인해주세요.', keyword_not_found: '키워드를 찾지 못했습니다.', invalid_keyword: '키워드는 2~80자로 입력해주세요.',
+  daily_ai_limit_exceeded: '오늘 AI 안전 한도에 도달했습니다. 원재료와 초안은 보존되었습니다.', ai_provider_failed: 'AI 제공자 요청이 실패했습니다. 설정·연결 상태를 확인해주세요.',
+  ai_generation_failed: 'AI 생성 중 오류가 발생했습니다. 원재료와 초안은 보존되었습니다.',
+  trend_item_not_found: '탐색 결과를 찾지 못했습니다.', invalid_trend_state: '탐색 결과 상태 변경 요청이 올바르지 않습니다.',
+  draft_not_editable: '보관 또는 후보 등록된 초안은 수정할 수 없습니다.', draft_already_promoted: '이 초안은 이미 후보 관리에 등록되어 있습니다.',
+  published_candidate_not_found: '재활용할 실제 게시 이력을 찾지 못했습니다.'
 };
 
 async function api(path, options = {}, retry = true) {
@@ -49,7 +63,7 @@ async function switchTab(tab, updateHash = true) {
   document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.dataset.view === tab));
   document.querySelectorAll('.bottom-nav button').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
   $('#page-title').textContent = labels[tab]; if (updateHash) history.replaceState(null, '', `#${tab}`);
-  try { if (tab === 'home') await loadHome(); if (tab === 'content') await loadContentHistory(); if (tab === 'candidates') await loadCandidates(); if (tab === 'schedule') await loadSchedule(); if (tab === 'history') await loadHistory(); }
+  try { if (tab === 'home') await loadHome(); if (tab === 'content') await loadContentHistory(); if (tab === 'candidates') await loadCandidates(); if (tab === 'schedule') await loadSchedule(); if (tab === 'history') await loadHistory(); if (tab === 'growth') await loadGrowth(); }
   catch (error) { $('#status-line').textContent = error.message; toast(error.message, 'danger'); }
 }
 
@@ -85,9 +99,19 @@ async function loadHome() {
   });
   const usage = dashboard.aiUsage || { total: 0, success: 0, failed: 0, dailyLimit: 12, byProvider: {} };
   const cloudflareUsage = usage.byProvider?.CLOUDFLARE_WORKERS_AI?.total || 0; const selfHostedUsage = usage.byProvider?.SELF_HOSTED?.total || 0;
-  $('#ai-usage-total').textContent = `${usage.total} / ${usage.dailyLimit}`; $('#ai-usage-detail').textContent = `Cloudflare ${cloudflareUsage} · Self-hosted ${selfHostedUsage} · 실패 ${usage.failed} · 배치 최대 ${usage.batchLimit}`;
+  const cloudRunUsage = usage.byProvider?.GOOGLE_CLOUD_RUN?.total || 0;
+  $('#ai-usage-total').textContent = `${usage.total} / ${usage.dailyLimit}`; $('#ai-usage-detail').textContent = `Cloudflare ${cloudflareUsage} · Self-hosted ${selfHostedUsage} · Cloud Run ${cloudRunUsage} · 실패 ${usage.failed} · 배치 최대 ${usage.batchLimit}`;
   $('#ai-usage-bar').style.width = `${Math.min(100, usage.total / Math.max(1, usage.dailyLimit) * 100)}%`;
+  renderCloudRunBudget(usage.googleCloudRun);
   renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : dashboard.operations.schedulerHealthy ? '자동 운영 정상' : '자동 운영 확인 필요'} · ${fmt(new Date().toISOString())} 갱신`;
+}
+function renderCloudRunBudget(budget) {
+  const panel = $('#cloud-run-budget-panel'); if (!budget) { panel.hidden = true; return; } panel.hidden = false;
+  const ok = Boolean(budget.canRun); $('#cloud-run-budget-state').textContent = ok ? '요청 가능' : '안전 한도 차단';
+  $('#cloud-run-budget-state').className = ok ? 'success' : 'danger';
+  $('#cloud-run-budget-detail').textContent = `오늘 ${budget.todayRequests} / ${budget.dailyRequestLimit}회 · 이번 달 ${budget.monthRequests} / ${budget.monthlyRequestLimit}회 · CPU ${Math.round(budget.cpuSecondsEstimated)} / ${budget.monthlyCpuSecondsLimit} vCPU-s · 메모리 ${Math.round(budget.memoryGibSecondsEstimated)} / ${budget.monthlyMemoryGibSecondsLimit} GiB-s · 차단 ${budget.blockedRequests}회`;
+  const fractions = [budget.todayRequests / Math.max(1, budget.dailyRequestLimit), budget.monthRequests / Math.max(1, budget.monthlyRequestLimit), budget.cpuSecondsEstimated / Math.max(1, budget.monthlyCpuSecondsLimit), budget.memoryGibSecondsEstimated / Math.max(1, budget.monthlyMemoryGibSecondsLimit)];
+  $('#cloud-run-budget-bar').style.width = `${Math.min(100, Math.max(...fractions) * 100)}%`;
 }
 function renderSources(sources) { const target = $('#source-list'); target.replaceChildren(); sources.forEach(source => { const item = el('div', 'compact-item'); item.append(el('strong', '', source.source_type), el('p', '', `${source.execution_mode} · 마지막 성공 ${fmt(source.last_success_at_utc)} · 최근 ${source.last_item_count || 0}건${source.last_error ? ` · 오류: ${source.last_error}` : ''}`)); target.append(item); }); }
 function updateNotificationBadge(count) { const badge = $('#notification-badge'); badge.hidden = !count; badge.textContent = count > 99 ? '99+' : String(count || ''); }
@@ -320,9 +344,21 @@ async function openSettings() {
     $('#blocked-terms').value = Array.isArray(blocked) ? blocked.join(', ') : '';
     $('#web-search-status').textContent = settings.web_search_configured ? 'Brave Search API가 연결되어 있으면 공식 출처만 검색합니다.' : 'BRAVE_SEARCH_API_KEY가 설정되지 않아 검색 fallback은 현재 대기 상태입니다.';
     $('#ai-provider').value = settings.aiProvider || 'CLOUDFLARE_WORKERS_AI'; $('#ai-model').value = settings.aiModel || '';
+    $('#cloud-run-model').value = ['gemma-4-e2b', 'qwen3-4b'].includes(settings.aiModel) ? settings.aiModel : 'gemma-4-e2b';
     $('#self-hosted-endpoint').value = settings.selfHostedEndpoint || ''; $('#ai-fallback-provider').value = settings.fallbackProvider || 'CLOUDFLARE_WORKERS_AI';
     $('#ai-fallback-model').value = settings.fallbackModel || ''; $('#ai-fallback-enabled').checked = Boolean(settings.fallbackEnabled);
+    $('#cloud-run-gemma-endpoint').value = settings.googleCloudRunGemmaEndpoint || ''; $('#cloud-run-qwen-endpoint').value = settings.googleCloudRunQwenEndpoint || '';
+    const cloudRunBudget = settings.googleCloudRunBudget || {};
+    $('#cloud-run-daily-limit').value = settings.google_cloud_run_daily_request_limit || cloudRunBudget.dailyRequestLimit || 3;
+    $('#cloud-run-monthly-limit').value = settings.google_cloud_run_monthly_request_limit || cloudRunBudget.monthlyRequestLimit || 100;
+    $('#cloud-run-cpu-limit').value = settings.google_cloud_run_monthly_cpu_seconds_limit || cloudRunBudget.monthlyCpuSecondsLimit || 90000;
+    $('#cloud-run-memory-limit').value = settings.google_cloud_run_monthly_memory_gib_seconds_limit || cloudRunBudget.monthlyMemoryGibSecondsLimit || 180000;
+    $('#cloud-run-max-seconds').value = settings.google_cloud_run_max_request_seconds || cloudRunBudget.maxRequestSeconds || 150;
+    $('#cloud-run-startup-seconds').value = settings.google_cloud_run_startup_overhead_seconds || cloudRunBudget.startupOverheadSeconds || 60;
+    $('#cloud-run-limit-fallback').checked = settings.google_cloud_run_limit_fallback_enabled === 'true';
+    $('#google-service-account-status').textContent = `비공개 Cloud Run IAM 인증 · Worker Secret ${settings.googleServiceAccountConfigured ? '등록됨' : '미등록'} · JSON은 브라우저나 D1에 표시/저장하지 않습니다.`;
     $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
+    refreshAiProviderControls();
     state.prompts = prompts.items; loadPromptEditor();
   } catch {}
   $('#settings-dialog').showModal();
@@ -336,7 +372,12 @@ async function saveSettings() {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify({
       writingStyle: $('#writing-style').value, dailyAiLimit: Number($('#daily-ai-limit').value), batchAiLimit: Number($('#batch-ai-limit').value),
       defaultSlotsKst: $('#default-slots').value.split(',').map(value => value.trim()).filter(Boolean),
-      aiProvider: $('#ai-provider').value, aiModel: $('#ai-model').value.trim(), selfHostedEndpoint: $('#self-hosted-endpoint').value.trim(),
+      aiProvider: $('#ai-provider').value, aiModel: $('#ai-provider').value === 'GOOGLE_CLOUD_RUN' ? $('#cloud-run-model').value : $('#ai-model').value.trim(), selfHostedEndpoint: $('#self-hosted-endpoint').value.trim(),
+      googleCloudRunGemmaEndpoint: $('#cloud-run-gemma-endpoint').value.trim(), googleCloudRunQwenEndpoint: $('#cloud-run-qwen-endpoint').value.trim(),
+      googleCloudRunDailyRequestLimit: Number($('#cloud-run-daily-limit').value), googleCloudRunMonthlyRequestLimit: Number($('#cloud-run-monthly-limit').value),
+      googleCloudRunMonthlyCpuSecondsLimit: Number($('#cloud-run-cpu-limit').value), googleCloudRunMonthlyMemoryGibSecondsLimit: Number($('#cloud-run-memory-limit').value),
+      googleCloudRunMaxRequestSeconds: Number($('#cloud-run-max-seconds').value), googleCloudRunStartupOverheadSeconds: Number($('#cloud-run-startup-seconds').value),
+      googleCloudRunLimitFallbackEnabled: $('#cloud-run-limit-fallback').checked,
       fallbackProvider: $('#ai-fallback-provider').value, fallbackModel: $('#ai-fallback-model').value.trim(), fallbackEnabled: $('#ai-fallback-enabled').checked,
       autoModeEnabled: $('#auto-mode-enabled').checked, gapFillerEnabled: $('#gap-filler-enabled').checked,
       automaticGithubCollection: $('#github-collection-enabled').checked, webSearchEnabled: $('#web-search-enabled').checked,
@@ -346,7 +387,19 @@ async function saveSettings() {
     $('#settings-dialog').close(); toast(promptSaved ? `설정과 Prompt v${state.promptDraftVersion} 초안을 저장했습니다. 운영 적용은 별도 단계입니다.` : '설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
   } catch (error) { toast(promptSaved ? `Prompt 초안은 저장했지만 설정 저장은 실패했습니다: ${error.message}` : error.message, 'danger'); }
 }
-async function testAiConnection() { const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted'; try { const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider: $('#ai-provider').value, model: $('#ai-model').value.trim(), endpoint: $('#self-hosted-endpoint').value.trim() }) }); target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome(); } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; } }
+async function testAiConnection() {
+  const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted';
+  const provider = $('#ai-provider').value;
+  const model = provider === 'GOOGLE_CLOUD_RUN' ? $('#cloud-run-model').value : $('#ai-model').value.trim();
+  const endpoint = provider === 'GOOGLE_CLOUD_RUN'
+    ? (model === 'gemma-4-e2b' ? $('#cloud-run-gemma-endpoint').value : $('#cloud-run-qwen-endpoint').value)
+    : $('#self-hosted-endpoint').value;
+  try {
+    const result = await api('/api/ai/test-connection', { method: 'POST', body: JSON.stringify({ provider, model, endpoint: endpoint.trim() }) });
+    target.textContent = `${result.provider} · ${result.model} 연결 성공`; target.className = 'success'; await loadHome();
+  } catch (error) { target.textContent = `연결 실패 · ${error.message}`; target.className = 'danger'; }
+}
+function refreshAiProviderControls() { const provider = $('#ai-provider').value; const cloudRun = provider === 'GOOGLE_CLOUD_RUN'; $('#cloud-run-provider-fields').hidden = !cloudRun; $('#cloud-run-model-field').hidden = !cloudRun; $('#generic-ai-model-field').hidden = cloudRun; $('#self-hosted-endpoint-field').hidden = provider !== 'SELF_HOSTED'; }
 function loadPromptEditor() {
   const key = $('#prompt-key').value;
   const prompts = (state.prompts || []).filter(item => item.prompt_key === key);
@@ -370,7 +423,260 @@ async function logoutApp() { try { await fetch('/api/auth/logout', { method: 'PO
 async function enablePush() { try { if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('이 브라우저는 Web Push를 지원하지 않습니다.'); const config = state.config || await fetch('/api/config').then(response => response.json()); if (!config.pushPublicKey) throw new Error('서버 Push 공개키가 설정되지 않았습니다.'); const registration = await navigator.serviceWorker.ready; if (await Notification.requestPermission() !== 'granted') throw new Error('알림 권한이 허용되지 않았습니다.'); const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(config.pushPublicKey) }); await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify(subscription.toJSON()) }); toast('Push 알림을 켰습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 function urlBase64ToUint8Array(value) { const padding = '='.repeat((4 - value.length % 4) % 4); const raw = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...raw].map(character => character.charCodeAt(0))); }
 
+async function loadGrowth() {
+  const settings = await api('/api/growth/settings'); state.growthFlags = settings.flags;
+  $('#growth-status').textContent = settings.flags.enabled ? '활성화' : '비활성화';
+  $('#growth-enable-panel').hidden = settings.flags.enabled;
+  $('#growth-workspace').hidden = !settings.flags.enabled;
+  $('#growth-settings-row').hidden = !settings.flags.enabled;
+  $('#growth-radar-enabled').checked = settings.flags.radarEnabled;
+  $('#growth-engagement-enabled').checked = settings.flags.engagementDraftsEnabled;
+  $('#growth-draft-kind option[value="REPLY"]').disabled = !settings.flags.engagementDraftsEnabled;
+  $('#growth-draft-kind option[value="QUOTE"]').disabled = !settings.flags.engagementDraftsEnabled;
+  if (!settings.flags.enabled) return;
+  const overview = await api('/api/growth/overview'); renderGrowthOverview(overview);
+  const page = document.querySelector('.growth-page.active')?.dataset.growthPage || 'today';
+  if (page !== 'today') await loadGrowthPage(page);
+}
+function renderGrowthOverview(data) {
+  const cards = $('#growth-kpis'); cards.replaceChildren();
+  [['저장 초안', data.drafts?.draft], ['후보 등록', data.drafts?.promoted], ['탐색 결과', data.trendItems], ['7일 실측 표본', data.performance?.last7Days?.sampleSize]].forEach(([label, value]) => {
+    const card = el('div', 'growth-kpi'); card.append(el('strong', '', String(value ?? 0)), el('span', '', label)); cards.append(card);
+  });
+  const guidance = $('#growth-guidance');
+  guidance.textContent = data.performance?.last7Days?.sampleSize ? `최근 7일 Threads 실측 ${data.performance.last7Days.sampleSize}건을 바탕으로 표시합니다. 성과는 게시물별 주제·시점·표본에 따라 달라집니다.` : '아직 분석할 수 있는 최근 Threads 실측 지표가 없습니다. 기존 게시 기록에서 인사이트가 수집되면 여기에 반영됩니다.';
+  const steps = $('#growth-next-steps'); steps.replaceChildren();
+  const pending = Number(data.drafts?.draft || 0);
+  steps.append(growthCompact('초안 검토', pending ? `검토할 초안 ${pending}개` : '초안을 만들거나 AI 제안을 요청할 수 있어요.', '초안으로 이동', () => setGrowthPage('drafts')));
+  steps.append(growthCompact('성과 확인', data.performance?.last7Days?.sampleSize ? `최근 7일 표본 ${data.performance.last7Days.sampleSize}개` : 'Threads 실측 데이터 수집 대기 중', '성과 보기', () => setGrowthPage('performance')));
+  steps.append(growthCompact('탐색', state.growthFlags?.radarEnabled ? '키워드를 직접 검색할 수 있습니다.' : '키워드 관리는 가능하며 검색 기능은 별도 활성화가 필요합니다.', '탐색 열기', () => setGrowthPage('explore')));
+}
+function growthCompact(title, detail, actionLabel, action) {
+  const row = el('div', 'compact-item'); const copy = el('div'); copy.append(el('strong', '', title), el('p', '', detail));
+  row.append(copy, button(actionLabel, action, 'secondary')); return row;
+}
+async function setGrowthPage(name) {
+  document.querySelectorAll('.growth-tabs button').forEach(item => item.classList.toggle('active', item.dataset.growthTab === name));
+  document.querySelectorAll('.growth-page').forEach(item => item.classList.toggle('active', item.dataset.growthPage === name));
+  await loadGrowthPage(name);
+}
+async function loadGrowthPage(name) {
+  if (name === 'today') { const data = await api('/api/growth/overview'); renderGrowthOverview(data); }
+  if (name === 'explore') { await Promise.all([loadGrowthKeywords(), loadGrowthTrends()]); }
+  if (name === 'drafts') await Promise.all([loadGrowthDrafts(), loadGrowthRecycleSources()]);
+  if (name === 'performance') { const data = await api('/api/growth/overview'); renderGrowthPerformance(data.performance); }
+  if (name === 'series') await loadGrowthSeries();
+}
+function renderGrowthPerformance(data) {
+  for (const [key, selector, title] of [['last7Days', '#growth-performance-7', '최근 7일'], ['last28Days', '#growth-performance-28', '최근 28일']]) {
+    const report = data?.[key] || {}; const target = $(selector); target.replaceChildren();
+    const metrics = [['게시 표본', report.sampleSize], ['조회 평균 / 중앙값', `${report.averageViews ?? '—'} / ${report.medianViews ?? '—'}`], ['반응 평균 / 중앙값', `${report.averageInteractions ?? '—'} / ${report.medianInteractions ?? '—'}`], ['반응률 평균 / 중앙값', report.medianEngagementRatePercent == null ? '—' : `${report.averageEngagementRatePercent}% / ${report.medianEngagementRatePercent}%`]];
+    const grid = el('div', 'growth-metrics'); metrics.forEach(([label, value]) => { const card = el('div', 'growth-metric'); card.append(el('span', '', label), el('strong', '', value == null ? '—' : String(value))); grid.append(card); }); target.append(grid);
+    if (!report.sampleSize) target.append(el('p', 'muted', `${title}: 현재 표시할 실측 데이터가 없습니다.`));
+    if (report.limitation) target.append(el('p', 'notice', report.limitation));
+    [['주제', report.segments], ['콘텐츠 유형', report.byContentType], ['게시 시간대(KST)', report.byKstHour], ['첫 문장 유형', report.byOpeningType]].forEach(([heading, segments]) => {
+      if (!segments?.length) return; target.append(el('h3', '', `${heading}별 실측`)); const list = el('div', 'compact-list');
+      segments.forEach(segment => list.append(growthCompact(segment.name, `표본 ${segment.sampleSize} · 평균/중앙 조회 ${segment.averageViews ?? '—'} / ${segment.medianViews ?? '—'} · 평균/중앙 반응 ${segment.averageInteractions ?? '—'} / ${segment.medianInteractions ?? '—'}`, heading, () => {})));
+      target.append(list);
+    });
+    if (report.comparisonWindowHours) target.append(el('p', 'muted', `게시 후 12~36시간 사이 첫 실측값만 비교합니다. (포함된 데이터 경과 ${report.metricAgeHours?.min ?? '—'}~${report.metricAgeHours?.max ?? '—'}시간)`));
+  }
+}
+async function enableGrowth() { try { const result = await api('/api/growth/settings', { method: 'PUT', body: JSON.stringify({ enabled: true, autoReplyEnabled: false }) }); state.growthFlags = result.flags; await loadGrowth(); toast('Growth Studio를 켰습니다. 게시·AI는 자동 실행되지 않습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function saveGrowthSettings() { try { const result = await api('/api/growth/settings', { method: 'PUT', body: JSON.stringify({ enabled: true, radarEnabled: $('#growth-radar-enabled').checked, engagementDraftsEnabled: $('#growth-engagement-enabled').checked, autoReplyEnabled: false }) }); state.growthFlags = result.flags; await loadGrowth(); toast('Growth Studio 설정을 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function loadGrowthKeywords() {
+  const data = await api('/api/growth/keywords'); state.growthKeywords = data.items || []; const target = $('#growth-keywords'); target.replaceChildren();
+  if (!state.growthKeywords.length) target.append(el('p', 'muted', '등록된 키워드가 없습니다.'));
+  state.growthKeywords.forEach(item => {
+    const row = el('div', 'growth-keyword'); const label = el('strong', '', `#${item.keyword}`); const status = el('span', 'chip', item.enabled ? '사용 중' : '중지');
+    const actions = el('div', 'growth-keyword-actions');
+    if (item.enabled) {
+      actions.append(button('TOP 검색', () => searchGrowthKeyword(item, 'TOP'), 'secondary'));
+      actions.append(button('RECENT 검색', () => searchGrowthKeyword(item, 'RECENT'), 'secondary'));
+    } else actions.append(button('켜기', async () => { await api(`/api/growth/keywords/${encodeURIComponent(item.id)}/enable`, { method: 'POST', body: '{}' }); await loadGrowthKeywords(); }, 'secondary'));
+    if (item.enabled) actions.append(button('중지', async () => { await api(`/api/growth/keywords/${encodeURIComponent(item.id)}/disable`, { method: 'POST', body: '{}' }); await loadGrowthKeywords(); }, 'text-button'));
+    actions.append(button('수정', async () => { const value = window.prompt('탐색 키워드를 수정하세요.', item.keyword); if (value === null || !value.trim()) return; try { await api(`/api/growth/keywords/${encodeURIComponent(item.id)}`, { method: 'PUT', body: JSON.stringify({ keyword: value.trim() }) }); await loadGrowthKeywords(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
+    actions.append(button('삭제', async () => { if (!confirm(`키워드 “${item.keyword}”를 삭제할까요? 기존에 저장한 탐색 결과는 보존됩니다.`)) return; try { await api(`/api/growth/keywords/${encodeURIComponent(item.id)}`, { method: 'DELETE' }); await loadGrowthKeywords(); toast('키워드를 삭제했습니다. 기존 검색 결과는 남아 있습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
+    row.append(label, status, actions); target.append(row);
+  });
+}
+async function searchGrowthKeyword(item, searchType) {
+  if (!state.growthFlags?.radarEnabled) return toast('Growth 설정에서 키워드 레이더를 먼저 켜주세요.', 'danger');
+  if (!confirm(`Threads 공식 API에서 “${item.keyword}” 키워드의 ${searchType} 결과를 검색할까요?`)) return;
+  try { const result = await api(`/api/growth/keywords/${encodeURIComponent(item.id)}/search`, { method: 'POST', body: JSON.stringify({ confirm: true, searchType }) }); await loadGrowthTrends(); toast(`${searchType} 검색 결과 ${result.count}건을 저장했습니다.`, 'success'); }
+  catch (error) { toast(error.data?.error === 'threads_keyword_permission_required' ? 'Meta 앱에 threads_keyword_search 권한이 없거나 승인되지 않았습니다.' : error.message, 'danger'); }
+}
+async function addGrowthKeyword() { const input = $('#growth-keyword-input'); try { await api('/api/growth/keywords', { method: 'POST', body: JSON.stringify({ keyword: input.value.trim() }) }); input.value = ''; await loadGrowthKeywords(); toast('키워드를 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function loadGrowthTrends() { try { const data = await api(`/api/growth/trends${state.growthShowIgnored ? '?includeIgnored=true' : ''}`); renderGrowthTrends(data.items || []); $('#growth-toggle-ignored').textContent = state.growthShowIgnored ? '관심 없음 숨기기' : '관심 없음 보기'; } catch (error) { $('#growth-trends').replaceChildren(el('p', 'muted', error.message)); } }
+function renderGrowthTrends(items) {
+  const target = $('#growth-trends'); target.replaceChildren(); if (!items.length) return target.append(el('p', 'muted', '검색 결과가 없습니다.'));
+  items.forEach(item => { const card = el('article', 'growth-trend-card'); const postText = item.postText || item.post_text || ''; const saved = Boolean(item.savedAtUtc || item.saved_at_utc); const seen = Boolean(item.seenAtUtc || item.seen_at_utc);
+    const ignored = Boolean(item.ignored_at_utc); if (ignored) card.classList.add('growth-trend-ignored');
+    card.append(el('div', 'growth-trend-meta', `#${item.keyword || ''} · ${item.username ? `@${item.username}` : 'Threads 공개 게시물'}${seen ? ' · 확인함' : ' · 새 글'}${ignored ? ' · 관심 없음' : ''}`), el('p', '', postText));
+    const link = el('a', 'link-button', 'Threads에서 보기'); link.href = item.permalink; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.addEventListener('click', () => { api(`/api/growth/trends/${encodeURIComponent(item.id)}/state`, { method: 'PUT', body: JSON.stringify({ seen: true }) }).catch(() => {}); }); card.append(link);
+    card.append(button(saved ? '관심 저장 해제' : '관심 글 저장', async () => { try { await api(`/api/growth/trends/${encodeURIComponent(item.id)}/state`, { method: 'PUT', body: JSON.stringify({ saved: !saved }) }); await loadGrowthTrends(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
+    card.append(button(ignored ? '관심 있음으로 복원' : '관심 없음', async () => { try { await api(`/api/growth/trends/${encodeURIComponent(item.id)}/state`, { method: 'PUT', body: JSON.stringify({ ignored: !ignored }) }); await loadGrowthTrends(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
+    card.append(button('내 콘텐츠 소재로', () => useTrendAsSource(item), 'secondary'), button('답글 초안 만들기', () => createGrowthEngagementDraft(item, 'REPLY'), 'secondary'), button('인용 초안 만들기', () => createGrowthEngagementDraft(item, 'QUOTE'), 'secondary')); target.append(card); });
+}
+function useTrendAsSource(item) { state.growthDraftId = null; $('#growth-source-text').value = item.postText || item.post_text || ''; $('#growth-draft-title').value = `Threads 소재 · ${item.keyword || '관심 글'}`; $('#growth-draft-topic').value = item.keyword || ''; $('#growth-draft-permalink').value = item.permalink || ''; $('#growth-draft-kind').value = 'POST'; syncGrowthDraftActions(); $('#growth-draft-status').textContent = '탐색 소재 불러옴 · 저장 전'; setGrowthPage('drafts'); }
+function syncGrowthDraftActions() {
+  const kind = $('#growth-draft-kind').value;
+  $('#growth-draft-kind').disabled = Boolean(state.growthDraftId);
+  $('#growth-promote-draft').disabled = kind !== 'POST';
+  $('#growth-promote-draft').textContent = kind === 'POST' ? '기존 후보 관리에 등록' : '답글·인용은 초안 전용';
+}
+async function createGrowthEngagementDraft(item, kind) {
+  if (!state.growthFlags?.engagementDraftsEnabled) return toast('Growth 설정에서 답글·인용 초안을 먼저 켜주세요. 자동 게시 기능은 없습니다.', 'danger');
+  const point = window.prompt('이 게시물에 대해 내가 덧붙이고 싶은 관점이나 경험을 적어주세요. 이 내용은 AI 초안 작성에만 사용됩니다.');
+  if (point === null) return;
+  if (point.trim().length < 10) return toast('구체적인 관점을 10자 이상 적어주세요.', 'danger');
+  try { const result = await api('/api/growth/engagement-drafts', { method: 'POST', body: JSON.stringify({ kind, sourceText: item.postText || item.post_text, sourcePermalink: item.permalink, point, title: kind === 'REPLY' ? 'Threads 답글 초안' : 'Threads 인용 초안' }) });
+    state.growthDraftId = result.id; $('#growth-draft-title').value = result.title; $('#growth-draft-topic').value = result.topic; $('#growth-draft-kind').value = result.kind; syncGrowthDraftActions(); $('#growth-draft-content').value = result.content; $('#growth-draft-permalink').value = result.sourcePermalink; $('#growth-source-text').value = result.sourceText;
+    $('#growth-draft-status').textContent = `저장됨 · ${result.id.slice(0, 8)}`; await loadGrowthDrafts(); await setGrowthPage('drafts'); toast('답글 초안만 저장했습니다. Threads에는 게시되지 않았습니다.', 'success');
+  } catch (error) { toast(error.message, 'danger'); }
+}
+function currentGrowthDraftPayload() { return { title: $('#growth-draft-title').value.trim(), topic: $('#growth-draft-topic').value.trim(), kind: $('#growth-draft-kind').value, content: $('#growth-draft-content').value, sourceText: $('#growth-source-text').value, sourcePermalink: $('#growth-draft-permalink').value.trim() }; }
+async function persistGrowthDraft() {
+  const payload = currentGrowthDraftPayload(); if (!payload.content.trim()) throw new Error('초안 내용을 먼저 입력해주세요.');
+  if (payload.kind !== 'POST' && !state.growthFlags?.engagementDraftsEnabled) throw new Error('답글·인용 초안 기능을 Growth 설정에서 먼저 켜주세요. 실제 자동 게시 기능은 제공하지 않습니다.');
+  let result;
+  if (state.growthDraftId) result = await api(`/api/growth/drafts/${encodeURIComponent(state.growthDraftId)}`, { method: 'PUT', body: JSON.stringify(payload) });
+  else { result = await api('/api/growth/drafts', { method: 'POST', body: JSON.stringify(payload) }); state.growthDraftId = result.id; }
+  syncGrowthDraftActions();
+  $('#growth-draft-status').textContent = `저장됨 · ${result.id.slice(0, 8)}`; await loadGrowthDrafts(); return result;
+}
+async function loadGrowthDrafts() {
+  const data = await api('/api/growth/drafts'); const target = $('#growth-draft-list'); target.replaceChildren();
+  if (!data.items?.length) return target.append(el('p', 'muted', '저장된 초안이 없습니다.'));
+  data.items.forEach(item => { const card = el('article', 'growth-saved-draft'); const head = el('div', 'growth-draft-head'); head.append(el('strong', '', item.title), el('span', 'chip', `${item.kind} · ${item.status}`)); card.append(head, el('p', '', item.content)); const actions = el('div', 'card-actions'); actions.append(button('편집', () => {
+      state.growthDraftId = item.id; $('#growth-draft-title').value = item.title; $('#growth-draft-topic').value = item.topic || ''; $('#growth-draft-kind').value = item.kind; syncGrowthDraftActions(); $('#growth-draft-content').value = item.content; $('#growth-source-text').value = item.sourceText || ''; $('#growth-draft-permalink').value = item.sourcePermalink || ''; $('#growth-draft-status').textContent = `편집 중 · ${item.id.slice(0, 8)}`; $('#growth-review-result').hidden = true; $('#growth-version-result').hidden = true; window.scrollTo({ top: 0, behavior: 'smooth' });
+    }, 'secondary'));
+    if (item.review) actions.append(button(`검토 ${item.review.score}/100`, () => { $('#growth-review-result').replaceChildren(el('p', '', item.review.verdict || '이전 품질 검토 결과')); $('#growth-review-result').hidden = false; }, 'text-button'));
+    actions.append(button('버전 이력', () => loadGrowthDraftVersions(item.id), 'text-button'));
+    card.append(actions); target.append(card);
+  });
+}
+async function loadGrowthDraftVersions(id) {
+  try { const data = await api(`/api/growth/drafts/${encodeURIComponent(id)}/versions`); const target = $('#growth-version-result'); target.replaceChildren(el('strong', '', `저장된 버전 ${data.items.length}개`));
+    if (!data.items.length) target.append(el('p', 'muted', '수정 전 버전이 없습니다.'));
+    data.items.forEach(item => { const row = el('article', 'growth-version-item'); row.append(el('span', 'chip', `${item.action} · v${item.version} · ${fmt(item.created_at_utc)}`), el('p', '', item.content));
+      row.append(button('이 버전 적용', async () => { try { const applied = await api(`/api/growth/drafts/${encodeURIComponent(id)}/apply-version`, { method: 'POST', body: JSON.stringify({ version: item.version }) }); state.growthDraftId = id; $('#growth-draft-content').value = applied.content; $('#growth-draft-status').textContent = `버전 복원 · ${id.slice(0, 8)}`; await loadGrowthDrafts(); target.hidden = true; toast('선택한 초안 버전을 복원했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }, 'secondary'));
+      target.append(row);
+    }); target.hidden = false; window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch (error) { toast(error.message, 'danger'); }
+}
+async function loadGrowthRecycleSources() {
+  const data = await api('/api/growth/recycle-sources'); const target = $('#growth-recycle-list'); target.replaceChildren();
+  if (!data.items?.length) return target.append(el('p', 'muted', '재활용할 게시 이력이 없습니다.'));
+  data.items.forEach(item => {
+    const card = el('article', 'growth-saved-draft'); card.append(el('strong', '', item.title), el('p', '', item.content), el('span', 'chip', `게시 ${fmt(item.publishedAtUtc)}`));
+    card.append(button('새 관점 초안 만들기', async () => {
+      try {
+        const draft = await api('/api/growth/drafts/from-candidate', { method: 'POST', body: JSON.stringify({ candidateId: item.id }) });
+        state.growthDraftId = draft.id; $('#growth-draft-title').value = draft.title; $('#growth-draft-topic').value = draft.topic; $('#growth-draft-kind').value = 'POST'; syncGrowthDraftActions();
+        $('#growth-draft-content').value = draft.content; $('#growth-source-text').value = draft.sourceText; $('#growth-draft-permalink').value = '';
+        $('#growth-draft-status').textContent = `재활용 초안 · ${draft.id.slice(0, 8)}`; $('#growth-rewrite-action').value = 'recycle';
+        await loadGrowthDrafts(); window.scrollTo({ top: 0, behavior: 'smooth' }); toast('초안을 복제했습니다. “새 버전 제안”을 눌러 다른 관점으로 다듬어주세요.', 'success');
+      } catch (error) { toast(error.message, 'danger'); }
+    }, 'secondary'));
+    target.append(card);
+  });
+}
+async function loadGrowthSources() {
+  const buttonElement = $('#growth-load-sources'); buttonElement.disabled = true;
+  try {
+    const data = await api('/api/growth/sources'); const select = $('#growth-source-select'); select.replaceChildren(new Option('불러온 원재료에서 선택', ''));
+    state.growthSources = data.items || [];
+    state.growthSources.forEach(item => select.add(new Option(`${item.title} · ${item.sourceType} · ${fmt(item.createdAtUtc)}`, item.id)));
+    $('#growth-source-note').textContent = `원재료 ${state.growthSources.length}건을 불러왔습니다.${data.withheldCount ? ` 민감정보가 포함된 ${data.withheldCount}건은 제외했습니다.` : ''} 선택 후 사용을 눌러주세요.`;
+    if (!state.growthSources.length) toast('불러올 수 있는 원재료가 없습니다.', '');
+  } catch (error) { toast(error.message, 'danger'); }
+  finally { buttonElement.disabled = false; }
+}
+function importGrowthSource() {
+  const source = state.growthSources?.find(item => item.id === $('#growth-source-select').value);
+  if (!source) return toast('먼저 원재료를 선택해주세요.', 'danger');
+  state.growthDraftId = null; $('#growth-source-text').value = source.content; $('#growth-draft-title').value = source.title; $('#growth-draft-topic').value = source.contentType || '';
+  $('#growth-draft-kind').value = 'POST'; syncGrowthDraftActions(); $('#growth-draft-status').textContent = `원재료 선택 · ${source.sourceType}`;
+  toast('원재료를 불러왔습니다. AI 추천은 버튼을 눌렀을 때만 실행됩니다.', 'success');
+}
+async function analyzeGrowthStrategy() {
+  const buttonElement = $('#growth-strategy-button'); const target = $('#growth-strategy-result');
+  if (buttonElement.disabled) return; buttonElement.disabled = true; target.hidden = false; target.replaceChildren(el('p', 'muted', '실측 지표를 바탕으로 다음 실험을 정리하고 있습니다.'));
+  try { const data = await api('/api/growth/analytics/strategy', { method: 'POST', body: '{}' }); target.replaceChildren(el('strong', '', data.summary));
+    [['관찰', data.observations], ['다음 실험', data.nextExperiments], ['주의', data.cautions]].forEach(([title, items]) => { if (!items?.length) return; const section = el('div'); section.append(el('strong', '', title)); const list = el('ul'); items.forEach(item => list.append(el('li', '', item))); section.append(list); target.append(section); });
+    toast(`분석 완료 · AI 호출 ${data.aiCalls}회${data.cached ? ' (캐시)' : ''}`, 'success');
+  } catch (error) { target.replaceChildren(el('p', 'danger', error.message)); }
+  finally { buttonElement.disabled = false; }
+}
+async function generateGrowthRecommendations(regenerate = false) {
+  const sourceText = $('#growth-source-text').value; if (sourceText.trim().length < 80) return toast('아이디어를 만들 원문을 80자 이상 입력해주세요.', 'danger');
+  const target = $('#growth-ai-results'); target.hidden = false; target.replaceChildren(el('p', 'muted', 'AI가 독자 관점 3가지를 검토하고 있습니다.'));
+  try { const result = await api('/api/growth/recommendations', { method: 'POST', body: JSON.stringify({ title: $('#growth-draft-title').value, topic: $('#growth-draft-topic').value, sourceText, regenerate }) }); state.growthRecommendations = result.items || []; target.replaceChildren();
+    state.growthRecommendations.forEach((item, index) => { const card = el('article', 'growth-recommendation'); card.append(el('span', 'chip', `${index + 1} · ${item.type} · ${item.audience}`), el('h3', '', item.angle), el('p', 'growth-hook', item.hook), el('p', '', item.content), el('p', 'muted', item.rationale)); card.append(button('이 제안 편집하기', () => { state.growthDraftId = null; $('#growth-draft-kind').value = 'POST'; syncGrowthDraftActions(); $('#growth-draft-title').value = item.title || 'Growth 제안'; $('#growth-draft-content').value = item.content; $('#growth-draft-status').textContent = '추천 불러옴 · 저장 전'; }, 'secondary')); target.append(card); });
+    if (regenerate) target.append(button('이전 결과로 되돌리기', () => generateGrowthRecommendations(false), 'text-button'));
+    else target.append(button('새 관점으로 다시 생성 (AI 1회)', () => generateGrowthRecommendations(true), 'secondary'));
+    toast(`추천 ${state.growthRecommendations.length}개를 만들었습니다. AI 호출 ${result.aiCalls}회 · 후보는 자동 생성되지 않았습니다.`, 'success');
+  } catch (error) { target.replaceChildren(el('p', 'danger', error.message)); toast(error.message, 'danger'); }
+}
+async function reviewGrowthDraft() {
+  try { const draft = await persistGrowthDraft(); const result = await api(`/api/growth/drafts/${encodeURIComponent(draft.id)}/review`, { method: 'POST', body: '{}' }); const review = result.review; const target = $('#growth-review-result'); target.replaceChildren(el('strong', '', `편집 참고 점수 ${review.score}/100 · 실제 조회수 예측 아님`), el('p', '', review.verdict || ''), el('p', '', `강점: ${(review.strengths || []).join(' · ') || '없음'}`), el('p', '', `개선점: ${(review.issues || []).join(' · ') || '없음'}`), el('p', '', `수정 제안: ${(review.fixes || []).join(' · ') || '없음'}`));
+    if (review.revisedContent) target.append(button('개선안 초안에 적용', () => { $('#growth-draft-content').value = review.revisedContent; $('#growth-review-result').hidden = true; }, 'secondary'));
+    target.hidden = false; toast(`품질 검토를 저장했습니다. AI 호출 ${result.aiCalls}회 · 후보는 생성하지 않았습니다.`, 'success'); await loadGrowthDrafts();
+  } catch (error) { toast(error.message, 'danger'); }
+}
+async function rewriteGrowthDraft() {
+  try { const draft = await persistGrowthDraft(); const action = $('#growth-rewrite-action').value; const result = await api(`/api/growth/drafts/${encodeURIComponent(draft.id)}/rewrite`, { method: 'POST', body: JSON.stringify({ action }) }); state.growthPendingVersion = result.version; const target = $('#growth-version-result'); target.replaceChildren(el('strong', '', `버전 ${result.version} 제안 · ${result.rationale || ''}`), el('p', '', result.content));
+    if (result.duplicateWarnings?.length) target.append(el('p', 'warning', `기존 초안/게시물과 비슷한 부분이 있습니다. (${result.duplicateWarnings.map(item => `${Math.round(item.similarity * 100)}%`).join(', ')})`));
+    target.append(button('이 버전을 초안에 적용', async () => {
+      try { const applied = await api(`/api/growth/drafts/${encodeURIComponent(draft.id)}/apply-version`, { method: 'POST', body: JSON.stringify({ version: result.version }) }); $('#growth-draft-content').value = applied.content; target.hidden = true; await loadGrowthDrafts(); toast('새 버전을 적용했습니다. 원본은 버전 이력에 보존됩니다.', 'success'); } catch (error) { toast(error.message, 'danger'); }
+    }, 'primary'));
+    target.hidden = false; toast(`새 버전 제안 완료 · AI 호출 ${result.aiCalls}회 · 적용 전 초안은 보존됩니다.`, 'success');
+  } catch (error) { toast(error.message, 'danger'); }
+}
+async function promoteGrowthDraft() {
+  try {
+    const payload = currentGrowthDraftPayload();
+    if (payload.kind !== 'POST') throw new Error('답글·인용 초안은 게시 후보로 자동 등록할 수 없습니다. 게시글 유형 초안만 기존 후보 관리로 보낼 수 있습니다.');
+    const draft = await persistGrowthDraft();
+    const input = await api('/api/content-inputs', { method: 'POST', body: JSON.stringify({ title: payload.title || 'Growth Studio 초안', content: payload.content, sourceType: 'GrowthStudio', sourceId: `growth:${draft.id}`, contentType: payload.topic || 'Growth Studio', mode: 'Direct' }) });
+    if (input.duplicate) throw new Error('동일한 원재료가 이미 Inbox에 있습니다. Inbox에서 상태를 확인해주세요.');
+    const created = await api(`/api/inbox/${encodeURIComponent(input.id)}/direct-candidate`, { method: 'POST', body: '{}' });
+    await api(`/api/growth/drafts/${encodeURIComponent(draft.id)}/promoted`, { method: 'POST', body: JSON.stringify({ contentInputId: input.id, candidateId: created.candidate.id }) });
+    toast('기존 후보 관리에 Pending 후보로 등록했습니다. 승인 전에는 게시되지 않습니다.', 'success'); await loadGrowthDrafts();
+  } catch (error) { toast(error.message, 'danger'); }
+}
+async function createGrowthSeries() { try { const result = await api('/api/growth/series', { method: 'POST', body: JSON.stringify({ title: $('#growth-series-title').value.trim(), description: $('#growth-series-description').value.trim() }) }); $('#growth-series-title').value = ''; $('#growth-series-description').value = ''; await loadGrowthSeries(); toast(`시리즈 “${result.title}”을 만들었습니다.`, 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function loadGrowthSeries() {
+  const data = await api('/api/growth/series'); state.growthSeries = data.items || []; const target = $('#growth-series-list'); target.replaceChildren();
+  if (!state.growthSeries.length) return target.append(el('p', 'muted', '시리즈가 없습니다.'));
+  state.growthSeries.forEach(item => { const card = el('article', 'growth-series-card'); const entries = el('div', 'growth-series-entries'); card.append(el('strong', '', item.title), el('p', '', item.description || '소개 없음'), el('span', 'chip', `${item.entry_count || 0}개 회차 · ${item.status}`));
+    if (item.status === 'Active') card.append(button('다음 회차 아이디어 (AI 1회)', async () => {
+      try { entries.replaceChildren(el('p', 'muted', '시리즈 흐름을 검토하고 있습니다.')); const idea = await api(`/api/growth/series/${encodeURIComponent(item.id)}/next-recommendation`, { method: 'POST', body: '{}' });
+        entries.replaceChildren(el('strong', '', idea.title), el('span', 'chip', `${idea.topic || item.title} · ${idea.angle || '새 관점'}`), el('p', '', idea.content), button('이 소재로 초안 열기', () => {
+          state.growthDraftId = null; $('#growth-draft-title').value = idea.title; $('#growth-draft-topic').value = idea.topic || item.title; $('#growth-draft-kind').value = 'POST'; syncGrowthDraftActions();
+          $('#growth-draft-content').value = idea.content; $('#growth-source-text').value = `${item.title}\n${item.description || ''}`; $('#growth-draft-status').textContent = '시리즈 아이디어 · 저장 전'; setGrowthPage('drafts');
+        }, 'secondary'));
+        toast(`다음 회차 제안 완료 · AI 호출 ${idea.aiCalls}회${idea.cached ? ' (캐시)' : ''}`, 'success');
+      } catch (error) { entries.replaceChildren(el('p', 'danger', error.message)); }
+    }, 'secondary'));
+    card.append(button(state.growthDraftId ? '현재 초안을 회차로 추가' : '빈 회차 추가', async () => { try { const body = state.growthDraftId ? { draftId: state.growthDraftId, title: $('#growth-draft-title').value || item.title } : { title: '새 회차' }; await api(`/api/growth/series/${encodeURIComponent(item.id)}/entries`, { method: 'POST', body: JSON.stringify(body) }); await loadGrowthSeries(); toast('시리즈에 회차를 추가했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }, 'secondary'));
+    card.append(button('회차 보기', async () => { try { const result = await api(`/api/growth/series/${encodeURIComponent(item.id)}`); entries.replaceChildren(); if (!result.entries.length) entries.append(el('p', 'muted', '아직 회차가 없습니다.')); result.entries.forEach(entry => entries.append(el('div', 'growth-series-entry', `${entry.entry_order}. ${entry.title} · ${entry.status}`))); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'));
+    card.append(button(item.status === 'Paused' ? '시리즈 다시 켜기' : '시리즈 일시 중지', async () => { try { await api(`/api/growth/series/${encodeURIComponent(item.id)}`, { method: 'PUT', body: JSON.stringify({ title: item.title, description: item.description, status: item.status === 'Paused' ? 'Active' : 'Paused' }) }); await loadGrowthSeries(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button'), entries);
+    target.append(card);
+  });
+}
+
 document.querySelectorAll('.bottom-nav button').forEach(item => item.addEventListener('click', () => switchTab(item.dataset.tab)));
+document.querySelectorAll('.growth-tabs button').forEach(item => item.addEventListener('click', () => setGrowthPage(item.dataset.growthTab)));
+$('#growth-enable').addEventListener('click', enableGrowth); $('#growth-save-settings').addEventListener('click', saveGrowthSettings); $('#growth-refresh').addEventListener('click', loadGrowth);
+$('#growth-add-keyword').addEventListener('click', addGrowthKeyword); $('#growth-load-trends').addEventListener('click', loadGrowthTrends);
+$('#growth-toggle-ignored').addEventListener('click', () => { state.growthShowIgnored = !state.growthShowIgnored; loadGrowthTrends(); });
+$('#growth-load-sources').addEventListener('click', loadGrowthSources); $('#growth-import-source').addEventListener('click', importGrowthSource); $('#growth-strategy-button').addEventListener('click', analyzeGrowthStrategy);
+$('#growth-generate-recommendations').addEventListener('click', generateGrowthRecommendations); $('#growth-save-draft').addEventListener('click', async () => { try { await persistGrowthDraft(); toast('초안을 저장했습니다. 자동 게시되지 않습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } });
+$('#growth-review-draft').addEventListener('click', reviewGrowthDraft); $('#growth-rewrite-draft').addEventListener('click', rewriteGrowthDraft); $('#growth-promote-draft').addEventListener('click', promoteGrowthDraft);
+$('#growth-draft-kind').addEventListener('change', syncGrowthDraftActions); syncGrowthDraftActions();
+$('#growth-create-series').addEventListener('click', createGrowthSeries); $('#growth-load-drafts').addEventListener('click', loadGrowthDrafts); $('#growth-load-recycle').addEventListener('click', loadGrowthRecycleSources);
 document.querySelectorAll('[data-action="refresh"]').forEach(item => item.addEventListener('click', () => switchTab(state.tab, false)));
 $('#process-content').addEventListener('click', processContent); $('#direct-candidate-content').addEventListener('click', directCandidateContent); $('#process-inbox-ai').addEventListener('click', startInboxAi); $('#confirm-inbox-ai').addEventListener('click', confirmInboxAi); $('#ignore-inbox').addEventListener('click', ignoreInbox);
 ['#input-title','#input-content','#input-instruction','#input-source','#input-type'].forEach(selector => $(selector).addEventListener('input', () => { clearTimeout(saveDraft.timer); saveDraft.timer = setTimeout(saveDraft, 350); }));
@@ -379,6 +685,7 @@ document.querySelectorAll('[data-inbox-source]').forEach(item => item.addEventLi
 $('#candidate-search').addEventListener('input', () => { clearTimeout(loadCandidates.timer); loadCandidates.timer = setTimeout(() => { state.candidatePage = 1; loadCandidates(); }, 350); }); $('#candidate-date').addEventListener('change', () => { state.candidatePage = 1; loadCandidates(); });
 $('#select-all').addEventListener('change', event => { state.candidates.forEach(item => { if (item.status !== 'Published') event.target.checked ? state.selected.add(item.id) : state.selected.delete(item.id); }); renderCandidates(); });
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
+$('#ai-provider').addEventListener('change', refreshAiProviderControls);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
 $('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);

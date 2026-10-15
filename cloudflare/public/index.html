@@ -27,6 +27,7 @@
       <section class="panel"><div class="section-heading"><div><p class="kicker">WEEKLY</p><h2>이번 주 성과</h2></div></div><div id="weekly-report" class="compact-list"></div></section>
       <details class="panel advanced-details"><summary>운영 세부 정보</summary>
         <section class="detail-section"><div class="section-heading"><div><p class="kicker">AI BUDGET</p><h2>오늘 AI 사용</h2></div><strong id="ai-usage-total">0 / 12</strong></div><div id="ai-usage-detail" class="muted">성공 0 · 실패 0</div><div class="progress"><span id="ai-usage-bar"></span></div></section>
+        <section id="cloud-run-budget-panel" class="detail-section"><div class="section-heading"><div><p class="kicker">GOOGLE CLOUD RUN</p><h2>자체 사용량 안전 한도</h2></div><strong id="cloud-run-budget-state">설정 확인 중</strong></div><div id="cloud-run-budget-detail" class="muted">Cloud Run 사용량은 청구서의 실제 사용량과 다를 수 있습니다.</div><div class="progress"><span id="cloud-run-budget-bar"></span></div><p class="muted">이는 애플리케이션 추정치 기반 차단입니다. 실제 청구 금액 0원이나 즉시 과금 차단을 보장하지 않습니다.</p></section>
         <section class="detail-section"><div class="section-heading"><div><p class="kicker">OPERATIONS</p><h2>자동화 상태</h2></div><button class="text-button" data-action="refresh">새로고침</button></div><div id="operation-grid" class="operation-grid"></div></section>
         <section class="detail-section"><div class="section-heading"><div><p class="kicker">SOURCES</p><h2>수집 상태</h2></div></div><div id="source-list" class="compact-list"></div></section>
       </details>
@@ -69,6 +70,59 @@
     <section class="view" data-view="history">
       <section class="panel"><div class="section-heading"><div><p class="kicker">PUBLISH LOG</p><h2>게시 기록</h2></div></div><div id="history-list" class="compact-list"></div><div id="history-pagination" class="pagination"></div></section>
     </section>
+
+    <section class="view" data-view="growth">
+      <section class="panel growth-intro">
+        <div class="section-heading"><div><p class="kicker">GROWTH STUDIO</p><h2>콘텐츠 성장 작업실</h2></div><span id="growth-status" class="chip">기능 확인 중</span></div>
+        <p class="muted">AI 제안은 직접 요청할 때만 실행됩니다. 자동 답글·자동 좋아요·팔로우는 제공하지 않으며, 모든 초안은 기존 SocialAI 검토 흐름을 거칩니다.</p>
+        <div id="growth-enable-panel" class="growth-enable" hidden><p>Growth Studio는 기본 비활성화 상태입니다. 이 모듈을 켜도 AI가 자동 실행되거나 글이 게시되지 않습니다.</p><button id="growth-enable" class="primary">Growth Studio 켜기</button></div>
+        <div id="growth-settings-row" class="growth-settings-row" hidden>
+          <label class="inline-check"><input id="growth-radar-enabled" type="checkbox"> Threads 공식 키워드 탐색 사용</label>
+          <label class="inline-check"><input id="growth-engagement-enabled" type="checkbox"> AI 답글·인용 초안 사용 (외부 게시 안 함)</label>
+          <span class="tiny-status">자동 답글: 항상 꺼짐</span>
+          <button id="growth-save-settings" class="secondary">기능 설정 저장</button>
+        </div>
+      </section>
+      <div id="growth-workspace" hidden>
+        <nav class="growth-tabs" aria-label="Growth Studio 메뉴">
+          <button class="active" data-growth-tab="today">오늘</button><button data-growth-tab="explore">탐색</button><button data-growth-tab="drafts">초안</button><button data-growth-tab="performance">성과</button><button data-growth-tab="series">시리즈</button>
+        </nav>
+        <section class="growth-page active" data-growth-page="today">
+          <section class="panel"><div class="section-heading"><div><p class="kicker">OVERVIEW</p><h2>성장 현황</h2></div><button id="growth-refresh" class="text-button">새로고침</button></div><div id="growth-kpis" class="growth-kpis"></div><p id="growth-guidance" class="muted"></p></section>
+          <section class="panel"><div class="section-heading"><div><p class="kicker">NEXT STEP</p><h2>오늘 할 일</h2></div></div><div id="growth-next-steps" class="compact-list"></div></section>
+        </section>
+        <section class="growth-page" data-growth-page="explore">
+          <section class="panel"><div class="section-heading"><div><p class="kicker">OFFICIAL API · MANUAL ONLY</p><h2>키워드 레이더</h2></div></div><p class="notice">검색은 사용자가 버튼을 눌렀을 때 Threads 공식 API만 호출합니다. 검색 결과는 참고자료이며 자동 게시나 자동 답글에 사용하지 않습니다. 앱에 `threads_keyword_search` 권한이 없으면 결과를 가져올 수 없습니다.</p>
+            <div class="field-grid"><label>키워드 추가<input id="growth-keyword-input" maxlength="80" placeholder="예: AI 에이전트"></label><button id="growth-add-keyword" class="secondary growth-action-align">키워드 저장</button></div><div id="growth-keywords" class="growth-keywords"></div>
+          </section><section class="panel"><div class="section-heading"><div><p class="kicker">SAVED RESULTS</p><h2>최근 탐색 결과</h2></div><div class="growth-results-actions"><button id="growth-toggle-ignored" class="text-button">관심 없음 보기</button><button id="growth-load-trends" class="text-button">불러오기</button></div></div><div id="growth-trends" class="compact-list"></div></section>
+        </section>
+        <section class="growth-page" data-growth-page="drafts">
+          <section class="panel growth-editor"><div class="section-heading"><div><p class="kicker">EDITOR</p><h2>초안 편집</h2></div><span id="growth-draft-status" class="tiny-status">새 초안</span></div>
+            <div class="field-grid"><label>제목<input id="growth-draft-title" maxlength="160" placeholder="초안 제목"></label><label>주제<input id="growth-draft-topic" maxlength="80" placeholder="예: AI 활용"></label></div>
+            <label>초안 종류<select id="growth-draft-kind"><option value="POST">게시글</option><option value="REPLY">답글 초안</option><option value="QUOTE">인용 초안</option></select></label>
+            <div class="field-grid growth-source-picker"><label>기존 원재료<select id="growth-source-select"><option value="">불러온 원재료에서 선택</option></select></label><div class="growth-source-actions"><button id="growth-load-sources" class="secondary" type="button">원재료 불러오기</button><button id="growth-import-source" class="text-button" type="button">선택한 원재료 사용</button></div></div><p id="growth-source-note" class="muted">원재료 목록은 직접 불러올 때만 조회합니다. 민감정보가 감지된 자료는 목록에서 제외됩니다.</p>
+            <label>근거 원문 / 참고 내용<textarea id="growth-source-text" rows="6" maxlength="16000" placeholder="직접 정리한 내용이나 기존 대화에서 공유할 부분을 입력하세요."></textarea></label>
+            <label>게시 초안<textarea id="growth-draft-content" rows="7" maxlength="5000" placeholder="AI 없이 직접 작성하거나, 추천 결과를 불러오세요."></textarea></label>
+            <label>참고 Threads 게시물 URL<input id="growth-draft-permalink" type="url" maxlength="500" placeholder="https://www.threads.com/@... (선택)"></label>
+            <p class="muted">게시글은 800자 제한을 확인합니다. AI 검토 점수는 실제 조회수·도달 예상치가 아닙니다.</p>
+            <div class="growth-editor-actions"><button id="growth-generate-recommendations" class="secondary">AI 아이디어 3개 만들기</button><button id="growth-save-draft" class="primary">초안 저장</button><button id="growth-review-draft" class="secondary">품질 검토</button><select id="growth-rewrite-action" aria-label="초안 재작성 유형"><option value="natural">자연스럽게</option><option value="shorter">더 짧게</option><option value="hook">훅 개선</option><option value="recycle">다른 관점으로 재활용</option></select><button id="growth-rewrite-draft" class="secondary">새 버전 제안</button><button id="growth-promote-draft" class="primary">기존 후보 관리에 등록</button></div>
+            <div id="growth-ai-results" class="growth-results" hidden></div><div id="growth-review-result" class="growth-review" hidden></div><div id="growth-version-result" class="growth-version" hidden></div>
+          </section>
+          <section class="panel"><div class="section-heading"><div><p class="kicker">SAVED DRAFTS</p><h2>저장된 초안</h2></div><button id="growth-load-drafts" class="text-button">새로고침</button></div><div id="growth-draft-list" class="compact-list"></div></section>
+          <section class="panel"><div class="section-heading"><div><p class="kicker">RECYCLE</p><h2>게시한 글을 새 관점으로</h2></div><button id="growth-load-recycle" class="text-button">불러오기</button></div><p class="muted">기존 게시물을 골라 별도 초안으로 복제합니다. 원본·게시 이력은 바뀌지 않습니다.</p><div id="growth-recycle-list" class="compact-list"></div></section>
+        </section>
+        <section class="growth-page" data-growth-page="performance">
+          <section class="panel"><div class="section-heading"><div><p class="kicker">REAL THREADS INSIGHTS</p><h2>최근 7일</h2></div></div><div id="growth-performance-7" class="growth-performance"></div></section>
+          <section class="panel"><div class="section-heading"><div><p class="kicker">REAL THREADS INSIGHTS</p><h2>최근 28일</h2></div></div><div id="growth-performance-28" class="growth-performance"></div></section>
+          <section class="panel"><div class="section-heading"><div><p class="kicker">AI STRATEGY · EXPLICIT ONLY</p><h2>다음 콘텐츠 실험</h2></div><button id="growth-strategy-button" class="secondary">AI 전략 분석</button></div><div id="growth-strategy-result" class="growth-review" hidden></div><p class="muted">실측 집계만 AI에 전달합니다. 분석을 눌러도 조회수 예측이나 게시 작업은 하지 않습니다.</p></section>
+          <p class="notice">기존 `post_metrics` 실측 데이터만 표시합니다. 지표가 없는 게시물은 제외되며, 표본이 적으면 주제별 성과를 단정할 수 없습니다.</p>
+        </section>
+        <section class="growth-page" data-growth-page="series">
+          <section class="panel"><div class="section-heading"><div><p class="kicker">CONTENT LAB</p><h2>콘텐츠 시리즈</h2></div></div><label>새 시리즈 제목<input id="growth-series-title" maxlength="160" placeholder="예: 일하면서 AI를 써본 기록"></label><label>소개<textarea id="growth-series-description" rows="3" maxlength="1000" placeholder="시리즈에서 다룰 범위"></textarea></label><button id="growth-create-series" class="primary">시리즈 만들기</button></section>
+          <section class="panel"><div id="growth-series-list" class="compact-list"></div></section>
+        </section>
+      </div>
+    </section>
   </main>
 
   <div id="selection-bar" class="selection-bar" hidden><div><strong id="selection-count">0</strong>개 선택<button id="selection-clear" class="link-button">해제</button></div><div class="selection-actions"><button data-bulk="reject">거절</button><button data-bulk="delete">삭제</button><button id="merge-button" class="primary">합치기</button></div><p id="bulk-result" class="notice" hidden></p></div>
@@ -79,6 +133,7 @@
     <button data-tab="candidates"><span class="nav-icon">☷</span><span>후보 관리</span></button>
     <button data-tab="schedule"><span class="nav-icon">◷</span><span>예약 관리</span></button>
     <button data-tab="history"><span class="nav-icon">✓</span><span>게시 기록</span></button>
+    <button data-tab="growth"><span class="nav-icon">✳</span><span>Growth</span></button>
   </nav>
 
   <dialog id="candidate-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="kicker">CANDIDATE</p><h2 id="candidate-dialog-title">후보 상세</h2></div><button value="cancel" class="close-button" aria-label="닫기">×</button></div><div id="candidate-detail" class="dialog-scroll"></div></form></dialog>
@@ -110,9 +165,20 @@
       </details>
       <section class="detail-section">
         <h3>AI Provider</h3>
-        <div class="field-grid"><label>기본 Provider<select id="ai-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="SELF_HOSTED">Self-hosted (OpenAI-compatible)</option></select></label><label>기본 Model<input id="ai-model" maxlength="200" placeholder="예: qwen2.5:7b"></label></div>
-        <label>Self-hosted HTTPS Endpoint<input id="self-hosted-endpoint" type="url" placeholder="https://ai.example.com"></label>
+        <div class="field-grid"><label>기본 Provider<select id="ai-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="SELF_HOSTED">Self-hosted (OpenAI-compatible)</option><option value="GOOGLE_CLOUD_RUN">Google Cloud Run (Gemma / Qwen)</option></select></label><label id="generic-ai-model-field">기본 Model<input id="ai-model" maxlength="200" placeholder="예: qwen2.5:7b"></label><label id="cloud-run-model-field" hidden>Cloud Run 모델<select id="cloud-run-model"><option value="gemma-4-e2b">Gemma 4 E2B</option><option value="qwen3-4b">Qwen3 4B</option></select></label></div>
+        <label id="self-hosted-endpoint-field">Self-hosted HTTPS Endpoint<input id="self-hosted-endpoint" type="url" placeholder="https://ai.example.com"></label>
         <p id="ai-secret-status" class="notice">인증키는 D1에 저장하지 않습니다. 필요하면 SELF_HOSTED_AI_API_KEY를 Cloudflare Worker Secret으로 등록하세요. Ollama 11434 포트를 인터넷에 직접 공개하지 마세요.</p>
+        <div id="cloud-run-provider-fields" class="detail-section" hidden>
+          <h4>Cloud Run 모델 Endpoint</h4>
+          <label>Gemma 4 E2B HTTPS Endpoint<input id="cloud-run-gemma-endpoint" type="url" placeholder="https://socialai-gemma-….asia-northeast2.run.app"></label>
+          <label>Qwen3 4B HTTPS Endpoint<input id="cloud-run-qwen-endpoint" type="url" placeholder="https://socialai-qwen-….asia-northeast2.run.app"></label>
+          <p id="google-service-account-status" class="notice">Cloud Run은 비공개 IAM 인증을 사용합니다. Service Account 인증 JSON은 Worker Secret에만 보관하며 D1에는 저장하지 않습니다.</p>
+          <div class="field-grid"><label>하루 최대 요청<input id="cloud-run-daily-limit" type="number" min="0" max="100"></label><label>월 최대 요청<input id="cloud-run-monthly-limit" type="number" min="0" max="1000"></label></div>
+          <div class="field-grid"><label>월 예상 CPU 상한 (vCPU-s)<input id="cloud-run-cpu-limit" type="number" min="0" max="180000"></label><label>월 예상 메모리 상한 (GiB-s)<input id="cloud-run-memory-limit" type="number" min="0" max="360000"></label></div>
+          <div class="field-grid"><label>최대 요청 시간 (초)<input id="cloud-run-max-seconds" type="number" min="15" max="180"></label><label>기동 여유 추정 (초)<input id="cloud-run-startup-seconds" type="number" min="0" max="180"></label></div>
+          <label class="inline-check"><input id="cloud-run-limit-fallback" type="checkbox"> Cloud Run 안전 한도 도달 시 Workers AI로 대체 (Cloudflare AI 일일 한도도 적용)</label>
+          <p class="muted">기본 안전 한도는 공식 무료량의 절반 이하이며, 모델당 2 vCPU / 8 GiB를 보수적으로 추정합니다. Cloud Run 서비스 시작, 이미지 전송, 로그, 다른 프로젝트 사용량 등은 실시간 청구 데이터와 일치하지 않을 수 있습니다.</p>
+        </div>
         <div class="field-grid"><label>Fallback Provider<select id="ai-fallback-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="NONE">사용 안 함</option></select></label><label>Fallback Model<input id="ai-fallback-model" maxlength="200" placeholder="기본 Workers AI 모델"></label></div>
         <label class="inline-check"><input id="ai-fallback-enabled" type="checkbox"> Self-hosted 일시 장애 시 Cloudflare로 전환 (timeout / 연결 실패 / 5xx만)</label>
         <div class="button-row"><button type="button" id="ai-test-connection" class="secondary">연결 테스트</button><span id="ai-test-result" class="muted" role="status"></span></div>
