@@ -75,6 +75,7 @@
 
 - `threads_keyword_search` 권한을 앱에 추가하는 것과 Advanced Access/App Review 승인은 서로 다르다. 기존 실제 검색 오류는 `threads_app_review_required`였으며, 현재 심사 승인됐다고 주장할 수 없다.
 - 콘솔의 Tech Provider 설명은 앱 검수에서 더 높은 접근 수준을 요청하려는 제공자 흐름에 관한 것이다. 이 설명만으로 개인 앱의 모든 기본 검수에 Tech Provider 등록이 필수라고 단정하지 않는다.
+- 다만 이 앱에서 권한을 App Review에 추가하려고 열었던 Meta 모달에는 “To add a permission or feature to App Review, become a Tech Provider”라고 표시됐고, Access Verification 요건과 Tech Provider 식별 후 되돌릴 수 없다는 경고가 함께 있었다. 반면 Meta 공식 Developer News 목록은 “Retiring Access Verification for Tech Provider Apps”라는 공지를 현재 표시하며, 설명에는 Tech Provider 온보딩에서 Access Verification이 더는 필요하지 않다고 적혀 있다. 두 Meta 표면의 안내가 일치하지 않으므로, 비밀번호 재인증 뒤 앱의 최신 콘솔 상태를 다시 확인해야 한다. Tech Provider 전환은 비가역 경고가 있어 임의로 진행하지 않았다.
 - 2026-10-15 Meta 콘솔에서 개인정보처리방침 URL과 데이터 삭제 안내 URL을 운영 공개 페이지로 저장했다. 저장 성공 토스트와 입력값을 확인했다. 저장 직전 제출 부적격 목록에는 1024x1024 앱 아이콘, 개인정보처리방침 URL, 앱 카테고리가 표시됐으므로 페이지를 새로고침한 뒤 남은 목록을 다시 확인해야 한다.
 - 같은 화면에서는 현재 연결된 플랫폼 설정을 확인할 수 없었다. Meta의 `플랫폼 추가` 조작이 필요할 수 있으나 실제 앱 형태에 맞는 플랫폼 선택 전에는 임의로 추가하지 않는다.
 - App Review 화면에는 `threads_content_publish`, `threads_keyword_search`, `threads_basic`가 새 요청으로 올라와 있으나 제출되지 않았다. 검수 제출 버튼은 비활성화 상태다.
