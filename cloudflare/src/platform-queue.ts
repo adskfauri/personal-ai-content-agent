@@ -51,7 +51,7 @@ export interface FlowerCaption { caption: string; hashtags: string[]; flower: st
 function normalizeTags(value: unknown): string[] {
   const list = Array.isArray(value) ? value.filter((tag): tag is string => typeof tag === "string")
     : typeof value === "string" ? value.split(/[\s,]+/) : [];
-  return [...new Set(list.map((tag) => `#${tag.replace(/^#+/, "").replace(/\s+/g, "")}`).filter((tag) => tag.length > 1))].slice(0, 25);
+  return [...new Set(list.map((tag) => `#${tag.replace(/[#\s,.]/g, "")}`).filter((tag) => tag.length > 1))].slice(0, 25);
 }
 
 // Accepts strict JSON, JSON inside prose/code fences, alternative key names, or plain text with inline #tags.
