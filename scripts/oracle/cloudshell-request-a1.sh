@@ -12,18 +12,24 @@ q() { "$@" --raw-output 2>/dev/null | grep -o 'ocid1[^" ]*\|^[0-9.]*$' | head -1
 EXIST=$(q oci compute instance list -c "$C" --display-name $NAME --lifecycle-state RUNNING --query 'data[0].id')
 [ -n "$EXIST" ] && { echo "already running: $EXIST"; exit 0; }
 
-VCN=$(q oci network vcn list -c "$C" --display-name socialai-vcn --query 'data[0].id')
-[ -z "$VCN" ] && { oci network vcn create -c "$C" --display-name socialai-vcn --cidr-blocks '["10.0.0.0/16"]' --wait-for-state AVAILABLE >/dev/null 2>&1
-  VCN=$(q oci network vcn list -c "$C" --display-name socialai-vcn --query 'data[0].id'); }
-[ -z "$VCN" ] && { echo "VCN 생성 실패"; exit 1; }
+# Reuse an existing VCN (Always Free allows only 2); create one only if none exists.
+VCN=$(q oci network vcn list -c "$C" --lifecycle-state AVAILABLE --query 'data[0].id')
+[ -z "$VCN" ] && { oci network vcn create -c "$C" --display-name socialai-vcn --cidr-blocks '["10.0.0.0/16"]' --wait-for-state AVAILABLE 2>&1 | tail -3
+  VCN=$(q oci network vcn list -c "$C" --lifecycle-state AVAILABLE --query 'data[0].id'); }
+[ -z "$VCN" ] && { echo "VCN 없음"; exit 1; }
 IGW=$(q oci network internet-gateway list -c "$C" --vcn-id "$VCN" --query 'data[0].id')
-[ -z "$IGW" ] && { oci network internet-gateway create -c "$C" --vcn-id "$VCN" --is-enabled true --display-name socialai-igw --wait-for-state AVAILABLE >/dev/null 2>&1
+[ -z "$IGW" ] && { oci network internet-gateway create -c "$C" --vcn-id "$VCN" --is-enabled true --display-name socialai-igw --wait-for-state AVAILABLE 2>&1 | tail -3
   IGW=$(q oci network internet-gateway list -c "$C" --vcn-id "$VCN" --query 'data[0].id'); }
 RT=$(q oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"')
-oci network route-table update --rt-id "$RT" --force --route-rules "[{\"destination\":\"0.0.0.0/0\",\"networkEntityId\":\"$IGW\"}]" >/dev/null || { echo "라우팅 설정 실패"; exit 1; }
-SUBNET=$(q oci network subnet list -c "$C" --vcn-id "$VCN" --query 'data[0].id')
-[ -z "$SUBNET" ] && { oci network subnet create -c "$C" --vcn-id "$VCN" --cidr-block 10.0.0.0/24 --display-name socialai-subnet --wait-for-state AVAILABLE >/dev/null 2>&1
-  SUBNET=$(q oci network subnet list -c "$C" --vcn-id "$VCN" --query 'data[0].id'); }
+# Add a default route only if none exists; never overwrite existing rules.
+if ! oci network route-table get --rt-id "$RT" --query 'data."route-rules"[].destination' --raw-output 2>/dev/null | grep -q '0.0.0.0/0'; then
+  RULES=$(oci network route-table get --rt-id "$RT" --query 'data."route-rules"' --raw-output 2>/dev/null | python3 -c "import sys,json;r=json.loads(sys.stdin.read() or '[]') or [];r.append({'destination':'0.0.0.0/0','networkEntityId':'$IGW'});print(json.dumps(r))")
+  oci network route-table update --rt-id "$RT" --force --route-rules "$RULES" >/dev/null || { echo "라우팅 설정 실패"; exit 1; }
+fi
+SUBNET=$(q oci network subnet list -c "$C" --vcn-id "$VCN" --query 'data[?"prohibit-public-ip-on-vnic"==`false`] | [0].id')
+[ -z "$SUBNET" ] && { CIDR=$(oci network vcn get --vcn-id "$VCN" --query 'data."cidr-blocks"[0]' --raw-output | sed 's#\.[0-9]*\.[0-9]*/[0-9]*$#.250.0/24#')
+  oci network subnet create -c "$C" --vcn-id "$VCN" --cidr-block "$CIDR" --display-name socialai-public --wait-for-state AVAILABLE 2>&1 | tail -3
+  SUBNET=$(q oci network subnet list -c "$C" --vcn-id "$VCN" --query 'data[?"prohibit-public-ip-on-vnic"==`false`] | [0].id'); }
 IMAGE=$(q oci compute image list -c "$C" --operating-system "Canonical Ubuntu" --operating-system-version 24.04 --shape VM.Standard.A1.Flex --sort-by TIMECREATED --query 'data[0].id')
 for v in VCN IGW RT SUBNET IMAGE; do [ -n "${!v}" ] || { echo "$v 없음"; exit 1; }; done; echo "network/image OK"
 
