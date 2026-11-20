@@ -414,6 +414,7 @@ async function openSettings() {
     $('#ai-fallback-model').value = settings.fallbackModel || ''; $('#ai-fallback-enabled').checked = Boolean(settings.fallbackEnabled);
     $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
     refreshAiProviderControls();
+    $('#cf-overflow-local').checked = settings.cloudflare_overflow_to_local_ai === 'true';
     $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30';
     state.prompts = prompts.items; loadPromptEditor(); state.settingsLoaded = true;
   } catch (error) {
@@ -612,6 +613,7 @@ async function saveSettings() {
       autoModeEnabled: $('#auto-mode-enabled').checked, gapFillerEnabled: $('#gap-filler-enabled').checked,
       automaticGithubCollection: $('#github-collection-enabled').checked, webSearchEnabled: $('#web-search-enabled').checked,
       autoPublishNoResponse: $('#no-response-publish-enabled').checked, autoMaxPostsPerDay: Number($('#auto-max-posts').value),
+      cloudflareOverflowToLocalAi: $('#cf-overflow-local').checked,
       deadlineAutopilotEnabled: $('#deadline-enabled').checked, deadlineAutopilotKst: $('#deadline-time').value || '17:30',
       blockedTerms: $('#blocked-terms').value.split(',').map(value => value.trim()).filter(Boolean)
     }) });

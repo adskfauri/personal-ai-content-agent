@@ -1232,6 +1232,7 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
     ["autoModeEnabled", "auto_mode_enabled"], ["gapFillerEnabled", "gap_filler_enabled"],
     ["automaticGithubCollection", "automatic_github_collection"], ["webSearchEnabled", "web_search_enabled"],
     ["autoPublishNoResponse", "auto_publish_no_response"], ["deadlineAutopilotEnabled", "deadline_autopilot_enabled"],
+    ["cloudflareOverflowToLocalAi", "cloudflare_overflow_to_local_ai"],
   ] as const) if (typeof body[requestKey] === "boolean") allowed[settingKey] = String(body[requestKey]);
   if (body.autoMaxPostsPerDay !== undefined) {
     const value = Number(body.autoMaxPostsPerDay);
@@ -2305,6 +2306,17 @@ async function callAi(
     const attempts = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE correlation_id=? AND provider<>requested_provider")
       .bind(correlationId).first<{ count: number }>();
     if (Number(attempts?.count ?? 0) > 0) await env.DB.prepare("UPDATE ai_usage SET fallback_used=1 WHERE correlation_id=?").bind(correlationId).run();
+    // Cloudflare first, then the user's Local AI Agent (e.g. the Oracle server) once Workers AI is exhausted or failing.
+    if (config.primary.provider === "CLOUDFLARE_WORKERS_AI" && action !== "CONNECTION_TEST"
+      && error instanceof AiProviderError && error.provider === "CLOUDFLARE_WORKERS_AI"
+      && await booleanSetting(env, "cloudflare_overflow_to_local_ai", false) && await booleanSetting(env, "local_ai_enabled", false)) {
+      const localModel = await settingValue(env, "local_ai_selected_model", "");
+      if (localModel) {
+        console.warn("Workers AI failed; overflowing to Local AI Agent", action);
+        try { return await generateWithLocalAiAgent(env, action, prompt, maxTokens, () => assertAiQuota(env), localModel); }
+        catch (localError) { if (localError instanceof LocalAiPendingError) throw localError; console.warn("Local AI overflow failed", safeError(localError)); }
+      }
+    }
     throw error;
   }
 }

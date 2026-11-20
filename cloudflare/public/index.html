@@ -186,6 +186,7 @@
         <p id="ai-secret-status" class="notice">인증키는 D1에 저장하지 않습니다. 필요하면 SELF_HOSTED_AI_API_KEY를 Cloudflare Worker Secret으로 등록하세요. Ollama 11434 포트를 인터넷에 직접 공개하지 마세요.</p>
         <p id="local-ai-provider-help" class="muted" hidden>Inbox·후보 AI 요청은 아래 모델 선택 방식(Quality/Speed/Auto/Direct)을 따릅니다. 선택한 기본 모델은 Direct 모드에서 사용하며, 실제 처리에는 PC Agent가 온라인이어야 합니다.</p>
         <div class="field-grid"><label>Fallback Provider<select id="ai-fallback-provider"><option value="CLOUDFLARE_WORKERS_AI">Cloudflare Workers AI</option><option value="NONE">사용 안 함</option></select></label><label>Fallback Model<input id="ai-fallback-model" maxlength="200" placeholder="기본 Workers AI 모델"></label></div>
+        <label class="inline-check"><input id="cf-overflow-local" type="checkbox"> Cloudflare 한도 소진·장애 시 Local AI Agent(오라클 서버)로 넘기기</label>
         <label class="inline-check"><input id="ai-fallback-enabled" type="checkbox"> Self-hosted 일시 장애 시 Cloudflare로 전환 (timeout / 연결 실패 / 5xx만)</label>
         <div class="button-row"><button type="button" id="ai-test-connection" class="secondary">연결 테스트</button><span id="ai-test-result" class="muted" role="status"></span></div>
       </section>

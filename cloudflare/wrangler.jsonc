@@ -34,7 +34,7 @@
 		]
 	},
 	"vars": {
-		"AI_MODEL": "@cf/meta/llama-3.2-3b-instruct",
+		"AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 		"GITHUB_USERNAME": "adskfauri",
 		"VAPID_SUBJECT": "https://github.com/adskfauri",
 		"TELEGRAM_CHAT_ID": "",

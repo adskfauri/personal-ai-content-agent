@@ -24,3 +24,6 @@ cloudflare/.dev.vars
 *.suo
 *.userosscache
 *.sln.docstates
+
+# private Node used by scripts/Deploy-Cloudflare.ps1
+/.node/
