@@ -90,6 +90,7 @@ describe("platform queue helpers", () => {
     const parsed = parseFlowerCaption('```json\n{"flower":"수국","caption":"🌸 오늘의 꽃 · 수국","hashtags":["수국","#flower","flower","꽃 스타그램"]}\n```');
     expect(parsed).toEqual({ flower: "수국", caption: "🌸 오늘의 꽃 · 수국", hashtags: ["#수국", "#flower", "#꽃스타그램"] });
     expect(composeInstagramCaption(parsed!)).toBe("🌸 오늘의 꽃 · 수국\n\n#수국 #flower #꽃스타그램");
-    expect(parseFlowerCaption("no json")).toBeNull();
+    expect(parseFlowerCaption("plain caption #a")).toEqual({ caption: "plain caption", hashtags: ["#a"], flower: "" });
+    expect(parseFlowerCaption('{"x":1}')).toBeNull();
   });
 });
