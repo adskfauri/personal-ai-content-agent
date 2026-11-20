@@ -12,6 +12,7 @@ import {
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 import { routeGrowthStudio } from "./growth-studio";
+import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, deadlinePhase, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
@@ -20,7 +21,7 @@ import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeL
 interface Env extends AuthEnv {
   DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
   THREADS_ACCESS_TOKEN?: string; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string;
-  SELF_HOSTED_AI_API_KEY?: string; LOCAL_AI_AGENT_KEY?: string;
+  SELF_HOSTED_AI_API_KEY?: string; LOCAL_AI_AGENT_KEY?: string; INSTAGRAM_ACCESS_TOKEN?: string; PUBLIC_BASE_URL?: string;
   VAPID_SUBJECT?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string;
   PUBLISH_MODE?: string; AI_MODEL: string; GITHUB_USERNAME?: string; GITHUB_TOKEN?: string; BRAVE_SEARCH_API_KEY?: string;
   AUTH_MODE?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_GOOGLE_EMAIL?: string;
@@ -76,6 +77,8 @@ export default {
         if (request.method !== "GET" && request.method !== "HEAD") return withAssetSecurity(new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } }));
         return withAssetSecurity(await env.ASSETS.fetch(new Request(new URL(publicPage, url), { method: request.method })));
       }
+      const media = url.pathname.match(/^\/media\/([A-Za-z0-9_-]+)\.jpg$/);
+      if (media && (request.method === "GET" || request.method === "HEAD")) return serveMedia(env, media[1] ?? "");
       if (url.pathname.startsWith("/api/local-ai/agent/")) return routeLocalAiAgentApi(request, env, url);
       if (url.pathname === "/health") return json({ status: "healthy", platform: "cloudflare", publishMode: publishMode(env) });
       if (url.pathname === "/api/auth/config" && request.method === "GET") return authConfig(request, env);
@@ -116,15 +119,25 @@ export default {
     if (!await isEmergencyStopped(env)) await publishDue(env, context);
     try { await notifyUpcoming(env); } catch { console.warn("Upcoming notification delivery failed"); }
     const scheduled = new Date(controller.scheduledTime);
+    try { await runPlatformQueue(env, flowerDeps(env)); } catch (error) { console.error("Platform queue failed", safeError(error)); }
     try { await runDeadlineAutopilot(env, context, scheduled); } catch (error) { console.error("Deadline autopilot failed", safeError(error)); }
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
     if (scheduled.getUTCHours() === 8 && scheduled.getUTCMinutes() === 25) await collectPostMetrics(env);
   },
 } satisfies ExportedHandler<Env>;
 
+function flowerDeps(env: Env): FlowerDeps {
+  return {
+    generateText: (action, prompt, maxTokens) => callAi(env, action, [FIXED_AI_GUARDRAIL, prompt].join("\n"), {}, maxTokens),
+    notify: (key, title, body, url) => notify(env, key, title, body, url, null, "PLATFORM_NOTICE", "error"),
+  };
+}
+
 async function handleApi(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response> {
   const localAiResponse = await routeLocalAiUserApi(request, env, url);
   if (localAiResponse) return localAiResponse;
+  const flowerResponse = await routeFlowerStudio(request, env, url, flowerDeps(env));
+  if (flowerResponse) return flowerResponse;
   const growthResponse = await routeGrowthStudio(request, env, url, {
     generateAi: async (action, prompt, aiContext, maxTokens) => {
       if (await localAiGrowthEnabled(env)) return queueGrowthStudioAi(env, action, prompt, maxTokens);

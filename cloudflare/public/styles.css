@@ -56,3 +56,14 @@
 .calendar-day strong{font-size:.8rem}
 .calendar-item{margin:0;font-size:.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .calendar-item.published{color:var(--success)}
+.segmented{grid-template-columns:repeat(4,1fr)!important}
+.flower-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
+.flower-card{position:relative;display:grid;gap:4px;padding:6px;border:1px solid var(--line);border-radius:12px;background:#11161e;cursor:pointer}
+.flower-card.selected{border-color:var(--accent)}
+.flower-card input{position:absolute;top:10px;left:10px}
+.flower-card img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px}
+.flower-card strong{font-size:.8rem}
+.flower-post{display:grid;gap:8px}
+.flower-post textarea{width:100%}
+.flower-thumbs{display:flex;gap:6px}
+.flower-thumbs img{width:64px;height:64px;object-fit:cover;border-radius:8px}

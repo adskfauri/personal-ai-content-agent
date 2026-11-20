@@ -9,12 +9,12 @@ const state = {
   localAiActiveJobId: null
 };
 const labels = { today: '오늘', write: '글', schedule: '일정', growth: 'Growth Studio' };
-const tabAliases = { home: ['today'], content: ['write', 'new'], candidates: ['write', 'candidates'], history: ['schedule'], inbox: ['write', 'inbox'] };
+const tabAliases = { home: ['today'], content: ['write', 'new'], candidates: ['write', 'candidates'], history: ['schedule'], inbox: ['write', 'inbox'], flowers: ['write', 'flowers'] };
 function resolveTab(name) { const alias = tabAliases[name]; if (alias) { if (alias[1]) state.writePage = alias[1]; return alias[0]; } return labels[name] ? name : 'today'; }
 const statusLabels = { Pending: '확인 필요', Approved: '예약됨', Published: '게시됨', Rejected: '거절됨', Failed: '실패', Archived: '보관됨',
   New: '새 원재료', Processed: '처리됨', Ignored: '검토 제외', Error: '오류', Selected: '선택됨', Processing: '처리 중',
   Safe: '안전', Review: '확인 권장', Sensitive: '민감', Blocked: '차단',
-  Succeeded: '게시 성공', Uncertain: '확인 필요', DryRunSimulated: '시뮬레이션', Idle: '대기', Publishing: '게시 중', Auto: '자동', Manual: '수동' };
+  Analyzed: '분석 완료', AnalyzeFailed: '분석 실패', Queued: '게시 대기', Succeeded: '게시 성공', Uncertain: '확인 필요', DryRunSimulated: '시뮬레이션', Idle: '대기', Publishing: '게시 중', Auto: '자동', Manual: '수동' };
 const ko = value => statusLabels[value] || value;
 state.tab = resolveTab(location.hash.replace('#', '').split('/')[0]);
 const filterLabels = { pending: '확인 필요', all: '전체', approved: '승인됨', scheduled: '예약됨', published: '게시됨', rejected: '거절됨', failed: '실패', trash: '휴지통' };
@@ -110,7 +110,7 @@ async function setWritePage(name) {
 async function loadWritePage() {
   document.querySelectorAll('[data-write-page]').forEach(item => item.classList.toggle('active', item.dataset.writePage === state.writePage));
   document.querySelectorAll('[data-write-page-body]').forEach(item => item.classList.toggle('active', item.dataset.writePageBody === state.writePage));
-  if (state.writePage === 'candidates') await loadCandidates(); else { restoreDraft(); if (state.writePage === 'inbox') await loadContentHistory(); }
+  if (state.writePage === 'candidates') await loadCandidates(); else if (state.writePage === 'flowers') await loadFlowers(); else { restoreDraft(); if (state.writePage === 'inbox') await loadContentHistory(); }
 }
 async function loadConfig() { const response = await fetch('/api/config'); if (!response.ok) throw new Error(`서버 설정을 불러오지 못했습니다 (${response.status})`); state.config = await response.json(); return state.config; }
 async function loadHome() {
@@ -181,6 +181,63 @@ function renderCalendar(days) {
     if (!day.published.length && !day.scheduled.length) cell.append(el('p', 'muted', day.isPast ? '게시 없음' : '비어 있음'));
     target.append(cell); });
 }
+const postStatusLabels = { Draft: '초안', Scheduled: '예약됨', Publishing: '게시 중', Published: '게시됨', DryRun: 'Dry-run 완료', Failed: '실패', Cancelled: '취소됨' };
+state.flowerSelected = new Set();
+async function loadFlowers() {
+  const [settings, media, posts] = await Promise.all([api('/api/flower/settings'), api('/api/flower/media'), api('/api/flower/posts')]);
+  state.flowerSettings = settings;
+  $('#flower-ig-state').textContent = !settings.instagramEnabled ? '인스타 자동 게시 꺼짐' : settings.instagramDryRun ? '인스타 Dry-run' : '인스타 실제 게시';
+  const grid = $('#flower-media'); grid.replaceChildren();
+  if (!media.items.length) grid.append(el('p', 'muted', '올린 꽃 사진이 없어요.'));
+  media.items.forEach(item => { const card = el('label', `flower-card ${state.flowerSelected.has(item.id) ? 'selected' : ''}`); const check = document.createElement('input'); check.type = 'checkbox'; check.checked = state.flowerSelected.has(item.id);
+    check.addEventListener('change', () => { check.checked ? state.flowerSelected.add(item.id) : state.flowerSelected.delete(item.id); card.classList.toggle('selected', check.checked); });
+    const img = document.createElement('img'); img.src = item.url; img.loading = 'lazy'; img.alt = item.flowerName || '꽃 사진';
+    const info = [item.vision?.color, item.vision?.mood].filter(Boolean).join(' · ');
+    card.append(check, img, el('strong', '', item.flowerName || (item.status === 'AnalyzeFailed' ? '분석 실패' : '분석 대기')), el('small', 'muted', `${info}${info ? ' · ' : ''}${ko(item.status)}`)); grid.append(card); });
+  const list = $('#flower-posts'); list.replaceChildren();
+  if (!posts.items.length) list.append(el('p', 'muted', '대기 중인 게시물이 없어요.'));
+  posts.items.forEach(post => { const row = el('article', 'compact-item flower-post'); const thumbs = el('div', 'flower-thumbs'); post.imageUrls.slice(0, 4).forEach(url => { const img = document.createElement('img'); img.src = url; img.loading = 'lazy'; thumbs.append(img); });
+    const caption = document.createElement('textarea'); caption.rows = 6; caption.value = post.caption; caption.disabled = !['Draft', 'Scheduled', 'Failed'].includes(post.status);
+    row.append(thumbs, el('strong', post.status === 'Failed' ? 'danger' : post.status === 'Published' ? 'success' : '', `${postStatusLabels[post.status] || post.status} · ${post.format === 'CAROUSEL' ? `캐러셀 ${post.mediaIds.length}장` : '사진 1장'} · ${fmt(post.scheduledAtUtc)}${post.dryRun ? ' · Dry-run' : ''}`), caption);
+    if (post.lastError) row.append(el('p', 'danger', post.lastError));
+    if (post.permalink) { const link = el('a', 'link-button', '인스타에서 보기'); link.href = post.permalink; link.target = '_blank'; link.rel = 'noopener'; row.append(link); }
+    const actions = el('div', 'card-actions');
+    if (!caption.disabled) actions.append(button('캡션 저장', async () => { try { await api(`/api/flower/posts/${post.id}`, { method: 'PUT', body: JSON.stringify({ caption: caption.value }) }); toast('캡션을 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }),
+      button('취소', async () => { if (!confirm('이 게시물을 취소할까요?')) return; try { await api(`/api/flower/posts/${post.id}/cancel`, { method: 'POST', body: '{}' }); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'danger'),
+      button(post.dryRun ? '지금 Dry-run' : '지금 게시', async () => { if (!confirm(post.dryRun ? 'Dry-run으로 지금 처리합니다. 실제 게시되지 않습니다.' : '지금 인스타그램에 실제로 게시합니다. 계속할까요?')) return; try { const result = await api(`/api/flower/posts/${post.id}/publish-now`, { method: 'POST', body: JSON.stringify({ confirm: true }) }); toast(`처리 결과: ${result.outcome}`, result.outcome === 'failed' ? 'danger' : 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'approve'));
+    row.append(actions); list.append(row); });
+}
+async function resizeToJpeg(file, max = 1440) {
+  const bitmap = await createImageBitmap(file); const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas'); canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.86));
+  const base64 = await new Promise(resolve => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1]); reader.readAsDataURL(blob); });
+  return { dataBase64: base64, mime: 'image/jpeg', width: canvas.width, height: canvas.height };
+}
+async function uploadFlowers() {
+  const files = [...$('#flower-files').files]; if (!files.length) return toast('사진을 선택해주세요.', 'danger');
+  const status = $('#flower-upload-status'); const ids = [];
+  await withBusy($('[data-view="write"]'), async () => {
+    for (const [index, file] of files.entries()) {
+      status.textContent = `${index + 1}/${files.length} 업로드·AI 분석 중…`;
+      try { const result = await api('/api/flower/media', { method: 'POST', body: JSON.stringify({ ...(await resizeToJpeg(file)), note: $('#flower-note').value.trim() }) }); if (result.id) ids.push(result.id); }
+      catch (error) { toast(`${file.name}: ${error.message}`, 'danger'); }
+    }
+    if (ids.length && $('#flower-auto-post').checked) {
+      status.textContent = 'AI 캡션 만드는 중…';
+      try { const post = await api('/api/flower/posts', { method: 'POST', body: JSON.stringify({ platform: 'INSTAGRAM', mediaIds: ids.slice(0, 10) }) }); toast(`${fmt(post.scheduledAtUtc)} 인스타 게시 예약${post.dryRun ? ' (Dry-run)' : ''}`, 'success'); }
+      catch (error) { toast(`게시물 만들기 실패: ${error.message}`, 'danger'); }
+    }
+  });
+  status.textContent = `${ids.length}장 업로드 완료`; $('#flower-files').value = ''; $('#flower-note').value = ''; await loadFlowers();
+}
+async function makeFlowerPost() {
+  const ids = [...state.flowerSelected]; if (!ids.length) return toast('게시할 사진을 선택해주세요.', 'danger');
+  await withBusy($('[data-view="write"]'), async () => { try { const post = await api('/api/flower/posts', { method: 'POST', body: JSON.stringify({ platform: 'INSTAGRAM', mediaIds: ids.slice(0, 10) }) }); state.flowerSelected.clear(); toast(`${fmt(post.scheduledAtUtc)} 인스타 게시 예약`, 'success'); } catch (error) { toast(error.message, 'danger'); } });
+  await loadFlowers();
+}
+async function loadInstagramSettings() { try { const s = await api('/api/flower/settings'); $('#ig-enabled').checked = s.instagramEnabled; $('#ig-dry-run').checked = s.instagramDryRun; $('#ig-user-id').value = s.instagramUserId || ''; $('#ig-daily-max').value = s.instagramDailyMax; $('#ig-slots').value = s.instagramSlots.join(','); $('#ig-check-result').textContent = s.tokenConfigured ? '토큰 등록됨' : 'INSTAGRAM_ACCESS_TOKEN 미등록'; } catch {} }
 function pillarsToText(pillars) { return (pillars || []).map(p => `${p.name} | ${p.keywords.join(', ')} | ${p.target}`).join('\n'); }
 function textToPillars(value) { return value.split('\n').map(line => line.split('|').map(part => part.trim())).filter(parts => parts[0] && parts[1]).map(([name, keywords, target]) => ({ name, keywords: keywords.split(',').map(word => word.trim()).filter(Boolean), target: Number(target) || 0 })); }
 async function loadTodayPending() {
@@ -437,6 +494,7 @@ async function openSettings() {
     $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
     refreshAiProviderControls();
     $('#cf-overflow-local').checked = settings.cloudflare_overflow_to_local_ai === 'true';
+    await loadInstagramSettings();
     try { $('#pillars-input').value = pillarsToText((state.planning || await api('/api/planning')).pillars); state.pillarsBaseline = $('#pillars-input').value; } catch {}
     $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30';
     state.prompts = prompts.items; loadPromptEditor(); state.settingsLoaded = true;
@@ -620,6 +678,7 @@ async function saveSettings() {
   let promptSaved = false;
   try {
     if ($('#prompt-content').value !== state.promptEditorBaseline) { await persistPromptDraft(); promptSaved = true; }
+    await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ instagramEnabled: $('#ig-enabled').checked, instagramDryRun: $('#ig-dry-run').checked, instagramUserId: $('#ig-user-id').value.trim(), instagramDailyMax: Number($('#ig-daily-max').value) || 2, instagramSlots: $('#ig-slots').value.split(',').map(v => v.trim()).filter(Boolean) }) });
     if ($('#pillars-input').value.trim() && $('#pillars-input').value !== state.pillarsBaseline) { const pillars = textToPillars($('#pillars-input').value); if (!pillars.length) throw new Error('주제 형식을 확인해주세요: 이름 | 키워드, 키워드 | 목표%'); state.planning = await api('/api/planning/pillars', { method: 'PUT', body: JSON.stringify({ pillars }) }); }
     const provider = $('#ai-provider').value;
     const model = provider === 'LOCAL_AI_AGENT' ? $('#local-ai-provider-model').value : $('#ai-model').value.trim();
@@ -1089,6 +1148,8 @@ $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop);
 document.querySelectorAll('[data-write-page]').forEach(item => item.addEventListener('click', () => setWritePage(item.dataset.writePage)));
 document.querySelectorAll('[data-goto]').forEach(item => item.addEventListener('click', () => { state.writePage = 'candidates'; switchTab(item.dataset.goto); }));
 $('#growth-button').addEventListener('click', () => switchTab('growth'));
+$('#flower-upload').addEventListener('click', uploadFlowers); $('#flower-make-post').addEventListener('click', makeFlowerPost); $('#flower-refresh').addEventListener('click', () => loadFlowers().catch(error => toast(error.message, 'danger')));
+$('#ig-check').addEventListener('click', async () => { const target = $('#ig-check-result'); target.textContent = '확인 중…'; try { await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ instagramUserId: $('#ig-user-id').value.trim() }) }); const r = await api('/api/flower/instagram/check'); target.textContent = `@${r.account.username} 연결됨 · 24시간 게시 ${r.limit.usage}/${r.limit.total}`; target.className = 'success'; } catch (error) { target.textContent = `연결 실패 · ${error.data?.detail || error.message}`; target.className = 'danger'; } });
 $('#edit-content').addEventListener('input', updateEditMeta); $('#edit-save').addEventListener('click', saveEditDialog); $('#schedule-save').addEventListener('click', saveScheduleDialog);
 window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0], false));
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); });
