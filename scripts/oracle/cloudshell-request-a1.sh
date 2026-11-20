@@ -6,23 +6,26 @@
 set -u
 C="${OCI_TENANCY:?run this in Oracle Cloud Shell}"; NAME=socialai-ai-server
 mkdir -p ~/socialai && cd ~/socialai
-[ -f id_ed25519 ] || ssh-keygen -t ed25519 -N '' -f id_ed25519 -q
-q() { "$@" --raw-output 2>/dev/null | grep -v '^null$'; }
+[ -f id_rsa ] || ssh-keygen -t rsa -b 4096 -N '' -f id_rsa -q   # Cloud Shell runs in FIPS mode: no ed25519
+q() { "$@" --raw-output 2>/dev/null | grep -o 'ocid1[^" ]*\|^[0-9.]*$' | head -1; }
 
 EXIST=$(q oci compute instance list -c "$C" --display-name $NAME --lifecycle-state RUNNING --query 'data[0].id')
 [ -n "$EXIST" ] && { echo "already running: $EXIST"; exit 0; }
 
 VCN=$(q oci network vcn list -c "$C" --display-name socialai-vcn --query 'data[0].id')
-if [ -z "$VCN" ]; then
-  VCN=$(q oci network vcn create -c "$C" --display-name socialai-vcn --cidr-blocks '["10.0.0.0/16"]' --wait-for-state AVAILABLE --query data.id)
-  IGW=$(q oci network internet-gateway create -c "$C" --vcn-id "$VCN" --is-enabled true --display-name socialai-igw --wait-for-state AVAILABLE --query data.id)
-  RT=$(q oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"')
-  oci network route-table update --rt-id "$RT" --force --route-rules "[{\"destination\":\"0.0.0.0/0\",\"networkEntityId\":\"$IGW\"}]" >/dev/null
-fi
+[ -z "$VCN" ] && { oci network vcn create -c "$C" --display-name socialai-vcn --cidr-blocks '["10.0.0.0/16"]' --wait-for-state AVAILABLE >/dev/null 2>&1
+  VCN=$(q oci network vcn list -c "$C" --display-name socialai-vcn --query 'data[0].id'); }
+[ -z "$VCN" ] && { echo "VCN 생성 실패"; exit 1; }
+IGW=$(q oci network internet-gateway list -c "$C" --vcn-id "$VCN" --query 'data[0].id')
+[ -z "$IGW" ] && { oci network internet-gateway create -c "$C" --vcn-id "$VCN" --is-enabled true --display-name socialai-igw --wait-for-state AVAILABLE >/dev/null 2>&1
+  IGW=$(q oci network internet-gateway list -c "$C" --vcn-id "$VCN" --query 'data[0].id'); }
+RT=$(q oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"')
+oci network route-table update --rt-id "$RT" --force --route-rules "[{\"destination\":\"0.0.0.0/0\",\"networkEntityId\":\"$IGW\"}]" >/dev/null || { echo "라우팅 설정 실패"; exit 1; }
 SUBNET=$(q oci network subnet list -c "$C" --vcn-id "$VCN" --query 'data[0].id')
-[ -z "$SUBNET" ] && SUBNET=$(q oci network subnet create -c "$C" --vcn-id "$VCN" --cidr-block 10.0.0.0/24 --display-name socialai-subnet --wait-for-state AVAILABLE --query data.id)
+[ -z "$SUBNET" ] && { oci network subnet create -c "$C" --vcn-id "$VCN" --cidr-block 10.0.0.0/24 --display-name socialai-subnet --wait-for-state AVAILABLE >/dev/null 2>&1
+  SUBNET=$(q oci network subnet list -c "$C" --vcn-id "$VCN" --query 'data[0].id'); }
 IMAGE=$(q oci compute image list -c "$C" --operating-system "Canonical Ubuntu" --operating-system-version 24.04 --shape VM.Standard.A1.Flex --sort-by TIMECREATED --query 'data[0].id')
-echo "vcn=${VCN:0:30}.. subnet=${SUBNET:0:30}.. image=${IMAGE:0:30}.."
+for v in VCN IGW RT SUBNET IMAGE; do [ -n "${!v}" ] || { echo "$v 없음"; exit 1; }; done; echo "network/image OK"
 
 cat > cloud-init.yaml <<'EOF'
 #cloud-config
@@ -47,14 +50,14 @@ while true; do
     OUT=$(oci compute instance launch -c "$C" --availability-domain "$AD" --display-name $NAME \
       --shape VM.Standard.A1.Flex --shape-config '{"ocpus":1,"memoryInGBs":6}' --image-id "$IMAGE" \
       --subnet-id "$SUBNET" --assign-public-ip true --boot-volume-size-in-gbs 100 \
-      --ssh-authorized-keys-file id_ed25519.pub --user-data-file cloud-init.yaml \
+      --ssh-authorized-keys-file id_rsa.pub --user-data-file cloud-init.yaml \
       --wait-for-state RUNNING --max-wait-seconds 900 --query data.id --raw-output 2>&1)
     if [ $? -eq 0 ]; then
       ID=$(echo "$OUT" | grep ocid1.instance | tail -1); echo "created $ID"
       until oci compute instance update --instance-id "$ID" --shape-config '{"ocpus":4,"memoryInGBs":24}' --force --wait-for-state RUNNING --max-wait-seconds 900 >/dev/null 2>&1; do
         echo "resize to 4/24 waiting for capacity..."; sleep 60; done
       IP=$(q oci compute instance list-vnics --instance-id "$ID" --query 'data[0]."public-ip"')
-      echo "DONE  ssh -i ~/socialai/id_ed25519 ubuntu@$IP"; exit 0
+      echo "DONE  ssh -i ~/socialai/id_rsa ubuntu@$IP"; exit 0
     fi
     echo "$OUT" | grep -qiE 'capacity|TooManyRequests|InternalError|timed out' && { sleep 5; continue; }
     echo "$OUT" | tail -5; exit 1
