@@ -67,3 +67,5 @@
 .flower-post textarea{width:100%}
 .flower-thumbs{display:flex;gap:6px}
 .flower-thumbs img{width:64px;height:64px;object-fit:cover;border-radius:8px}
+.flower-card-tools{display:flex;gap:6px;flex-wrap:wrap}
+.flower-card-tools button{min-height:30px;padding:0 6px;font-size:.72rem}

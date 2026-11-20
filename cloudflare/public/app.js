@@ -193,7 +193,13 @@ async function loadFlowers() {
     check.addEventListener('change', () => { check.checked ? state.flowerSelected.add(item.id) : state.flowerSelected.delete(item.id); card.classList.toggle('selected', check.checked); });
     const img = document.createElement('img'); img.src = item.url; img.loading = 'lazy'; img.alt = item.flowerName || '꽃 사진';
     const info = [item.vision?.color, item.vision?.mood].filter(Boolean).join(' · ');
-    card.append(check, img, el('strong', '', item.flowerName || (item.status === 'AnalyzeFailed' ? '분석 실패' : '분석 대기')), el('small', 'muted', `${info}${info ? ' · ' : ''}${ko(item.status)}`)); grid.append(card); });
+    const name = el('strong', '', `${item.flowerName || (item.status === 'AnalyzeFailed' ? '분석 실패' : '분석 대기')}${item.vision?.userCorrected ? ' ✓' : ''}`);
+    const tools = el('div', 'flower-card-tools');
+    const stop = handler => async event => { event.preventDefault(); event.stopPropagation(); await handler(); };
+    const rename = button('이름 수정', () => {}, 'text-button'); rename.onclick = stop(async () => { const value = prompt('정확한 꽃 이름을 입력하세요. 캡션에 이 이름을 그대로 씁니다.', item.flowerName || ''); if (!value?.trim()) return; try { await api(`/api/flower/media/${item.id}`, { method: 'PUT', body: JSON.stringify({ flowerName: value.trim() }) }); toast('꽃 이름을 고쳤어요. 대기 중인 게시물은 "캡션 다시 만들기"를 눌러주세요.', 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } });
+    const remove = button('삭제', () => {}, 'text-button danger-text'); remove.onclick = stop(async () => { if (!confirm('이 사진을 삭제할까요? 이미 게시된 인스타 글은 지워지지 않습니다.')) return; try { await api(`/api/flower/media/${item.id}`, { method: 'DELETE' }); state.flowerSelected.delete(item.id); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } });
+    tools.append(rename, remove);
+    card.append(check, img, name, el('small', 'muted', `${info}${info ? ' · ' : ''}${ko(item.status)}`), tools); grid.append(card); });
   const list = $('#flower-posts'); list.replaceChildren();
   if (!posts.items.length) list.append(el('p', 'muted', '대기 중인 게시물이 없어요.'));
   posts.items.forEach(post => { const row = el('article', 'compact-item flower-post'); const thumbs = el('div', 'flower-thumbs'); post.imageUrls.slice(0, 4).forEach(url => { const img = document.createElement('img'); img.src = url; img.loading = 'lazy'; thumbs.append(img); });
@@ -202,6 +208,8 @@ async function loadFlowers() {
     if (post.lastError) row.append(el('p', 'danger', post.lastError));
     if (post.permalink) { const link = el('a', 'link-button', '인스타에서 보기'); link.href = post.permalink; link.target = '_blank'; link.rel = 'noopener'; row.append(link); }
     const actions = el('div', 'card-actions');
+    if (['Draft', 'Cancelled', 'DryRun', 'Failed'].includes(post.status)) actions.append(button('삭제', async () => { if (!confirm('대기열에서 이 게시물을 지울까요? 사진은 남아 있어 다시 게시물로 만들 수 있어요.')) return; try { await api(`/api/flower/posts/${post.id}`, { method: 'DELETE' }); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'danger'));
+    if (!caption.disabled) actions.append(button('캡션 다시 만들기', async () => { try { await withBusy($('[data-view="write"]'), () => api(`/api/flower/posts/${post.id}/regenerate`, { method: 'POST', body: '{}' })); toast('캡션을 새로 만들었어요.', 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }));
     if (!caption.disabled) actions.append(button('캡션 저장', async () => { try { await api(`/api/flower/posts/${post.id}`, { method: 'PUT', body: JSON.stringify({ caption: caption.value }) }); toast('캡션을 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }),
       button('취소', async () => { if (!confirm('이 게시물을 취소할까요?')) return; try { await api(`/api/flower/posts/${post.id}/cancel`, { method: 'POST', body: '{}' }); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'danger'),
       button(post.dryRun ? '지금 Dry-run' : '지금 게시', async () => { if (!confirm(post.dryRun ? 'Dry-run으로 지금 처리합니다. 실제 게시되지 않습니다.' : '지금 인스타그램에 실제로 게시합니다. 계속할까요?')) return; try { const result = await api(`/api/flower/posts/${post.id}/publish-now`, { method: 'POST', body: JSON.stringify({ confirm: true }) }); toast(`처리 결과: ${result.outcome}`, result.outcome === 'failed' ? 'danger' : 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'approve'));
