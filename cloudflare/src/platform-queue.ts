@@ -48,17 +48,29 @@ export function isQuestionDay(scheduledAtUtc: string): boolean {
 
 export interface FlowerCaption { caption: string; hashtags: string[]; flower: string; }
 
+function normalizeTags(value: unknown): string[] {
+  const list = Array.isArray(value) ? value.filter((tag): tag is string => typeof tag === "string")
+    : typeof value === "string" ? value.split(/[\s,]+/) : [];
+  return [...new Set(list.map((tag) => `#${tag.replace(/^#+/, "").replace(/\s+/g, "")}`).filter((tag) => tag.length > 1))].slice(0, 25);
+}
+
+// Accepts strict JSON, JSON inside prose/code fences, alternative key names, or plain text with inline #tags.
 export function parseFlowerCaption(text: string): FlowerCaption | null {
   const match = text.match(/\{[\s\S]*\}/);
-  if (!match) return null;
-  try {
-    const value = JSON.parse(match[0]) as Partial<FlowerCaption> & { hashtags?: unknown };
-    const caption = typeof value.caption === "string" ? value.caption.trim() : "";
-    const hashtags = Array.isArray(value.hashtags) ? [...new Set(value.hashtags.filter((tag): tag is string => typeof tag === "string")
-      .map((tag) => `#${tag.replace(/^#+/, "").replace(/\s+/g, "")}`).filter((tag) => tag.length > 1))].slice(0, 25) : [];
-    if (!caption) return null;
-    return { caption, hashtags, flower: typeof value.flower === "string" ? value.flower.trim().slice(0, 40) : "" };
-  } catch { return null; }
+  if (match) {
+    try {
+      const value = JSON.parse(match[0]) as Record<string, unknown>;
+      const raw = [value.caption, value.content, value.text, value.body].find((item): item is string => typeof item === "string" && item.trim().length > 0) ?? "";
+      const inlineTags = raw.match(/#[^\s#]+/g) ?? [];
+      const caption = raw.replace(/#[^\s#]+/g, "").replace(/[ \t]+\n/g, "\n").trim();
+      if (caption) return { caption, hashtags: normalizeTags([...normalizeTags(value.hashtags ?? value.tags), ...inlineTags]), flower: typeof value.flower === "string" ? value.flower.trim().slice(0, 40) : "" };
+    } catch { /* fall through to plain text */ }
+  }
+  const plain = text.replace(/```[a-z]*|```/g, "").trim();
+  if (!plain || plain.startsWith("{")) return null;
+  const tags = plain.match(/#[^\s#]+/g) ?? [];
+  const caption = plain.replace(/#[^\s#]+/g, "").trim();
+  return caption ? { caption, hashtags: normalizeTags(tags), flower: "" } : null;
 }
 
 export function composeInstagramCaption(value: FlowerCaption): string {

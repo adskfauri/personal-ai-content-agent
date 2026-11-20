@@ -132,7 +132,7 @@ JSON만 출력: {"flower":"꽃 이름","caption":"해시태그 없는 본문","h
 ${facts}`;
   const text = await deps.generateText("FLOWER_INSTAGRAM_CAPTION", prompt, 700);
   const parsed = parseFlowerCaption(text);
-  if (!parsed) throw new Error("caption_parse_failed");
+  if (!parsed) throw new Error(`caption_parse_failed: ${text.replace(/\s+/g, " ").slice(0, 160)}`);
   return composeInstagramCaption(parsed);
 }
 
