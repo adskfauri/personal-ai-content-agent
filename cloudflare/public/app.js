@@ -97,7 +97,7 @@ async function switchTab(tab, updateHash = true) {
   document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.dataset.view === tab));
   document.querySelectorAll('.bottom-nav button').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
   $('#page-title').textContent = labels[tab]; if (updateHash) history.replaceState(null, '', `#${tab}`);
-  try { if (tab === 'today') await loadHome(); if (tab === 'write') await loadWritePage(); if (tab === 'schedule') { await loadSchedule(); await loadHistory(); } if (tab === 'growth') await loadGrowth(); }
+  try { if (tab === 'today') await loadHome(); if (tab === 'write') await loadWritePage(); if (tab === 'schedule') { await loadSchedule(); await loadHistory(); renderCalendar((await loadPlanning().catch(() => null))?.calendar); } if (tab === 'growth') await loadGrowth(); }
   catch (error) { $('#status-line').textContent = error.message; toast(error.message, 'danger'); }
 }
 
@@ -150,6 +150,7 @@ async function loadHome() {
   $('#ai-usage-bar').style.width = `${Math.min(100, usage.total / Math.max(1, usage.dailyLimit) * 100)}%`;
   renderDeadline(dashboard.operations.deadlineAutopilot, dashboard.today);
   await loadTodayPending();
+  await loadPlanning().catch(error => { $('#pillar-note').textContent = `주제 균형을 불러오지 못했습니다: ${error.message}`; });
   renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : dashboard.operations.schedulerHealthy ? '자동 운영 정상' : '자동 운영 확인 필요'} · ${fmt(new Date().toISOString())} 갱신`;
 }
 function renderDeadline(info, today) {
@@ -161,6 +162,27 @@ function renderDeadline(info, today) {
   target.textContent = info.todayResult ? (results[info.todayResult] || `오늘 처리 결과: ${info.todayResult}`)
     : hasPost ? '오늘 예약·게시된 글이 있어요. 자동 예약은 동작하지 않습니다.' : `${info.deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 저녁에 자동 예약합니다.`;
 }
+async function loadPlanning() {
+  const data = await api('/api/planning'); state.planning = data;
+  const target = $('#pillar-balance'); target.replaceChildren();
+  data.balance.rows.forEach(row => { const item = el('div', 'pillar-row'); const bar = el('div', 'pillar-bar'); const fill = el('span'); fill.style.width = `${Math.min(100, row.actual)}%`; const mark = el('i'); mark.style.left = `${Math.min(100, row.target)}%`; bar.append(fill, mark);
+    item.append(el('strong', '', row.name), bar, el('small', row.gap > 10 ? 'warning-text' : 'muted', `${row.actual}% / 목표 ${row.target}% · ${row.count}개`)); target.append(item); });
+  $('#pillar-suggestion').textContent = data.balance.suggestion ? `다음 글: ${data.balance.suggestion}` : '균형 좋음';
+  $('#pillar-note').textContent = `최근 ${data.balance.days}일 게시·예약 ${data.balance.sample}개 기준${data.balance.unclassified ? ` · 분류 안 됨 ${data.balance.unclassified}개` : ''}`;
+  renderCalendar(data.calendar);
+  return data;
+}
+function renderCalendar(days) {
+  const target = $('#planning-calendar'); if (!target || !days) return; target.replaceChildren();
+  days.forEach(day => { const cell = el('div', `calendar-day${day.isToday ? ' today' : ''}${day.isPast ? ' past' : ''}${!day.published.length && !day.scheduled.length ? ' empty' : ''}`);
+    cell.append(el('strong', '', day.label));
+    day.published.forEach(item => cell.append(el('p', 'calendar-item published', `✓ ${item.title}`)));
+    day.scheduled.forEach(item => cell.append(el('p', 'calendar-item scheduled', `◷ ${item.title}`)));
+    if (!day.published.length && !day.scheduled.length) cell.append(el('p', 'muted', day.isPast ? '게시 없음' : '비어 있음'));
+    target.append(cell); });
+}
+function pillarsToText(pillars) { return (pillars || []).map(p => `${p.name} | ${p.keywords.join(', ')} | ${p.target}`).join('\n'); }
+function textToPillars(value) { return value.split('\n').map(line => line.split('|').map(part => part.trim())).filter(parts => parts[0] && parts[1]).map(([name, keywords, target]) => ({ name, keywords: keywords.split(',').map(word => word.trim()).filter(Boolean), target: Number(target) || 0 })); }
 async function loadTodayPending() {
   const target = $('#today-pending'); const data = await api('/api/candidates?view=pending&page=1&pageSize=3'); target.replaceChildren();
   if (!data.items.length) { target.append(el('p', 'muted', '확인할 후보가 없어요.')); return; }
@@ -415,6 +437,7 @@ async function openSettings() {
     $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
     refreshAiProviderControls();
     $('#cf-overflow-local').checked = settings.cloudflare_overflow_to_local_ai === 'true';
+    try { $('#pillars-input').value = pillarsToText((state.planning || await api('/api/planning')).pillars); state.pillarsBaseline = $('#pillars-input').value; } catch {}
     $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30';
     state.prompts = prompts.items; loadPromptEditor(); state.settingsLoaded = true;
   } catch (error) {
@@ -597,6 +620,7 @@ async function saveSettings() {
   let promptSaved = false;
   try {
     if ($('#prompt-content').value !== state.promptEditorBaseline) { await persistPromptDraft(); promptSaved = true; }
+    if ($('#pillars-input').value.trim() && $('#pillars-input').value !== state.pillarsBaseline) { const pillars = textToPillars($('#pillars-input').value); if (!pillars.length) throw new Error('주제 형식을 확인해주세요: 이름 | 키워드, 키워드 | 목표%'); state.planning = await api('/api/planning/pillars', { method: 'PUT', body: JSON.stringify({ pillars }) }); }
     const provider = $('#ai-provider').value;
     const model = provider === 'LOCAL_AI_AGENT' ? $('#local-ai-provider-model').value : $('#ai-model').value.trim();
     if (provider === 'LOCAL_AI_AGENT') {

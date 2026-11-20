@@ -77,9 +77,11 @@ export interface DeadlineCandidate {
 
 // Prefer the user's own (non-autopilot) candidates, then score, then newest.
 // Candidates that read like AI boilerplate are skipped.
-export function pickDeadlineCandidate<T extends DeadlineCandidate>(items: readonly T[], minimumScore = 50): T | null {
+// `preferred` lets the caller favour a candidate (e.g. the under-served content pillar).
+export function pickDeadlineCandidate<T extends DeadlineCandidate>(items: readonly T[], minimumScore = 50, preferred: (item: T) => boolean = () => false): T | null {
   const eligible = items.filter((item) => item.contentScore >= minimumScore && aiClicheIssues(item.content).length === 0);
   eligible.sort((left, right) => Number(left.autopilotGenerated) - Number(right.autopilotGenerated)
+    || Number(preferred(right)) - Number(preferred(left))
     || right.contentScore - left.contentScore
     || right.createdAtUtc.localeCompare(left.createdAtUtc));
   return eligible[0] ?? null;

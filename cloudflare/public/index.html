@@ -25,6 +25,7 @@
       <div id="mode-banner" class="mode-banner"><div><strong id="auto-mode-indicator"></strong><span id="publish-mode-note" class="muted"></span></div><button id="emergency-stop-button" class="secondary" type="button">오늘 자동 게시 중지</button></div>
       <section id="summary" class="summary-grid" aria-label="운영 상태"></section>
       <section class="panel deadline-panel"><div class="section-heading"><div><p class="kicker">AUTO</p><h2 id="deadline-title">자동 예약</h2></div></div><p id="deadline-status" class="muted">확인 중</p></section>
+      <section class="panel"><div class="section-heading"><div><p class="kicker">PLAN · 최근 14일</p><h2>주제 균형</h2></div><span id="pillar-suggestion" class="chip"></span></div><div id="pillar-balance" class="pillar-balance"></div><p id="pillar-note" class="muted"></p></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">NEXT</p><h2>다음 게시</h2></div></div><div id="next-post" class="next-post"></div></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">TO REVIEW</p><h2>확인할 후보</h2></div><button class="text-button" data-goto="write">전체 보기</button></div><div id="today-pending" class="compact-list"></div></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">WEEKLY</p><h2>이번 주 성과</h2></div></div><div id="weekly-report" class="compact-list"></div></section>
@@ -69,6 +70,7 @@
     </section>
 
     <section class="view" data-view="schedule">
+      <section class="panel"><div class="section-heading"><div><p class="kicker">CALENDAR</p><h2>콘텐츠 캘린더</h2></div></div><div id="planning-calendar" class="planning-calendar"></div><p class="muted">빈 날이 보이면 글 탭에서 후보를 승인하거나 예약 시간을 옮겨 채우세요.</p></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">UPCOMING</p><h2>예약된 게시</h2></div></div><p class="muted">한국시간 기준 · 예약 시각에서 1~2분 늦게 올라갈 수 있어요.</p><div id="schedule-list" class="timeline"></div></section>
       <details class="panel advanced-details"><summary>빈 기본 슬롯</summary><div id="open-slots" class="chip-list"></div></details>
       <section class="panel"><div class="section-heading"><div><p class="kicker">PUBLISH LOG</p><h2>게시 기록</h2></div></div><div id="history-list" class="compact-list"></div><div id="history-pagination" class="pagination"></div></section>
@@ -163,6 +165,10 @@
       <section class="detail-section"><h3>오늘 글 자동 예약</h3>
         <div class="field-grid"><label class="inline-check"><input id="deadline-enabled" type="checkbox"> 사용</label><label>마감 시각 (한국시간)<input id="deadline-time" type="time" step="60"></label></div>
         <p class="muted">마감 시각까지 오늘 예약·게시된 글이 없으면 후보 중 하나를 골라 그날 빈 슬롯에 자동 예약합니다. 30분 전에 알림을 보내요.</p>
+      </section>
+      <section class="detail-section"><h3>콘텐츠 주제(필러)</h3>
+        <label>한 줄에 하나: 이름 | 키워드, 키워드 | 목표 비율(%)<textarea id="pillars-input" rows="4" placeholder="AI 업무 자동화 | AI, 자동화, Claude | 40"></textarea></label>
+        <p class="muted">최근 글이 목표 비율보다 부족한 주제를 오늘 화면에 추천하고, 17:30 자동 예약 때 그 주제 후보를 먼저 고릅니다.</p>
       </section>
       <label>기본 글쓰기 스타일<textarea id="writing-style" rows="4" maxlength="500"></textarea></label>
       <div class="field-grid"><label>하루 AI 최대 호출<input id="daily-ai-limit" type="number" min="1" max="100"></label><label>한 번에 최대 처리<input id="batch-ai-limit" type="number" min="1" max="20"></label></div>

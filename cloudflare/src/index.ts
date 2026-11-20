@@ -12,6 +12,7 @@ import {
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 import { routeGrowthStudio } from "./growth-studio";
+import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, deadlinePhase, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
   generateWithLocalAiAgent, LocalAiJobFailedError, LocalAiPendingError, LocalAiUnavailableError } from "./local-ai";
@@ -161,6 +162,8 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/notifications" && request.method === "GET") return listNotifications(url, env);
   if (url.pathname === "/api/sources" && request.method === "GET") return sourceStatuses(env);
   if (url.pathname === "/api/settings" && request.method === "GET") return getSettings(env);
+  if (url.pathname === "/api/planning" && request.method === "GET") return planningOverview(env);
+  if (url.pathname === "/api/planning/pillars" && request.method === "PUT") return updatePillars(request, env);
   if (url.pathname === "/api/settings" && request.method === "PUT") return updateSettings(request, env);
   if (url.pathname === "/api/ai/test-connection" && request.method === "POST") return testAiConnection(request, env);
   if (url.pathname === "/api/automation/stop" && request.method === "POST") return setEmergencyStop(env, true);
@@ -1880,8 +1883,44 @@ async function findDeadlineCandidate(env: Env): Promise<UiCandidate | null> {
     AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')
     ORDER BY autopilot_generated ASC, content_score DESC, created_at_utc DESC LIMIT 50`).all<CandidateRow>();
   const candidates = rows.results.map(toCandidate).filter((candidate) => validateThreadsText(candidate.content).valid);
+  const pillars = parsePillars(await settingValue(env, "content_pillars", ""));
+  const { suggestion } = pillarBalance(await recentPlanningPosts(env, 14), pillars);
   return pickDeadlineCandidate(candidates.map((candidate) => ({ ...candidate, autopilotGenerated: Boolean(candidate.autopilotGenerated),
-    contentScore: candidate.contentScore ?? 0, createdAtUtc: candidate.createdAtUtc })));
+    contentScore: candidate.contentScore ?? 0, createdAtUtc: candidate.createdAtUtc })), 50,
+    (item) => Boolean(suggestion) && classifyPillar(`${item.topic} ${item.title} ${item.content}`, pillars) === suggestion);
+}
+
+async function recentPlanningPosts(env: Env, days: number): Promise<PlanningPost[]> {
+  const since = new Date(Date.now() - days * 86400000).toISOString();
+  const rows = await env.DB.prepare(`SELECT id,COALESCE(title,topic) title,content,topic,status,COALESCE(published_at_utc,scheduled_at_utc) at_utc
+    FROM candidates WHERE deleted_at_utc IS NULL AND status IN ('Published','Approved') AND COALESCE(published_at_utc,scheduled_at_utc)>=?
+    ORDER BY at_utc DESC LIMIT 300`).bind(since).all<{ id: string; title: string; content: string; topic: string; status: string; at_utc: string }>();
+  return rows.results.map((row) => ({ id: row.id, title: row.title, content: row.content, topic: row.topic, status: row.status, atUtc: row.at_utc }));
+}
+
+async function planningOverview(env: Env): Promise<Response> {
+  const now = new Date();
+  const pillars = parsePillars(await settingValue(env, "content_pillars", ""));
+  const recent = await recentPlanningPosts(env, 14);
+  const calendarRows = await env.DB.prepare(`SELECT id,COALESCE(title,topic) title,content,topic,status,COALESCE(published_at_utc,scheduled_at_utc) at_utc
+    FROM candidates WHERE deleted_at_utc IS NULL AND status IN ('Published','Approved')
+    AND COALESCE(published_at_utc,scheduled_at_utc)>=? AND COALESCE(published_at_utc,scheduled_at_utc)<?`)
+    .bind(new Date(now.getTime() - 4 * 86400000).toISOString(), new Date(now.getTime() + 8 * 86400000).toISOString())
+    .all<{ id: string; title: string; content: string; topic: string; status: string; at_utc: string }>();
+  const calendar = buildCalendar(now, calendarRows.results.map((row) => ({ id: row.id, title: row.title, content: "", topic: row.topic, status: row.status, atUtc: row.at_utc })));
+  const balance = pillarBalance(recent, pillars);
+  return json({ pillars, balance: { ...balance, sample: recent.length, days: 14 },
+    calendar: calendar.map((day) => ({ ...day, published: day.published.map(({ id, title }) => ({ id, title })), scheduled: day.scheduled.map(({ id, title }) => ({ id, title })) })) });
+}
+
+async function updatePillars(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ pillars?: unknown }>(request);
+  if (!body || !Array.isArray(body.pillars) || !body.pillars.length) return json({ error: "invalid_pillars" }, 400);
+  const pillars = parsePillars(body.pillars);
+  await env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES('content_pillars',?,?)
+    ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`)
+    .bind(JSON.stringify(pillars), new Date().toISOString()).run();
+  return planningOverview(env);
 }
 
 async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Date): Promise<void> {
