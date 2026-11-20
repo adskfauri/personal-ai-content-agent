@@ -156,6 +156,9 @@ interface OpenAiResponse {
 function readCloudflareText(value: unknown): string | null {
   if (!value || typeof value !== "object") return null;
   const result = value as { response?: unknown; result?: { response?: unknown } };
-  if (typeof result.response === "string") return result.response;
-  return typeof result.result?.response === "string" ? result.result.response : null;
+  const response = result.response ?? result.result?.response;
+  if (typeof response === "string") return response;
+  // Larger Workers AI models (e.g. Llama 3.3 70B) return already-parsed JSON when the answer is JSON.
+  if (response && typeof response === "object") return JSON.stringify(response);
+  return null;
 }

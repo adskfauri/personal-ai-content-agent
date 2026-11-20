@@ -18,6 +18,12 @@ describe("AI providers", () => {
     expect(run).toHaveBeenCalledWith("test-model", expect.objectContaining({ max_tokens: 32 }));
   });
 
+  it("accepts Workers AI responses that arrive as already-parsed JSON", async () => {
+    const provider = new CloudflareAiProvider({ run: vi.fn(async () => ({ response: { posts: [{ title: "a" }] } })) });
+    await expect(provider.generate({ model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", prompt: "json", maxTokens: 32 }))
+      .resolves.toBe('{"posts":[{"title":"a"}]}');
+  });
+
   it("uses an HTTPS OpenAI-compatible endpoint with the Worker Secret as bearer auth", async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer secret-test");
