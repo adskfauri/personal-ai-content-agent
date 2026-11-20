@@ -14,16 +14,19 @@
   <header class="app-header">
     <div><p class="eyebrow">SOCIALAI · PERSONAL</p><h1 id="page-title">오늘의 운영</h1><p id="status-line" class="muted">상태를 확인하는 중입니다.</p></div>
     <div class="header-actions">
+      <button id="growth-button" class="icon-button" aria-label="Growth Studio" title="Growth Studio">✳</button>
       <button id="notification-button" class="icon-button" aria-label="알림함">🔔<span id="notification-badge" class="badge" hidden></span></button>
       <button id="settings-button" class="icon-button" aria-label="설정">⚙</button>
     </div>
   </header>
 
   <main id="app" class="content">
-    <section class="view active" data-view="home">
+    <section class="view active" data-view="today">
       <div id="mode-banner" class="mode-banner"><div><strong id="auto-mode-indicator"></strong><span id="publish-mode-note" class="muted"></span></div><button id="emergency-stop-button" class="secondary" type="button">오늘 자동 게시 중지</button></div>
       <section id="summary" class="summary-grid" aria-label="운영 상태"></section>
+      <section class="panel deadline-panel"><div class="section-heading"><div><p class="kicker">AUTO</p><h2 id="deadline-title">자동 예약</h2></div></div><p id="deadline-status" class="muted">확인 중</p></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">NEXT</p><h2>다음 게시</h2></div></div><div id="next-post" class="next-post"></div></section>
+      <section class="panel"><div class="section-heading"><div><p class="kicker">TO REVIEW</p><h2>확인할 후보</h2></div><button class="text-button" data-goto="write">전체 보기</button></div><div id="today-pending" class="compact-list"></div></section>
       <section class="panel"><div class="section-heading"><div><p class="kicker">WEEKLY</p><h2>이번 주 성과</h2></div></div><div id="weekly-report" class="compact-list"></div></section>
       <details class="panel advanced-details"><summary>운영 세부 정보</summary>
         <section class="detail-section"><div class="section-heading"><div><p class="kicker">AI BUDGET</p><h2>오늘 AI 사용</h2></div><strong id="ai-usage-total">0 / 12</strong></div><div id="ai-usage-detail" class="muted">성공 0 · 실패 0</div><div class="progress"><span id="ai-usage-bar"></span></div></section>
@@ -32,7 +35,9 @@
       </details>
     </section>
 
-    <section class="view" data-view="content">
+    <section class="view" data-view="write">
+      <nav class="segmented" aria-label="글 메뉴"><button class="active" data-write-page="candidates">후보 <em id="write-pending-count"></em></button><button data-write-page="new">새 글 등록</button><button data-write-page="inbox">원재료</button></nav>
+      <div class="write-page" data-write-page-body="new">
       <section class="panel form-panel">
         <div class="section-heading"><div><p class="kicker">NEW MATERIAL</p><h2>콘텐츠 등록</h2></div><span id="draft-state" class="tiny-status">자동 임시 저장</span></div>
         <label>제목 <input id="input-title" maxlength="160" placeholder="비워두면 첫 문장에서 만들어요"></label>
@@ -40,33 +45,32 @@
         <label>원문<textarea id="input-content" rows="11" maxlength="50000" placeholder="ChatGPT/Codex 내용을 붙여넣거나 Markdown 파일을 올려주세요."></textarea></label>
         <div class="file-drop"><input id="markdown-files" type="file" accept=".md,.markdown,text/markdown,text/plain" multiple><p><strong>Markdown 파일 선택</strong><br><span>여러 파일을 한 번에 등록할 수 있어요.</span></p></div>
         <label>추가 메모 <input id="input-instruction" maxlength="500" placeholder="AI 가공 때 참고할 내용 (선택)"></label>
-        <p class="notice">등록할 때 AI는 호출하지 않습니다. Inbox에만 보관하거나, AI 없이 바로 후보로 만들 수 있습니다. 자동 운영 설정이 켜져 있으면 등록한 원재료가 다음 예약 작업에서 처리될 수 있으며, 직접 후보 등록은 AI 호출 0회입니다. 민감정보는 차단하고 800자를 넘는 후보는 길이 확인이 필요합니다.</p>
+        <p class="muted">"바로 후보로"는 AI 없이 그대로 후보가 됩니다. 민감정보는 자동 차단돼요.</p>
         <div id="upload-preview" class="preview-list" hidden></div>
-        <div class="button-row content-submit-actions"><button id="process-content" class="secondary">Inbox에만 보관</button><button id="direct-candidate-content" class="primary">AI 없이 후보 등록</button></div>
+        <div class="button-row content-submit-actions"><button id="process-content" class="secondary">원재료로 보관</button><button id="direct-candidate-content" class="primary">바로 후보로</button></div>
         <p id="content-submit-result" class="notice" role="status" hidden></p>
       </section>
+      </div>
+      <div class="write-page" data-write-page-body="inbox">
       <section class="panel"><div class="section-heading"><div><p class="kicker">INBOX</p><h2>원재료 관리</h2></div><span id="inbox-selection-count" class="tiny-status">0개 선택</span></div>
         <div id="inbox-filters" class="filter-scroll"><button class="active" data-inbox-source="">전체</button><button data-inbox-source="ChatGPT">ChatGPT</button><button data-inbox-source="Codex">Codex</button><button data-inbox-source="Manual">Manual</button><button data-inbox-source="GitHub">GitHub</button></div>
         <div class="button-row"><select id="inbox-ai-mode" aria-label="AI 처리 방식"><option value="Threads">Threads 글 생성</option><option value="Summary">핵심 요약</option><option value="Split">여러 글로 분리</option></select><button id="process-inbox-ai" class="primary">선택 항목 AI 가공</button><button id="direct-candidate-inbox" class="secondary">AI 없이 후보 등록</button><button id="ignore-inbox" class="secondary" title="원재료는 보관하고 검토·AI 처리 대상에서 제외합니다.">검토 제외</button><button id="delete-inbox" class="danger">삭제</button></div>
         <div id="input-history" class="compact-list"></div>
       </section>
-    </section>
-
-    <section class="view" data-view="candidates">
+      </div>
+      <div class="write-page active" data-write-page-body="candidates">
       <div id="candidate-filters" class="filter-scroll" aria-label="후보 상태 필터"></div>
       <div class="list-toolbar"><label class="search"><span>⌕</span><input id="candidate-search" placeholder="제목이나 내용 검색"></label><label class="date-filter"><input id="candidate-date" type="date" aria-label="날짜 필터"></label></div>
       <div class="select-all-row"><label><input id="select-all" type="checkbox"> 전체 선택</label><span id="candidate-total" class="muted"></span></div>
       <section id="candidate-list" class="candidate-list" aria-live="polite"></section>
       <section id="candidate-empty" class="empty-state" hidden><div class="empty-icon">✓</div><h2>이 조건의 후보가 없습니다</h2><p>필터를 바꾸거나 새 콘텐츠를 등록해보세요.</p></section>
       <div id="candidate-pagination" class="pagination"></div>
+      </div>
     </section>
 
     <section class="view" data-view="schedule">
-      <section class="panel"><div class="section-heading"><div><p class="kicker">UPCOMING</p><h2>예약된 게시</h2></div></div><p class="notice">시간은 한국시간입니다. 예약 시각 이후 다음 1분 실행에서 처리되며 수 분 늦어질 수 있습니다.</p><div id="schedule-list" class="timeline"></div></section>
-      <section class="panel"><div class="section-heading"><div><p class="kicker">OPEN SLOTS</p><h2>빈 기본 슬롯</h2></div></div><div id="open-slots" class="chip-list"></div></section>
-    </section>
-
-    <section class="view" data-view="history">
+      <section class="panel"><div class="section-heading"><div><p class="kicker">UPCOMING</p><h2>예약된 게시</h2></div></div><p class="muted">한국시간 기준 · 예약 시각에서 1~2분 늦게 올라갈 수 있어요.</p><div id="schedule-list" class="timeline"></div></section>
+      <details class="panel advanced-details"><summary>빈 기본 슬롯</summary><div id="open-slots" class="chip-list"></div></details>
       <section class="panel"><div class="section-heading"><div><p class="kicker">PUBLISH LOG</p><h2>게시 기록</h2></div></div><div id="history-list" class="compact-list"></div><div id="history-pagination" class="pagination"></div></section>
     </section>
 
@@ -136,17 +140,16 @@
   <div id="selection-bar" class="selection-bar" hidden><div><strong id="selection-count">0</strong>개 선택<button id="selection-clear" class="link-button">해제</button></div><div class="selection-actions"><button data-bulk="reject">거절</button><button data-bulk="delete">삭제</button><button id="merge-button" class="primary">합치기</button></div><p id="bulk-result" class="notice" hidden></p></div>
 
   <nav class="bottom-nav" aria-label="주요 메뉴">
-    <button data-tab="home" class="active"><span class="nav-icon">⌂</span><span>홈</span></button>
-    <button data-tab="content"><span class="nav-icon">＋</span><span>콘텐츠 등록</span></button>
-    <button data-tab="candidates"><span class="nav-icon">☷</span><span>후보 관리</span></button>
-    <button data-tab="schedule"><span class="nav-icon">◷</span><span>예약 관리</span></button>
-    <button data-tab="history"><span class="nav-icon">✓</span><span>게시 기록</span></button>
-    <button data-tab="growth"><span class="nav-icon">✳</span><span>Growth</span></button>
+    <button data-tab="today" class="active"><span class="nav-icon">⌂</span><span>오늘</span></button>
+    <button data-tab="write"><span class="nav-icon">✎</span><span>글</span></button>
+    <button data-tab="schedule"><span class="nav-icon">◷</span><span>일정</span></button>
   </nav>
   <footer class="public-policy-links"><a href="/privacy">개인정보 처리 안내</a><a href="/data-deletion">데이터 삭제 안내</a></footer>
 
   <dialog id="candidate-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="kicker">CANDIDATE</p><h2 id="candidate-dialog-title">후보 상세</h2></div><button value="cancel" class="close-button" aria-label="닫기">×</button></div><div id="candidate-detail" class="dialog-scroll"></div></form></dialog>
   <dialog id="merge-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><div><p class="kicker">AI MERGE</p><h2>게시글 합치기</h2></div><button value="cancel" class="close-button">×</button></div><div id="merge-sources" class="sortable-list"></div><p id="merge-warning" class="warning" hidden></p><label>합친 결과<textarea id="merge-content" rows="10" maxlength="800"></textarea></label><label>원본 처리<select id="merge-disposition"><option value="keep">원본 유지</option><option value="archive">원본 보관</option><option value="exclude">검토 대상에서 제외</option></select></label><div class="button-row"><button type="button" id="regenerate-merge" class="secondary">다시 생성</button><button type="button" id="save-merge" class="primary">새 후보로 저장</button></div></form></dialog>
+  <dialog id="edit-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2 id="edit-dialog-title">글 수정</h2><button value="cancel" class="close-button" aria-label="닫기">×</button></div><textarea id="edit-content" rows="12" maxlength="800"></textarea><p id="edit-counter" class="tiny-status">0/800자</p><p id="edit-cliches" class="warning" hidden></p><div class="button-row"><button value="cancel" class="secondary">취소</button><button type="button" id="edit-save" class="primary">저장</button></div></form></dialog>
+  <dialog id="schedule-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2>예약 시간 변경</h2><button value="cancel" class="close-button" aria-label="닫기">×</button></div><label>한국시간<input id="schedule-input" type="datetime-local"></label><div class="button-row"><button value="cancel" class="secondary">취소</button><button type="button" id="schedule-save" class="primary">변경</button></div></form></dialog>
   <dialog id="notifications-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2>알림함</h2><button value="cancel" class="close-button">×</button></div><div id="notification-list" class="dialog-scroll compact-list"></div></form></dialog>
   <dialog id="ai-confirm-dialog"><form method="dialog" class="dialog-card"><div class="dialog-heading"><h2>AI 가공 확인</h2><button value="cancel" class="close-button">×</button></div><div id="ai-confirm-summary" class="dialog-scroll"></div><div class="button-row"><button value="cancel" class="secondary">취소</button><button type="button" id="confirm-inbox-ai" class="primary">AI 처리 실행</button></div></form></dialog>
   <dialog id="settings-dialog">
@@ -157,6 +160,10 @@
         <div class="button-row"><a id="google-login" class="button primary" href="/api/auth/login">Google 로그인</a><button type="button" id="logout-button" class="secondary">로그아웃</button></div>
         <label id="legacy-key-field">로컬 개발 API 키<input id="admin-key" type="password" autocomplete="off" placeholder="로컬 개발에서만 사용"></label>
       </div>
+      <section class="detail-section"><h3>오늘 글 자동 예약</h3>
+        <div class="field-grid"><label class="inline-check"><input id="deadline-enabled" type="checkbox"> 사용</label><label>마감 시각 (한국시간)<input id="deadline-time" type="time" step="60"></label></div>
+        <p class="muted">마감 시각까지 오늘 예약·게시된 글이 없으면 후보 중 하나를 골라 그날 빈 슬롯에 자동 예약합니다. 30분 전에 알림을 보내요.</p>
+      </section>
       <label>기본 글쓰기 스타일<textarea id="writing-style" rows="4" maxlength="500"></textarea></label>
       <div class="field-grid"><label>하루 AI 최대 호출<input id="daily-ai-limit" type="number" min="1" max="100"></label><label>한 번에 최대 처리<input id="batch-ai-limit" type="number" min="1" max="20"></label></div>
       <label>기본 게시 슬롯 (쉼표 구분)<input id="default-slots" placeholder="18:00,19:00,20:00,21:00"></label>

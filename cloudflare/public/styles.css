@@ -25,3 +25,19 @@
 @media(max-width:480px){.growth-public-trend-filters{grid-template-columns:1fr 1fr}.growth-public-trend-footer{align-items:stretch;flex-direction:column;bottom:calc(70px + env(safe-area-inset-bottom))}.growth-public-trend-footer button{width:100%}}
 .local-ai-panel{display:grid;gap:10px}.local-ai-panel .section-heading{align-items:center}.local-ai-panel .button-row{grid-template-columns:1fr 1fr;align-items:center}.local-ai-model-details>summary{cursor:pointer;color:var(--accent2);font-weight:750;padding:10px 0}.local-ai-model-list{display:grid;gap:9px;margin-top:8px}.local-ai-model-card{min-width:0;padding:12px;border:1px solid var(--line);border-radius:14px;background:#111720}.local-ai-model-heading{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.local-ai-model-heading strong{flex:1 1 100%;overflow-wrap:anywhere}.local-ai-model-card p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;margin:8px 0;font-size:.82rem}.local-ai-model-editor{margin-top:8px}.local-ai-model-editor>summary{cursor:pointer;color:var(--muted);font-size:.8rem}.local-ai-model-editor label{display:block;margin-top:8px}.local-ai-model-editor input,.local-ai-model-editor textarea{margin-top:4px}.local-ai-model-editor button{width:100%;margin-top:9px}.local-ai-panel #local-ai-test-result{white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow:auto}.local-ai-benchmark-results{display:grid;gap:7px}
 @media(max-width:480px){.local-ai-panel .field-grid,.local-ai-panel .button-row{grid-template-columns:1fr}.local-ai-panel .button-row>*{width:100%}.local-ai-model-heading strong{flex:1 1 100%}}
+
+/* v3 navigation: 3 tabs, write sub-pages, today review list */
+.bottom-nav,.bottom-nav{grid-template-columns:repeat(3,minmax(0,1fr))!important}
+.bottom-nav button{font-size:.72rem!important}
+.segmented{position:sticky;top:0;z-index:5;display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:4px;border:1px solid var(--line);border-radius:14px;background:#0d0f14e8;backdrop-filter:blur(12px)}
+.segmented button{min-height:42px;border:0;border-radius:10px;background:transparent;color:var(--muted);font-weight:700}
+.segmented button.active{background:var(--accent);color:#fff}
+.segmented em{font-style:normal;margin-left:4px;padding:1px 7px;border-radius:999px;background:#ffffff22;font-size:.75rem}
+.segmented em:empty{display:none}
+.write-page{display:none;gap:14px}
+.write-page.active{display:grid}
+.candidate-card{cursor:pointer}
+.today-candidate{display:grid;gap:8px}
+.today-candidate p{margin:0;white-space:pre-line;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.deadline-panel strong{color:var(--text)}
+#edit-content{width:100%;min-height:260px}

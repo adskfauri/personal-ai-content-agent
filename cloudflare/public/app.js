@@ -1,6 +1,6 @@
 const $ = selector => document.querySelector(selector);
 const state = {
-  tab: location.hash.replace('#', '').split('/')[0] || 'home', apiKey: localStorage.getItem('socialai-key') || '', config: null,
+  tab: 'today', writePage: 'candidates', apiKey: localStorage.getItem('socialai-key') || '', config: null,
   dashboard: null, candidateView: localStorage.getItem('socialai-candidate-filter') || 'pending', candidatePage: 1,
   candidates: [], candidateCounts: {}, selected: new Set(), mergeIds: [], mergePreview: null,
   files: [], busy: false, auth: null, inboxItems: [], inboxSelected: new Set(), inboxSource: '', promptDraftVersion: null, promptEditorBaseline: '',
@@ -8,14 +8,22 @@ const state = {
   growthPublicTrends: [], growthPublicTrendSelectedId: '',
   localAiActiveJobId: null
 };
-const labels = { home: '오늘의 운영', content: '콘텐츠 등록', candidates: '후보 관리', schedule: '예약 관리', history: '게시 기록', growth: 'Growth Studio' };
+const labels = { today: '오늘', write: '글', schedule: '일정', growth: 'Growth Studio' };
+const tabAliases = { home: ['today'], content: ['write', 'new'], candidates: ['write', 'candidates'], history: ['schedule'], inbox: ['write', 'inbox'] };
+function resolveTab(name) { const alias = tabAliases[name]; if (alias) { if (alias[1]) state.writePage = alias[1]; return alias[0]; } return labels[name] ? name : 'today'; }
+const statusLabels = { Pending: '확인 필요', Approved: '예약됨', Published: '게시됨', Rejected: '거절됨', Failed: '실패', Archived: '보관됨',
+  New: '새 원재료', Processed: '처리됨', Ignored: '검토 제외', Error: '오류', Selected: '선택됨', Processing: '처리 중',
+  Safe: '안전', Review: '확인 권장', Sensitive: '민감', Blocked: '차단',
+  Succeeded: '게시 성공', Uncertain: '확인 필요', DryRunSimulated: '시뮬레이션', Idle: '대기', Publishing: '게시 중', Auto: '자동', Manual: '수동' };
+const ko = value => statusLabels[value] || value;
+state.tab = resolveTab(location.hash.replace('#', '').split('/')[0]);
 const filterLabels = { pending: '확인 필요', all: '전체', approved: '승인됨', scheduled: '예약됨', published: '게시됨', rejected: '거절됨', failed: '실패', trash: '휴지통' };
 const errorLabels = {
   unauthorized: '개인 API 키를 확인해주세요.', content_required: '원문을 입력해주세요.', content_too_large: '원문이 너무 깁니다.',
   sensitive_content_not_stored: '비밀정보나 개인정보가 감지되어 서버에 저장하지 않았습니다.', threads_text_too_long: '게시글은 SocialAI 기준 800자 이하여야 합니다.',
   schedule_conflict: '같은 예약 시각에 다른 게시글이 있습니다.', schedule_must_be_future: '현재보다 미래 시간을 선택해주세요.',
   explicit_confirmation_required: '실행 여부를 다시 확인해주세요.', concurrent_update: '다른 작업과 겹쳤습니다. 새로고침 후 다시 시도해주세요.',
-  daily_ai_limit_exceeded: '오늘 AI 호출 한도에 도달했습니다.', batch_limit_exceeded: '한 번에 처리할 수 있는 수를 초과했습니다.',
+  batch_limit_exceeded: '한 번에 처리할 수 있는 수를 초과했습니다.',
   candidate_requires_length_review: 'Threads 글자 수 제한을 확인하고 직접 수정해주세요.', prompt_test_required: '적용 전에 원재료로 비교 테스트를 실행해주세요.',
   self_hosted_endpoint_required: 'Self-hosted HTTPS Endpoint를 입력해주세요.', secret_must_be_worker_secret: 'API Key는 설정 화면이 아니라 Cloudflare Worker Secret에 등록해야 합니다.',
   growth_studio_disabled: 'Growth Studio를 먼저 켜주세요.', growth_radar_disabled: '키워드 레이더 기능이 꺼져 있습니다.',
@@ -61,7 +69,8 @@ async function api(path, options = {}, retry = true) {
   if (response.status === 204) return null;
   const data = await response.json();
   if (response.status === 202 && data?.pending === true && typeof data.jobId === 'string') {
-    await waitForLocalAiCompletion(data.jobId);
+    const job = await waitForLocalAiCompletion(data.jobId);
+    if (job.status !== 'COMPLETED') { const error = new Error(errorLabels[job.errorCode] || job.errorMessage || `Local AI 작업 ${job.status}`); error.data = job; throw error; }
     return api(path, options, retry);
   }
   return data;
@@ -69,8 +78,13 @@ async function api(path, options = {}, retry = true) {
 
 function setBusy(value, target) {
   state.busy = value; (target || $('#app')).classList.toggle('loading', value);
-  document.querySelectorAll('button').forEach(button => { if (button.dataset.keepEnabled !== 'true') button.disabled = value; });
+  document.querySelectorAll('button').forEach(button => {
+    if (button.dataset.keepEnabled === 'true') return;
+    if (value) { if (!('busyPrev' in button.dataset)) button.dataset.busyPrev = button.disabled ? '1' : '0'; button.disabled = true; }
+    else if ('busyPrev' in button.dataset) { button.disabled = button.dataset.busyPrev === '1'; delete button.dataset.busyPrev; }
+  });
 }
+async function withBusy(target, work) { if (state.busy) return; setBusy(true, target); try { return await work(); } finally { setBusy(false, target); } }
 function toast(message, type = '') { const target = $('#toast'); target.textContent = message; target.className = `toast ${type}`; target.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => target.hidden = true, 3600); }
 function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 function button(text, action, className = '') { const node = el('button', className, text); node.type = 'button'; node.addEventListener('click', action); return node; }
@@ -79,16 +93,28 @@ function localInputValue(iso) { const date = new Date(iso || Date.now() + 360000
 function kstInputToIso(value) { return value ? new Date(`${value}:00+09:00`).toISOString() : ''; }
 
 async function switchTab(tab, updateHash = true) {
-  if (!labels[tab]) tab = 'home'; state.tab = tab;
+  tab = resolveTab(tab); state.tab = tab;
   document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.dataset.view === tab));
   document.querySelectorAll('.bottom-nav button').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
   $('#page-title').textContent = labels[tab]; if (updateHash) history.replaceState(null, '', `#${tab}`);
-  try { if (tab === 'home') await loadHome(); if (tab === 'content') await loadContentHistory(); if (tab === 'candidates') await loadCandidates(); if (tab === 'schedule') await loadSchedule(); if (tab === 'history') await loadHistory(); if (tab === 'growth') await loadGrowth(); }
+  try { if (tab === 'today') await loadHome(); if (tab === 'write') await loadWritePage(); if (tab === 'schedule') { await loadSchedule(); await loadHistory(); } if (tab === 'growth') await loadGrowth(); }
   catch (error) { $('#status-line').textContent = error.message; toast(error.message, 'danger'); }
 }
 
+async function setWritePage(name) {
+  state.writePage = name;
+  document.querySelectorAll('[data-write-page]').forEach(item => item.classList.toggle('active', item.dataset.writePage === name));
+  document.querySelectorAll('[data-write-page-body]').forEach(item => item.classList.toggle('active', item.dataset.writePageBody === name));
+  await loadWritePage();
+}
+async function loadWritePage() {
+  document.querySelectorAll('[data-write-page]').forEach(item => item.classList.toggle('active', item.dataset.writePage === state.writePage));
+  document.querySelectorAll('[data-write-page-body]').forEach(item => item.classList.toggle('active', item.dataset.writePageBody === state.writePage));
+  if (state.writePage === 'candidates') await loadCandidates(); else { restoreDraft(); if (state.writePage === 'inbox') await loadContentHistory(); }
+}
+async function loadConfig() { const response = await fetch('/api/config'); if (!response.ok) throw new Error(`서버 설정을 불러오지 못했습니다 (${response.status})`); state.config = await response.json(); return state.config; }
 async function loadHome() {
-  const config = await fetch('/api/config').then(response => response.json()); state.config = config; const mode = $('#mode-banner');
+  const config = await loadConfig(); const mode = $('#mode-banner');
   const [dashboard, sources] = await Promise.all([api('/api/dashboard'), api('/api/sources')]); state.dashboard = dashboard;
   const stopped = dashboard.operations.emergencyStopped;
   mode.className = `mode-banner ${stopped ? 'live' : ''}`;
@@ -103,7 +129,7 @@ async function loadHome() {
   if (dashboard.nextPost) {
     next.append(el('strong', '', dashboard.nextPost.title), el('time', '', fmt(dashboard.nextPost.scheduledAtUtc)));
     const actions = el('div', 'card-actions');
-    actions.append(button('게시', () => quickPublish(dashboard.nextPost), 'approve'), button('건너뛰기', () => candidateAction(dashboard.nextPost.id, 'skip')));
+    actions.append(button('지금 게시', () => publishNow(dashboard.nextPost), 'approve'), button('건너뛰기', () => candidateAction(dashboard.nextPost.id, 'skip')));
     next.append(actions);
   } else next.append(el('p', 'muted', dashboard.emptyReason === 'NO_NEW_MATERIAL' ? '오늘 게시할 좋은 콘텐츠가 없습니다.' : '다음 게시 후보를 준비하고 있습니다.'));
   const weekly = dashboard.today?.weekly || {}; const report = $('#weekly-report'); report.replaceChildren();
@@ -122,7 +148,26 @@ async function loadHome() {
   const localAiUsage = usage.byProvider?.LOCAL_AI_AGENT?.total || 0;
   $('#ai-usage-total').textContent = `${usage.total} / ${usage.dailyLimit}`; $('#ai-usage-detail').textContent = `Cloudflare ${cloudflareUsage} · Self-hosted ${selfHostedUsage} · Local AI ${localAiUsage} · 실패 ${usage.failed} · 배치 최대 ${usage.batchLimit}`;
   $('#ai-usage-bar').style.width = `${Math.min(100, usage.total / Math.max(1, usage.dailyLimit) * 100)}%`;
+  renderDeadline(dashboard.operations.deadlineAutopilot, dashboard.today);
+  await loadTodayPending();
   renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : dashboard.operations.schedulerHealthy ? '자동 운영 정상' : '자동 운영 확인 필요'} · ${fmt(new Date().toISOString())} 갱신`;
+}
+function renderDeadline(info, today) {
+  const target = $('#deadline-status'); if (!info) { target.textContent = '서버 업데이트 후 표시됩니다.'; return; }
+  $('#deadline-title').textContent = info.enabled ? `${info.deadlineKst} 자동 예약` : '자동 예약 꺼짐';
+  if (!info.enabled) { target.textContent = '설정에서 켜면 마감 시각까지 글이 없을 때 후보 하나를 자동 예약합니다.'; return; }
+  const results = { scheduled: '오늘 글을 자동으로 예약했어요.', already_posted: '오늘은 이미 글이 있어 건너뛰었어요.', no_candidate: '조건에 맞는 후보가 없어 오늘은 건너뛰었어요.', no_slot: '남은 시간대가 없어 건너뛰었어요.' };
+  const hasPost = Number(today?.published || 0) + Number(today?.scheduled || 0) > 0;
+  target.textContent = info.todayResult ? (results[info.todayResult] || `오늘 처리 결과: ${info.todayResult}`)
+    : hasPost ? '오늘 예약·게시된 글이 있어요. 자동 예약은 동작하지 않습니다.' : `${info.deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 저녁에 자동 예약합니다.`;
+}
+async function loadTodayPending() {
+  const target = $('#today-pending'); const data = await api('/api/candidates?view=pending&page=1&pageSize=3'); target.replaceChildren();
+  if (!data.items.length) { target.append(el('p', 'muted', '확인할 후보가 없어요.')); return; }
+  data.items.forEach(candidate => { const row = el('article', 'compact-item today-candidate'); row.append(el('strong', '', candidate.title), el('p', '', candidate.content));
+    const actions = el('div', 'card-actions'); actions.append(button('수정', () => editCandidatePrompt(candidate)), button('거절', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
+    row.append(actions); target.append(row); });
+  if (data.total > 3) target.append(el('p', 'muted', `외 ${data.total - 3}개`));
 }
 function renderSources(sources) { const target = $('#source-list'); target.replaceChildren(); sources.forEach(source => { const item = el('div', 'compact-item'); item.append(el('strong', '', source.source_type), el('p', '', `${source.execution_mode} · 마지막 성공 ${fmt(source.last_success_at_utc)} · 최근 ${source.last_item_count || 0}건${source.last_error ? ` · 오류: ${source.last_error}` : ''}`)); target.append(item); }); }
 function updateNotificationBadge(count) { const badge = $('#notification-badge'); badge.hidden = !count; badge.textContent = count > 99 ? '99+' : String(count || ''); }
@@ -131,12 +176,12 @@ async function loadContentHistory() {
   restoreDraft(); const params = new URLSearchParams({ page: 1, pageSize: 50 }); if (state.inboxSource) params.set('source', state.inboxSource);
   const data = await api(`/api/inbox?${params}`); state.inboxItems = data.items; const target = $('#input-history'); target.replaceChildren();
   if (!data.items.length) target.append(el('p', 'muted', '등록된 원재료가 없습니다.'));
-  data.items.forEach(input => { const item = el('div', `compact-item inbox-item ${state.inboxSelected.has(input.id) ? 'selected' : ''}`); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = state.inboxSelected.has(input.id); checkbox.disabled = input.processingStatus === 'Processed'; checkbox.addEventListener('change', () => { checkbox.checked ? state.inboxSelected.add(input.id) : state.inboxSelected.delete(input.id); renderInboxSelection(); loadContentHistory(); });
-    const body = el('div'); body.append(el('strong', '', input.title)); const meta = el('div', 'inbox-meta'); meta.append(el('span', 'chip', input.sourceType), el('span', 'chip', input.contentType), el('span', 'chip', input.processingStatus), el('span', 'chip', `후보 ${input.candidateCount || 0}`)); body.append(meta, el('p', '', input.preview), el('p', 'inbox-tags', (input.tags || []).map(tag => `#${tag}`).join(' ') || `ID ${input.id}`)); item.append(checkbox, body); target.append(item); }); renderInboxSelection();
+  data.items.forEach(input => { const item = el('div', `compact-item inbox-item ${state.inboxSelected.has(input.id) ? 'selected' : ''}`); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = state.inboxSelected.has(input.id); checkbox.disabled = input.processingStatus === 'Processed'; checkbox.addEventListener('change', () => { checkbox.checked ? state.inboxSelected.add(input.id) : state.inboxSelected.delete(input.id); item.classList.toggle('selected', checkbox.checked); renderInboxSelection(); });
+    const body = el('div'); body.append(el('strong', '', input.title)); const meta = el('div', 'inbox-meta'); meta.append(el('span', 'chip', input.sourceType), el('span', 'chip', input.contentType), el('span', 'chip', ko(input.processingStatus)), el('span', 'chip', `후보 ${input.candidateCount || 0}`)); body.append(meta, el('p', '', input.preview), el('p', 'inbox-tags', (input.tags || []).map(tag => `#${tag}`).join(' ') || `ID ${input.id}`)); item.append(checkbox, body); target.append(item); }); renderInboxSelection();
 }
 function renderInboxSelection() { $('#inbox-selection-count').textContent = `${state.inboxSelected.size}개 선택`; }
 function saveDraft() { const draft = { title: $('#input-title').value, content: $('#input-content').value, source: $('#input-source').value, type: $('#input-type').value, instruction: $('#input-instruction').value }; localStorage.setItem('socialai-draft', JSON.stringify(draft)); $('#draft-state').textContent = `임시 저장 ${new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`; }
-function restoreDraft() { try { const draft = JSON.parse(localStorage.getItem('socialai-draft') || 'null'); if (!draft || $('#input-content').value) return; $('#input-title').value = draft.title || ''; $('#input-content').value = draft.content || ''; $('#input-source').value = draft.source || 'Manual'; $('#input-type').value = draft.type || '개발 학습'; $('#input-instruction').value = draft.instruction || ''; } catch {} }
+function restoreDraft() { if (restoreDraft.done) return; restoreDraft.done = true; try { const draft = JSON.parse(localStorage.getItem('socialai-draft') || 'null'); if (!draft || $('#input-content').value) return; $('#input-title').value = draft.title || ''; $('#input-content').value = draft.content || ''; $('#input-source').value = draft.source || 'Manual'; $('#input-type').value = draft.type || '개발 학습'; $('#input-instruction').value = draft.instruction || ''; } catch {} }
 
 async function buildContentPayloads() {
   const base = { title: $('#input-title').value.trim(), content: $('#input-content').value, sourceType: $('#input-source').value, contentType: $('#input-type').value, instructions: $('#input-instruction').value.trim(), mode: 'Threads' };
@@ -151,7 +196,7 @@ function showContentSubmitResult(message, type = '') {
 }
 
 async function processContent() {
-  const payloads = await buildContentPayloads();
+  if (state.busy) return; const payloads = await buildContentPayloads();
   if (payloads.every(item => !item.content.trim())) return toast('원문을 입력하거나 Markdown 파일을 선택해주세요.', 'danger');
   setBusy(true, $('[data-view="content"]')); let createdCount = 0; let duplicateCount = 0;
   try {
@@ -166,7 +211,7 @@ async function processContent() {
 }
 
 async function directCandidateContent() {
-  const payloads = await buildContentPayloads();
+  if (state.busy) return; const payloads = await buildContentPayloads();
   if (payloads.every(item => !item.content.trim())) return toast('원문을 입력하거나 Markdown 파일을 선택해주세요.', 'danger');
   setBusy(true, $('[data-view="content"]'));
   let created = 0; let duplicates = 0; let needsReview = 0; const failures = [];
@@ -205,9 +250,11 @@ async function startInboxAi() {
   } catch (error) { toast(error.message, 'danger'); }
 }
 async function confirmInboxAi() { const ids = [...state.inboxSelected]; setBusy(true, $('#ai-confirm-dialog')); try { const result = await api('/api/inbox/process', { method: 'POST', body: JSON.stringify({ ids, mode: $('#inbox-ai-mode').value, confirm: true }) }); $('#ai-confirm-dialog').close(); state.inboxSelected.clear(); toast(`${result.processed}개 원재료를 후보로 만들었습니다.`, result.processed ? 'success' : 'danger'); await loadContentHistory(); } catch (error) { toast(error.message, 'danger'); } finally { setBusy(false, $('#ai-confirm-dialog')); } }
-async function ignoreInbox() { const ids = [...state.inboxSelected]; if (!ids.length) return toast('검토 대상에서 제외할 원재료를 선택해주세요.', 'danger'); try { for (const id of ids) await api(`/api/inbox/${id}/ignore`, { method: 'POST', body: '{}' }); state.inboxSelected.clear(); toast('검토 대상에서 제외했습니다. 원재료는 삭제되지 않았습니다.', 'success'); await loadContentHistory(); } catch (error) { toast(error.message, 'danger'); } }
+async function ignoreInbox() { return withBusy($('[data-view="write"]'), ignoreInboxNow); }
+async function ignoreInboxNow() { const ids = [...state.inboxSelected]; if (!ids.length) return toast('검토 대상에서 제외할 원재료를 선택해주세요.', 'danger'); try { for (const id of ids) await api(`/api/inbox/${id}/ignore`, { method: 'POST', body: '{}' }); state.inboxSelected.clear(); toast('검토 대상에서 제외했습니다. 원재료는 삭제되지 않았습니다.', 'success'); await loadContentHistory(); } catch (error) { toast(error.message, 'danger'); } }
 
-async function directCandidateInbox() {
+async function directCandidateInbox() { return withBusy($('[data-view="write"]'), directCandidateInboxNow); }
+async function directCandidateInboxNow() {
   const ids = [...state.inboxSelected];
 
   if (!ids.length) {
@@ -255,6 +302,9 @@ async function deleteInbox() {
   );
 
   if (!confirmed) return;
+  return withBusy($('[data-view="write"]'), () => deleteInboxNow(ids));
+}
+async function deleteInboxNow(ids) {
 
   let deleted = 0;
   let failed = 0;
@@ -288,28 +338,28 @@ function clearInputForm() { $('#input-title').value = ''; $('#input-content').va
 
 async function loadCandidates() {
   const params = new URLSearchParams({ view: state.candidateView, page: state.candidatePage, pageSize: 20 }); if ($('#candidate-search').value.trim()) params.set('q', $('#candidate-search').value.trim()); if ($('#candidate-date').value) params.set('date', $('#candidate-date').value);
-  const data = await api(`/api/candidates?${params}`); state.candidates = data.items; state.candidateCounts = data.counts; renderCandidateFilters(); renderCandidates(); renderPagination($('#candidate-pagination'), data.page, data.totalPages, page => { state.candidatePage = page; loadCandidates(); }); $('#candidate-total').textContent = `총 ${data.total}개`; $('#status-line').textContent = `${filterLabels[state.candidateView]} · ${data.total}개`;
+  const data = await api(`/api/candidates?${params}`); state.candidates = data.items; state.candidateCounts = data.counts; $('#write-pending-count').textContent = data.counts?.pending ? String(data.counts.pending) : ''; renderCandidateFilters(); renderCandidates(); renderPagination($('#candidate-pagination'), data.page, data.totalPages, page => { state.candidatePage = page; loadCandidates(); }); $('#candidate-total').textContent = `총 ${data.total}개`; $('#status-line').textContent = `${filterLabels[state.candidateView]} · ${data.total}개`;
 }
 function renderCandidateFilters() { const target = $('#candidate-filters'); target.replaceChildren(); Object.entries(filterLabels).forEach(([key, label]) => { const item = button('', async () => { state.candidateView = key; state.candidatePage = 1; state.selected.clear(); localStorage.setItem('socialai-candidate-filter', key); await loadCandidates(); }); item.classList.toggle('active', key === state.candidateView); item.append(document.createTextNode(label), el('em', '', String(state.candidateCounts[key] || 0))); target.append(item); }); }
 function renderCandidates() { const target = $('#candidate-list'); target.replaceChildren(); $('#candidate-empty').hidden = state.candidates.length > 0;
   state.candidates.forEach(candidate => { const card = el('article', `candidate-card ${state.selected.has(candidate.id) ? 'selected' : ''}`); const header = document.createElement('header'); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.className = 'checkbox'; checkbox.checked = state.selected.has(candidate.id); checkbox.disabled = candidate.status === 'Published'; checkbox.addEventListener('change', () => { checkbox.checked ? state.selected.add(candidate.id) : state.selected.delete(candidate.id); renderCandidates(); updateSelection(); });
-    const meta = el('div', 'candidate-meta'); meta.append(el('span', `chip ${candidate.risk.toLowerCase()}`, candidate.risk), el('span', 'chip', candidate.status), el('span', 'chip', candidate.sourceType)); header.append(meta, checkbox);
-    const quality = `품질 ${candidate.contentScore ?? 0}/100 · ${[...candidate.content].length}/${state.config?.threadsTextLimit || 800}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk} · ${candidate.duplicateCheckPassed === false ? '유사 글 검토 필요' : '중복 검사 통과'}${candidate.needsReview ? ' · 길이 검토 필요' : ''}`;
+    const meta = el('div', 'candidate-meta'); meta.append(el('span', `chip ${candidate.risk.toLowerCase()}`, ko(candidate.risk)), el('span', 'chip', ko(candidate.status)), el('span', 'chip', candidate.sourceType)); header.append(meta, checkbox);
+    const quality = `품질 ${candidate.contentScore ?? 0} · ${[...candidate.content].length}자${candidate.duplicateCheckPassed === false ? ' · 비슷한 글 있음' : ''}${candidate.needsReview ? ' · 길이 확인 필요' : ''}`;
     card.append(header, el('h3', '', candidate.title), el('p', 'candidate-preview', candidate.content), el('p', 'tiny-status', quality), el('p', 'candidate-time', candidate.status === 'Approved' ? `예약 ${fmt(candidate.scheduledAtUtc)}` : `${candidate.contentType} · ${fmt(candidate.createdAtUtc)}`));
     const actions = el('div', 'card-actions'); actions.append(button('상세', () => openCandidate(candidate.id)));
     if (candidate.status === 'Pending') actions.append(button('NO', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
     if (candidate.status === 'Failed') actions.append(button('수정 후 재시도', () => openCandidate(candidate.id)), button('재시도 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
     if (candidate.status === 'Approved') actions.append(button('승인 취소', () => candidateAction(candidate.id, 'cancel-approval')));
     if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'approve'));
-    card.append(actions); card.addEventListener('dblclick', () => openCandidate(candidate.id)); target.append(card); }); updateSelection(); }
+    card.append(actions); card.addEventListener('click', event => { if (event.target.closest('button,input,a,label')) return; openCandidate(candidate.id); }); target.append(card); }); updateSelection(); }
 function updateSelection() { $('#selection-count').textContent = state.selected.size; $('#selection-bar').hidden = state.selected.size < 1; $('#merge-button').disabled = state.selected.size < 2 || state.selected.size > 6; $('#select-all').checked = state.candidates.length > 0 && state.candidates.every(item => state.selected.has(item.id)); }
 function renderPagination(target, page, totalPages, change) { target.replaceChildren(); if (totalPages <= 1) return; const previous = button('이전', () => change(page - 1)); previous.disabled = page <= 1; const next = button('다음', () => change(page + 1)); next.disabled = page >= totalPages; target.append(previous, el('span', 'muted', `${page} / ${totalPages}`), next); }
-async function candidateAction(id, action, body = {}) { try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : action === 'skip' ? '이번 게시를 건너뛰었습니다.' : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); if (state.tab === 'history') await loadHistory(); else if (state.tab === 'schedule') await loadSchedule(); else if (state.tab === 'home') await loadHome(); else await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function candidateAction(id, action, body = {}) { if (candidateAction.running) return; candidateAction.running = true; try { const result = await api(`/api/candidates/${id}/${action}`, { method: 'POST', body: JSON.stringify(body) }); state.selected.delete(id); toast(action === 'approve' ? `${fmt(result.scheduledAtUtc)}에 자동 예약했습니다.` : action === 'skip' ? '이번 게시를 건너뛰었습니다.' : '처리했습니다.', 'success'); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); await switchTab(state.tab, false); } catch (error) { toast(error.message, 'danger'); } finally { candidateAction.running = false; } }
 
 async function openCandidate(id) { try { const detail = await api(`/api/candidates/${id}`); renderCandidateDetail(detail); $('#candidate-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 function renderCandidateDetail(detail) { const candidate = detail.candidate; $('#candidate-dialog-title').textContent = candidate.title; const target = $('#candidate-detail'); target.replaceChildren();
   const final = el('section', 'detail-section'); final.append(el('h3', '', 'Threads 미리보기'), el('p', 'detail-content', candidate.content), el('p', 'tiny-status', `${[...candidate.content].length}/${state.config?.threadsTextLimit || 800}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk}${candidate.content.length > (state.config?.threadsMainTextLimit || 500) ? ' · 나머지는 Threads 텍스트 첨부로 게시' : ''}`));
-  const meta = el('section', 'detail-section'); meta.append(el('h3', '', '상태'), el('p', '', `${candidate.status} · ${candidate.publicationState} · ${candidate.risk}`), el('p', 'muted', `${candidate.sourceType} · ${candidate.contentType} · 예약 ${fmt(candidate.scheduledAtUtc)}`));
+  const meta = el('section', 'detail-section'); meta.append(el('h3', '', '상태'), el('p', '', `${ko(candidate.status)} · ${ko(candidate.publicationState)} · ${ko(candidate.risk)}`), el('p', 'muted', `${candidate.sourceType} · ${candidate.contentType} · 예약 ${fmt(candidate.scheduledAtUtc)}`));
   const raw = el('details', 'detail-section'); const summary = el('summary', '', '원문 보기'); raw.append(summary, el('p', 'detail-content', candidate.rawContent || '연결된 원재료가 없습니다.'));
   const history = el('section', 'detail-section'); history.append(el('h3', '', '수정·작업 이력'), el('p', 'muted', detail.events.length ? detail.events.map(event => `${fmt(event.created_at_utc)} ${event.action}`).join('\n') : '기록 없음'));
   const actions = el('div', 'detail-actions');
@@ -320,28 +370,32 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'primary'));
   target.append(final, meta, raw, history, actions);
 }
-async function editCandidatePrompt(candidate) { const content = prompt('게시글을 수정하세요. (800자 이내)', candidate.content); if (content === null) return; try { await api(`/api/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ title: candidate.title, content }) }); toast('수정 내용을 저장했습니다.', 'success'); $('#candidate-dialog').close(); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
-async function schedulePrompt(candidate) { const value = prompt('한국시간 예약 시각을 입력하세요. (YYYY-MM-DDTHH:mm)', localInputValue(candidate.scheduledAtUtc)); if (!value) return; await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
+const AI_CLICHES = [[/여러분/, '여러분'], [/해\s?보세요/, '~해보세요'], [/알아보겠습니다|알아볼까요|살펴보겠습니다/, '알아보겠습니다'], [/결론적으로|요약하자면|정리하자면/, '결론적으로'], [/중요합니다|매우 중요/, '중요합니다'], [/도움이 되(셨|었)?길/, '도움이 되길'], [/게임\s?체인저|혁신적인|획기적인/, '과장 표현'], [/어떻게 생각하시나요\?/, '억지 질문']];
+function updateEditMeta() { const value = $('#edit-content').value; $('#edit-counter').textContent = `${[...value].length}/${state.config?.threadsTextLimit || 800}자`; const found = AI_CLICHES.filter(([pattern]) => pattern.test(value)).map(([, label]) => label); $('#edit-cliches').hidden = !found.length; $('#edit-cliches').textContent = found.length ? `AI 같은 표현: ${found.join(', ')}` : ''; }
+function editCandidatePrompt(candidate) { state.editing = candidate; $('#edit-dialog-title').textContent = candidate.title || '글 수정'; $('#edit-content').value = candidate.content; updateEditMeta(); $('#edit-dialog').showModal(); }
+async function saveEditDialog() { const candidate = state.editing; if (!candidate) return; try { await api(`/api/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ title: candidate.title, content: $('#edit-content').value }) }); $('#edit-dialog').close(); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); toast('수정 내용을 저장했습니다.', 'success'); await switchTab(state.tab, false); } catch (error) { toast(error.message, 'danger'); } }
+function schedulePrompt(candidate) { state.rescheduling = candidate; $('#schedule-input').value = localInputValue(candidate.scheduledAtUtc); $('#schedule-dialog').showModal(); }
+async function saveScheduleDialog() { const candidate = state.rescheduling; const value = $('#schedule-input').value; if (!candidate || !value) return; $('#schedule-dialog').close(); await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
 async function publishNow(candidate) { const mode = state.config?.publishMode || 'DRY_RUN'; const message = mode === 'LIVE' ? `"${candidate.title}"을 지금 실제 Threads에 게시합니다. 계속할까요?` : `DRY_RUN 시뮬레이션만 실행합니다. 실제 Threads에는 게시되지 않습니다. 계속할까요?`; if (!confirm(message)) return; await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
-async function quickPublish(candidate) { await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
 async function toggleEmergencyStop() { const stopped = state.dashboard?.operations?.emergencyStopped; try { await api(`/api/automation/${stopped ? 'resume' : 'stop'}`, { method: 'POST', body: '{}' }); toast(stopped ? '오늘 자동 게시를 다시 켰습니다.' : '오늘 자동 게시를 중지했습니다.', 'success'); await loadHome(); } catch (error) { toast(error.message, 'danger'); } }
 
-async function openMerge() { state.mergeIds = [...state.selected]; renderMergeSources(); $('#merge-dialog').showModal(); await regenerateMerge(); }
+async function openMerge() { if ($('#merge-dialog').open) return; state.mergeIds = [...state.selected]; renderMergeSources(); $('#merge-dialog').showModal(); await regenerateMerge(); }
 function renderMergeSources() { const target = $('#merge-sources'); target.replaceChildren(); state.mergeIds.forEach((id, index) => { const candidate = state.candidates.find(item => item.id === id); const item = el('div', 'sortable-item'); item.append(button('↑', () => moveMerge(index, -1)), button('↓', () => moveMerge(index, 1)), el('span', '', candidate?.title || id), button('×', () => { state.mergeIds.splice(index, 1); renderMergeSources(); })); target.append(item); }); }
 function moveMerge(index, direction) { const next = index + direction; if (next < 0 || next >= state.mergeIds.length) return; [state.mergeIds[index], state.mergeIds[next]] = [state.mergeIds[next], state.mergeIds[index]]; renderMergeSources(); }
 async function regenerateMerge() { if (state.mergeIds.length < 2) return toast('두 개 이상 선택해주세요.', 'danger'); setBusy(true, $('#merge-dialog')); try { const result = await api('/api/candidates/merge-preview', { method: 'POST', body: JSON.stringify({ candidateIds: state.mergeIds, style: 'natural' }) }); state.mergePreview = result.candidate; $('#merge-content').value = result.candidate.content; $('#merge-warning').hidden = !result.warning; $('#merge-warning').textContent = result.warning || ''; } catch (error) { toast(error.message, 'danger'); } finally { setBusy(false, $('#merge-dialog')); } }
 async function saveMerge() { if (!state.mergePreview) return; state.mergePreview.content = $('#merge-content').value; try { await api('/api/candidates/merge', { method: 'POST', body: JSON.stringify({ candidate: state.mergePreview, sourceDisposition: $('#merge-disposition').value }) }); state.selected.clear(); $('#merge-dialog').close(); toast('합친 글을 새 Pending 후보로 저장했습니다.', 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
-async function bulkAction(action) { if (!state.selected.size) return; if (!confirm(`${state.selected.size}개 후보를 ${action === 'delete' ? '삭제' : '거절'}할까요?`)) return; try { const result = await api('/api/candidates/bulk', { method: 'POST', body: JSON.stringify({ ids: [...state.selected], action }) }); const failures = (result.results || []).filter(item => !item.ok); state.selected = new Set(failures.map(item => item.id)); const notice = $('#bulk-result'); notice.hidden = failures.length === 0; notice.textContent = failures.length ? `실패 원인: ${failures.map(item => `${state.candidates.find(candidate => candidate.id === item.id)?.title || item.id} — ${errorLabels[item.reason] || item.reason || `HTTP ${item.status}`}`).join(' · ')}` : ''; toast(`${result.succeeded}개 처리, ${result.failed}개 실패${failures.length ? ' · 아래에 실패 이유를 표시했습니다.' : ''}`, failures.length ? 'danger' : 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
+async function bulkAction(action) { if (!state.selected.size || state.busy) return; if (!confirm(`${state.selected.size}개 후보를 ${action === 'delete' ? '삭제' : '거절'}할까요?`)) return; try { const result = await api('/api/candidates/bulk', { method: 'POST', body: JSON.stringify({ ids: [...state.selected], action }) }); const failures = (result.results || []).filter(item => !item.ok); state.selected = new Set(failures.map(item => item.id)); const notice = $('#bulk-result'); notice.hidden = failures.length === 0; notice.textContent = failures.length ? `실패 원인: ${failures.map(item => `${state.candidates.find(candidate => candidate.id === item.id)?.title || item.id} — ${errorLabels[item.reason] || item.reason || `HTTP ${item.status}`}`).join(' · ')}` : ''; toast(`${result.succeeded}개 처리, ${result.failed}개 실패${failures.length ? ' · 아래에 실패 이유를 표시했습니다.' : ''}`, failures.length ? 'danger' : 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 
 async function loadSchedule() { const data = await api('/api/schedule'); const target = $('#schedule-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '예약된 게시글이 없습니다.'));
-  data.items.forEach(item => { const row = el('div', 'timeline-item'); row.append(el('strong', '', item.title), el('time', '', `${fmt(item.scheduledAtUtc)} · ${item.scheduleType}`)); const actions = el('div', 'card-actions'); actions.append(button('시간 변경', () => schedulePrompt(item)), button('예약 취소', () => candidateAction(item.id, 'cancel-schedule'))); row.append(actions); target.append(row); });
+  data.items.forEach(item => { const row = el('div', 'timeline-item'); row.append(el('strong', '', item.title), el('time', '', `${fmt(item.scheduledAtUtc)} · ${ko(item.scheduleType)}`)); const actions = el('div', 'card-actions'); actions.append(button('시간 변경', () => schedulePrompt(item)), button('예약 취소', () => candidateAction(item.id, 'cancel-schedule'))); row.append(actions); target.append(row); });
   const slots = $('#open-slots'); slots.replaceChildren(); data.emptyDefaultSlots.slice(0, 16).forEach(value => slots.append(el('span', '', fmt(value)))); $('#status-line').textContent = `예약 ${data.items.length}개`;
 }
 async function loadHistory(page = 1) { const data = await api(`/api/publish-history?page=${page}&pageSize=20`); const target = $('#history-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '아직 게시 시도 기록이 없습니다.'));
-  data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${item.state} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id) { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `게시 시도 ${data.total}건`;
+  data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${ko(item.state)} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id) { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `예약 ${$('#schedule-list').querySelectorAll('.timeline-item').length}개 · 게시 시도 ${data.total}건`;
 }
-async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); if (item.action_url) location.hash = item.action_url.replace('/#', ''); row.classList.remove('unread'); }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
+async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); if ($('#notifications-dialog').open) return; items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { try { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); } catch {} row.classList.remove('unread'); if (!item.read_at_utc) { item.read_at_utc = 'read'; const badge = $('#notification-badge'); updateNotificationBadge(Math.max(0, Number(badge.textContent || 0) - 1)); } if (item.action_url) { $('#notifications-dialog').close(); location.hash = item.action_url.replace('/#', ''); } }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 async function openSettings() {
+  if ($('#settings-dialog').open) return;
   $('#admin-key').value = state.apiKey; renderAuthPanel();
   try {
     const [settings, prompts] = await Promise.all([api('/api/settings'), api('/api/prompts')]);
@@ -360,8 +414,15 @@ async function openSettings() {
     $('#ai-fallback-model').value = settings.fallbackModel || ''; $('#ai-fallback-enabled').checked = Boolean(settings.fallbackEnabled);
     $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
     refreshAiProviderControls();
-    state.prompts = prompts.items; loadPromptEditor();
-  } catch {}
+    $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30';
+    state.prompts = prompts.items; loadPromptEditor(); state.settingsLoaded = true;
+  } catch (error) {
+    state.settingsLoaded = false;
+    if (state.auth?.googleEnabled && !state.auth.authenticated) { $('#settings-dialog').showModal(); return; }
+    toast(`설정을 불러오지 못했습니다: ${error.message}`, 'danger');
+    if (!state.apiKey && !state.auth?.googleEnabled && !$('#settings-dialog').open) $('#settings-dialog').showModal();
+    return;
+  }
   $('#settings-dialog').showModal();
   loadLocalAiPanel().catch(error => { $('#local-ai-status').textContent = `Local AI 상태를 불러오지 못했습니다: ${error.message}`; });
 }
@@ -496,8 +557,7 @@ async function waitForLocalAiCompletion(jobId) {
     while (Date.now() < deadline) {
       const job = await api(`/api/local-ai/jobs/${encodeURIComponent(jobId)}`);
       if (statusLine) statusLine.textContent = job.status === 'RUNNING' ? `Local AI 실행 중 · ${job.modelId} · 시도 ${job.attempts}/${job.maxAttempts}` : `Local AI 대기 중 · ${job.modelId}`;
-      if (job.status === 'COMPLETED') return;
-      if (['FAILED','CANCELLED','EXPIRED'].includes(job.status)) return;
+      if (job.status === 'COMPLETED' || ['FAILED','CANCELLED','EXPIRED'].includes(job.status)) return job;
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
     throw new Error('Local AI 작업이 아직 대기 중입니다. 잠시 후 다시 시도해주세요.');
@@ -531,6 +591,8 @@ async function loadLocalAiBenchmarks() {
 function renderAuthPanel() { const auth = state.auth || {}; $('#auth-status').textContent = auth.authenticated ? `${auth.email} 로그인됨` : auth.googleEnabled ? 'Google 로그인이 필요합니다.' : 'Google 인증 미설정 · 로컬/이전 키 모드'; $('#google-login').hidden = !auth.googleEnabled || auth.authenticated; $('#logout-button').hidden = !auth.authenticated; $('#legacy-key-field').hidden = auth.googleEnabled && !auth.localDevelopment; }
 async function saveSettings() {
   if (!state.auth?.googleEnabled || state.auth.localDevelopment) { state.apiKey = $('#admin-key').value.trim(); localStorage.setItem('socialai-key', state.apiKey); }
+  if (!state.settingsLoaded) { $('#settings-dialog').close(); toast('API 키를 저장했습니다. 설정을 다시 열어 확인해주세요.', 'success'); await switchTab(state.tab, false); return; }
+  if (state.busy) return; state.busy = true;
   let promptSaved = false;
   try {
     if ($('#prompt-content').value !== state.promptEditorBaseline) { await persistPromptDraft(); promptSaved = true; }
@@ -550,10 +612,12 @@ async function saveSettings() {
       autoModeEnabled: $('#auto-mode-enabled').checked, gapFillerEnabled: $('#gap-filler-enabled').checked,
       automaticGithubCollection: $('#github-collection-enabled').checked, webSearchEnabled: $('#web-search-enabled').checked,
       autoPublishNoResponse: $('#no-response-publish-enabled').checked, autoMaxPostsPerDay: Number($('#auto-max-posts').value),
+      deadlineAutopilotEnabled: $('#deadline-enabled').checked, deadlineAutopilotKst: $('#deadline-time').value || '17:30',
       blockedTerms: $('#blocked-terms').value.split(',').map(value => value.trim()).filter(Boolean)
     }) });
     $('#settings-dialog').close(); toast(promptSaved ? `설정과 Prompt v${state.promptDraftVersion} 초안을 저장했습니다. 운영 적용은 별도 단계입니다.` : '설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
   } catch (error) { toast(promptSaved ? `Prompt 초안은 저장했지만 설정 저장은 실패했습니다: ${error.message}` : error.message, 'danger'); }
+  finally { state.busy = false; }
 }
 async function testAiConnection() {
   const target = $('#ai-test-result'); target.textContent = '연결 확인 중…'; target.className = 'muted';
@@ -595,7 +659,7 @@ async function savePromptDraft() { try { const result = await persistPromptDraft
 async function testPrompt() { if (!state.promptDraftVersion) return toast('먼저 Prompt 초안을 저장해주세요.', 'danger'); const inboxId = $('#prompt-test-inbox').value.trim(); if (!inboxId) return toast('테스트할 Inbox ID를 입력해주세요.', 'danger'); try { const result = await api(`/api/prompts/${$('#prompt-key').value}/${state.promptDraftVersion}/test`, { method: 'POST', body: JSON.stringify({ inboxId }) }); const target = $('#prompt-test-result'); target.className = 'notice prompt-compare'; target.replaceChildren(); const current = el('div'); current.append(el('strong', '', `현재 v${result.current.version}`), el('p', '', result.current.result)); const draft = el('div'); draft.append(el('strong', '', `새 v${result.draft.version}`), el('p', '', result.draft.result)); target.append(current, draft); target.hidden = false; toast('비교 테스트 완료 · Candidate는 생성하지 않았습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 async function activatePrompt() { if (!state.promptDraftVersion) return toast('적용할 초안 버전이 없습니다.', 'danger'); if (!confirm(`Prompt v${state.promptDraftVersion}을 다음 AI 요청부터 운영에 적용할까요?`)) return; try { await api(`/api/prompts/${$('#prompt-key').value}/${state.promptDraftVersion}/activate`, { method: 'POST', body: '{}' }); const prompts = await api('/api/prompts'); state.prompts = prompts.items; state.promptDraftVersion = null; loadPromptEditor(); toast('운영 Prompt를 변경했습니다. 재배포는 필요하지 않습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 async function logoutApp() { try { await fetch('/api/auth/logout', { method: 'POST' }); location.reload(); } catch (error) { toast(error.message, 'danger'); } }
-async function enablePush() { try { if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('이 브라우저는 Web Push를 지원하지 않습니다.'); const config = state.config || await fetch('/api/config').then(response => response.json()); if (!config.pushPublicKey) throw new Error('서버 Push 공개키가 설정되지 않았습니다.'); const registration = await navigator.serviceWorker.ready; if (await Notification.requestPermission() !== 'granted') throw new Error('알림 권한이 허용되지 않았습니다.'); const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(config.pushPublicKey) }); await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify(subscription.toJSON()) }); toast('Push 알림을 켰습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
+async function enablePush() { try { if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('이 브라우저는 Web Push를 지원하지 않습니다.'); const config = state.config || await loadConfig(); if (!config.pushPublicKey) throw new Error('서버 Push 공개키가 설정되지 않았습니다.'); const registration = await navigator.serviceWorker.ready; if (await Notification.requestPermission() !== 'granted') throw new Error('알림 권한이 허용되지 않았습니다.'); const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(config.pushPublicKey) }); await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify(subscription.toJSON()) }); toast('Push 알림을 켰습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }
 function urlBase64ToUint8Array(value) { const padding = '='.repeat((4 - value.length % 4) % 4); const raw = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...raw].map(character => character.charCodeAt(0))); }
 
 async function loadGrowth() {
@@ -995,13 +1059,16 @@ $('#local-ai-run-test').addEventListener('click', startLocalAiTest);
 $('#local-ai-cancel-test').addEventListener('click', cancelLocalAiTest);
 $('#local-ai-run-benchmark').addEventListener('click', startLocalAiBenchmark);
 document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
-$('#selection-clear').addEventListener('click', () => { state.selected.clear(); $('#bulk-result').hidden = true; renderCandidates(); }); $('#merge-button').addEventListener('click', openMerge); $('#regenerate-merge').addEventListener('click', regenerateMerge); $('#save-merge').addEventListener('click', saveMerge); $('#ai-test-connection').addEventListener('click', testAiConnection);
-document.querySelectorAll('[data-bulk]').forEach(item => item.addEventListener('click', () => bulkAction(item.dataset.bulk))); $('#notification-button').addEventListener('click', openNotifications); $('#settings-button').addEventListener('click', openSettings); $('#save-settings').addEventListener('click', saveSettings); $('#enable-push').addEventListener('click', enablePush); $('#emergency-stop-button').addEventListener('click', toggleEmergencyStop); $('#prompt-key').addEventListener('change', loadPromptEditor); $('#save-prompt-draft').addEventListener('click', savePromptDraft); $('#test-prompt').addEventListener('click', testPrompt); $('#activate-prompt').addEventListener('click', activatePrompt); $('#logout-button').addEventListener('click', logoutApp);
-window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0] || 'home', false));
+$('#emergency-stop-button').addEventListener('click', toggleEmergencyStop);
+document.querySelectorAll('[data-write-page]').forEach(item => item.addEventListener('click', () => setWritePage(item.dataset.writePage)));
+document.querySelectorAll('[data-goto]').forEach(item => item.addEventListener('click', () => { state.writePage = 'candidates'; switchTab(item.dataset.goto); }));
+$('#growth-button').addEventListener('click', () => switchTab('growth'));
+$('#edit-content').addEventListener('input', updateEditMeta); $('#edit-save').addEventListener('click', saveEditDialog); $('#schedule-save').addEventListener('click', saveScheduleDialog);
+window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0], false));
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
 navigator.serviceWorker?.addEventListener('message', event => { if (event.data?.type === 'refresh') switchTab(state.tab, false); });
-const shared = new URLSearchParams(location.search); if (shared.has('text') || shared.has('url')) { $('#input-title').value = shared.get('title') || ''; $('#input-content').value = [shared.get('text'), shared.get('url')].filter(Boolean).join('\n'); state.tab = 'content'; }
+const shared = new URLSearchParams(location.search); if (shared.has('text') || shared.has('url')) { $('#input-title').value = shared.get('title') || ''; $('#input-content').value = [shared.get('text'), shared.get('url')].filter(Boolean).join('\n'); state.tab = 'write'; state.writePage = 'new'; }
 async function initialize() { try { state.auth = await fetch('/api/auth/config').then(response => response.json()); renderAuthPanel(); const authError = shared.get('authError'); if (authError) toast(authError, 'danger'); } catch {} await switchTab(state.tab, false); }
 initialize();
 

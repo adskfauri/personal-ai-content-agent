@@ -12,6 +12,7 @@ import {
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 import { routeGrowthStudio } from "./growth-studio";
+import { DEFAULT_DEADLINE_KST, deadlinePhase, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
   generateWithLocalAiAgent, LocalAiJobFailedError, LocalAiPendingError, LocalAiUnavailableError } from "./local-ai";
 
@@ -114,6 +115,7 @@ export default {
     if (!await isEmergencyStopped(env)) await publishDue(env, context);
     try { await notifyUpcoming(env); } catch { console.warn("Upcoming notification delivery failed"); }
     const scheduled = new Date(controller.scheduledTime);
+    try { await runDeadlineAutopilot(env, context, scheduled); } catch (error) { console.error("Deadline autopilot failed", safeError(error)); }
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
     if (scheduled.getUTCHours() === 8 && scheduled.getUTCMinutes() === 25) await collectPostMetrics(env);
   },
@@ -880,7 +882,8 @@ async function dashboard(env: Env): Promise<Response> {
       lastAiUtc: lastAi?.created_at_utc ?? null, lastPublishedUtc: lastPublished?.completed_at_utc ?? null,
       publishMode: publishMode(env), unreadNotifications: Number(unread?.count ?? 0), autoModeEnabled: autoMode,
       emergencyStopped: stopped, gapFillerEnabled: await booleanSetting(env, "gap_filler_enabled", true),
-      githubCollectionEnabled: await booleanSetting(env, "automatic_github_collection", true) },
+      githubCollectionEnabled: await booleanSetting(env, "automatic_github_collection", true),
+      deadlineAutopilot: await deadlineAutopilotStatus(env) },
     today: { published: Number(todayCounts?.published ?? 0), scheduled: Number(todayCounts?.scheduled ?? 0),
       issueCount: Number(todayCounts?.issues ?? 0) + Number(sourceIssues?.count ?? 0), weekly },
     aiUsage: { ...aiUsage, dailyLimit: limits.daily, batchLimit: limits.batch },
@@ -1228,12 +1231,16 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
   for (const [requestKey, settingKey] of [
     ["autoModeEnabled", "auto_mode_enabled"], ["gapFillerEnabled", "gap_filler_enabled"],
     ["automaticGithubCollection", "automatic_github_collection"], ["webSearchEnabled", "web_search_enabled"],
-    ["autoPublishNoResponse", "auto_publish_no_response"],
+    ["autoPublishNoResponse", "auto_publish_no_response"], ["deadlineAutopilotEnabled", "deadline_autopilot_enabled"],
   ] as const) if (typeof body[requestKey] === "boolean") allowed[settingKey] = String(body[requestKey]);
   if (body.autoMaxPostsPerDay !== undefined) {
     const value = Number(body.autoMaxPostsPerDay);
     if (!Number.isInteger(value) || value < 1 || value > MAX_DAILY_POSTS) return json({ error: "invalid_auto_max_posts_per_day" }, 400);
     allowed.auto_max_posts_per_day = String(value);
+  }
+  if (body.deadlineAutopilotKst !== undefined) {
+    if (typeof body.deadlineAutopilotKst !== "string" || !isValidKstTime(body.deadlineAutopilotKst)) return json({ error: "invalid_deadline_autopilot_kst" }, 400);
+    allowed.deadline_autopilot_kst = body.deadlineAutopilotKst;
   }
   if (body.blockedTerms !== undefined) {
     if (!Array.isArray(body.blockedTerms) || body.blockedTerms.length > 100
@@ -1697,7 +1704,9 @@ async function runAutopilot(env: Env, context: ExecutionContext): Promise<void> 
   if (!(await booleanSetting(env, "auto_mode_enabled", true)) || await isEmergencyStopped(env)) return;
   if (await booleanSetting(env, "automatic_github_collection", true)) await collectGitHub(env);
   if (await booleanSetting(env, "gap_filler_enabled", true)) await fillContentGap(env, context);
-  if (await booleanSetting(env, "automatic_curation_enabled", true)
+  // The daily deadline autopilot replaces "schedule whenever" curation while it is enabled.
+  if (!(await booleanSetting(env, "deadline_autopilot_enabled", true))
+    && await booleanSetting(env, "automatic_curation_enabled", true)
     && await booleanSetting(env, "auto_publish_no_response", true)
     && await booleanSetting(env, "auto_schedule", true)) await scheduleAutopilotCandidates(env);
 }
@@ -1845,6 +1854,81 @@ async function scheduleAutopilotCandidates(env: Env): Promise<void> {
     topics.results.unshift({ topic: picked.topic });
     remaining--;
   }
+}
+
+async function deadlineAutopilotStatus(env: Env): Promise<{ enabled: boolean; deadlineKst: string; todayResult: string | null }> {
+  const deadlineKst = await settingValue(env, "deadline_autopilot_kst", DEFAULT_DEADLINE_KST);
+  const marker = await settingValue(env, "deadline_autopilot_last_run", "");
+  const [date, result] = marker.split("|");
+  return { enabled: await booleanSetting(env, "deadline_autopilot_enabled", true),
+    deadlineKst: isValidKstTime(deadlineKst) ? deadlineKst : DEFAULT_DEADLINE_KST,
+    todayResult: date === kstDateOf(new Date()) ? result || null : null };
+}
+
+async function todayPostCount(env: Env, now: Date): Promise<number> {
+  const day = kstDayBounds(now);
+  const row = await env.DB.prepare(`SELECT COUNT(*) count FROM candidates WHERE deleted_at_utc IS NULL AND
+    ((status='Published' AND published_at_utc>=? AND published_at_utc<?) OR (status='Approved' AND scheduled_at_utc>=? AND scheduled_at_utc<?))`)
+    .bind(day.startUtc, day.endUtc, day.startUtc, day.endUtc).first<{ count: number }>();
+  return Number(row?.count ?? 0);
+}
+
+async function findDeadlineCandidate(env: Env): Promise<UiCandidate | null> {
+  const rows = await env.DB.prepare(`SELECT * FROM candidates WHERE status='Pending' AND deleted_at_utc IS NULL
+    AND risk IN ('Safe','Review') AND needs_review=0 AND duplicate_check_passed=1
+    AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')
+    ORDER BY autopilot_generated ASC, content_score DESC, created_at_utc DESC LIMIT 50`).all<CandidateRow>();
+  const candidates = rows.results.map(toCandidate).filter((candidate) => validateThreadsText(candidate.content).valid);
+  return pickDeadlineCandidate(candidates.map((candidate) => ({ ...candidate, autopilotGenerated: Boolean(candidate.autopilotGenerated),
+    contentScore: candidate.contentScore ?? 0, createdAtUtc: candidate.createdAtUtc })));
+}
+
+async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Date): Promise<void> {
+  if (!(await booleanSetting(env, "deadline_autopilot_enabled", true)) || !(await booleanSetting(env, "auto_mode_enabled", true))) return;
+  if (await isEmergencyStopped(env)) return;
+  const deadlineKst = await settingValue(env, "deadline_autopilot_kst", DEFAULT_DEADLINE_KST);
+  const phase = deadlinePhase(now, deadlineKst);
+  if (phase === "before") return;
+  const today = kstDateOf(now);
+  const marker = await settingValue(env, "deadline_autopilot_last_run", "");
+  if (marker.startsWith(`${today}|`)) return;
+  const posted = await todayPostCount(env, now);
+  if (phase === "reminder") {
+    if (posted === 0) await notify(env, `deadline-reminder-${today}`, `${deadlineKst}까지 오늘 글이 없어요`,
+      `${deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 저녁 시간대에 자동 예약합니다.`, "/#today", null, "DEADLINE_REMINDER", "info");
+    return;
+  }
+  const finish = async (result: string) => env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES('deadline_autopilot_last_run',?,?)
+    ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`).bind(`${today}|${result}`, now.toISOString()).run();
+  if (posted > 0) { await finish("already_posted"); return; }
+  let candidate = await findDeadlineCandidate(env);
+  if (!candidate && await booleanSetting(env, "gap_filler_enabled", true)) {
+    try { await fillContentGap(env, context); } catch (error) { console.warn("Deadline gap fill failed", safeError(error)); }
+    candidate = await findDeadlineCandidate(env);
+  }
+  if (!candidate) {
+    await finish("no_candidate");
+    await notify(env, `deadline-empty-${today}`, "오늘 자동 예약할 글이 없어요",
+      "검사를 통과한 후보가 없어 오늘은 자동 게시를 건너뜁니다. 원재료를 등록해두면 내일부터 사용합니다.", "/#write", null, "DEADLINE_EMPTY", "warning");
+    return;
+  }
+  const reservations = await env.DB.prepare("SELECT slot_utc FROM schedule_reservations WHERE slot_utc>? ORDER BY slot_utc LIMIT 200")
+    .bind(now.toISOString()).all<{ slot_utc: string }>();
+  const slot = pickDeadlineSlot(now, await defaultSlots(env), new Set(reservations.results.map((item) => item.slot_utc)));
+  if (!slot) { await finish("no_slot"); return; }
+  const response = await approveCandidate(candidate.id, new Request("https://local/api", { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ scheduledAtUtc: slot }) }), env);
+  if (!response.ok) {
+    await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_SKIPPED", { status: response.status });
+    await finish(`approve_failed_${response.status}`);
+    return;
+  }
+  await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_SCHEDULED", { scheduledAtUtc: slot, deadlineKst });
+  await finish("scheduled");
+  const time = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(slot));
+  await notify(env, `deadline-scheduled-${today}`, `오늘 글 자동 예약 · ${time}`,
+    `${candidate.title} · 원치 않으면 게시 전에 건너뛰기를 눌러주세요.`, "/#schedule", candidate.id, "DEADLINE_SCHEDULED", "info",
+    [{ action: "skip", title: "건너뛰기" }]);
 }
 
 async function notifyUpcoming(env: Env): Promise<void> {

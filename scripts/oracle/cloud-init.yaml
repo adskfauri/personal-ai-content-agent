@@ -1,0 +1,20 @@
+#cloud-config
+# Oracle A1 (Ubuntu 24.04 aarch64) AI server for SocialAI.
+# Installs Ollama bound to 127.0.0.1 only and pulls a Korean-capable model.
+# The Local AI Agent itself is installed later with setup-agent.sh (needs the Agent key).
+package_update: true
+packages: [curl, ca-certificates, unzip]
+write_files:
+  - path: /etc/systemd/system/ollama.service.d/override.conf
+    content: |
+      [Service]
+      Environment=OLLAMA_HOST=127.0.0.1:11434
+      Environment=OLLAMA_KEEP_ALIVE=30m
+      Environment=OLLAMA_NUM_PARALLEL=1
+runcmd:
+  - curl -fsSL https://ollama.com/install.sh | sh
+  - systemctl daemon-reload
+  - systemctl enable --now ollama
+  - sleep 10
+  - sudo -u ollama ollama pull qwen2.5:14b || true
+  - fallocate -l 8G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab
