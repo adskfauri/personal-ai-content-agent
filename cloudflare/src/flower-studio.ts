@@ -42,18 +42,18 @@ async function flowerSettings(env: FlowerEnv) {
 }
 
 // D1 returns BLOB columns as ArrayBuffer or number[] depending on the runtime version.
-function toBytes(value: unknown): Uint8Array {
+function toBytes(value: unknown): Uint8Array<ArrayBuffer> {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
   return Uint8Array.from(Array.isArray(value) ? value as number[] : []);
 }
-function bytesFromBase64(value: string): Uint8Array {
+function bytesFromBase64(value: string): Uint8Array<ArrayBuffer> {
   const binary = atob(value.replace(/^data:[^,]+,/, ""));
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
   return bytes;
 }
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -253,7 +253,7 @@ export async function routeFlowerStudio(request: Request, env: FlowerEnv, url: U
     const body = await request.json().catch(() => null) as { dataBase64?: string; mime?: string; width?: number; height?: number; note?: string } | null;
     if (!body?.dataBase64) return json({ error: "image_required" }, 400);
     if (body.mime !== "image/jpeg") return json({ error: "jpeg_required" }, 400);
-    let bytes: Uint8Array;
+    let bytes: Uint8Array<ArrayBuffer>;
     try { bytes = bytesFromBase64(body.dataBase64); } catch { return json({ error: "invalid_image" }, 400); }
     if (bytes.length > MAX_IMAGE_BYTES || bytes.length < 1000) return json({ error: "image_size_invalid", maxBytes: MAX_IMAGE_BYTES }, 400);
     if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return json({ error: "jpeg_required" }, 400);
