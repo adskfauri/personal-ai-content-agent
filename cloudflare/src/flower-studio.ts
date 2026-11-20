@@ -81,15 +81,27 @@ export async function serveMedia(env: FlowerEnv, token: string): Promise<Respons
 export async function analyzeImage(env: FlowerEnv, bytes: Uint8Array, note: string): Promise<Record<string, unknown>> {
   const model = await setting(env, "vision_model", DEFAULT_VISION_MODEL);
   const prompt = `이 사진 속 꽃을 분석해 JSON만 출력해. {"flower":"한국어 꽃 이름(모르면 추정이라고 표시)","flowerEn":"English name","color":"주요 색감","mood":"분위기 두세 단어","season":"봄|여름|가을|겨울|사계절","confidence":0~1}${note ? `\n촬영자 메모(참고): ${note.slice(0, 200)}` : ""}`;
-  const input = { messages: [{ role: "user", content: prompt }], image: [...bytes], max_tokens: 200 };
-  let raw: unknown;
-  try { raw = await env.AI.run(model, input); }
-  catch (error) {
-    // Llama 3.2 Vision requires a one-time license acceptance per account.
-    if (!String(error).toLowerCase().includes("agree")) throw error;
-    await env.AI.run(model, { prompt: "agree" });
-    raw = await env.AI.run(model, input);
+  let base64 = ""; for (let index = 0; index < bytes.length; index += 0x8000) base64 += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  const dataUrl = `data:image/jpeg;base64,${btoa(base64)}`;
+  // Workers AI vision input shapes differ by model version; try the documented forms in order.
+  const inputs: Array<Record<string, unknown>> = [
+    { messages: [{ role: "user", content: [{ type: "text", text: prompt }, { type: "image_url", image_url: { url: dataUrl } }] }], max_tokens: 220 },
+    { prompt, image: [...bytes], max_tokens: 220 },
+    { messages: [{ role: "system", content: "You describe flower photos as JSON." }, { role: "user", content: prompt }], image: [...bytes], max_tokens: 220 },
+  ];
+  let raw: unknown; let lastError: unknown;
+  for (const input of inputs) {
+    try { raw = await env.AI.run(model, input); lastError = undefined; break; }
+    catch (error) {
+      lastError = error;
+      // Llama 3.2 Vision needs a one-time license acceptance; the "agree" call itself answers with error 5016.
+      if (String(error).toLowerCase().includes("agree")) {
+        try { await env.AI.run(model, { prompt: "agree" }); } catch { /* 5016 = accepted */ }
+        try { raw = await env.AI.run(model, input); lastError = undefined; break; } catch (retryError) { lastError = retryError; }
+      }
+    }
   }
+  if (lastError) throw lastError;
   const response = (raw as { response?: unknown })?.response;
   const text = typeof response === "string" ? response : JSON.stringify(response ?? {});
   const match = text.match(/\{[\s\S]*\}/);
