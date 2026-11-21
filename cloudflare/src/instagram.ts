@@ -71,7 +71,7 @@ export class InstagramPublisher {
   constructor(private readonly options: InstagramOptions) {
     if (!options.token) throw new PlatformError("instagram_token_not_configured", false, "instagram_token_not_configured");
     if (!/^\d{5,30}$/.test(options.igUserId)) throw new PlatformError("instagram_user_id_not_configured", false, "instagram_user_id_not_configured");
-    this.fetcher = options.fetcher ?? fetch;
+    this.fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
