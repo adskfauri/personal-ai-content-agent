@@ -1740,6 +1740,7 @@ async function fillContentGap(env: Env, context: ExecutionContext): Promise<void
     if (!input) { await createGithubInput(env); input = await nextUnusedInput(env); }
     if (!input) { await createSearchInput(env); input = await nextUnusedInput(env); }
     if (!input) { await createEvergreenInput(env); input = await nextUnusedInput(env); }
+    if (!input) { await createPillarInput(env); input = await nextUnusedInput(env); }
     if (!input) return;
     if (input.risk === "Sensitive" || input.risk === "Blocked") {
       const now = new Date().toISOString();
@@ -1827,7 +1828,7 @@ async function createEvergreenInput(env: Env): Promise<void> {
       AND m.fetched_at_utc=(SELECT MAX(m2.fetched_at_utc) FROM post_metrics m2 WHERE m2.candidate_id=c.id)
       AND NOT EXISTS(SELECT 1 FROM content_inputs i WHERE i.source_id='performance:'||c.id)
     ORDER BY COALESCE(m.likes,0)+COALESCE(m.replies,0)+COALESCE(m.reposts,0)+COALESCE(m.quotes,0) DESC LIMIT 1`)
-    .bind(new Date(Date.now() - 14 * 86400000).toISOString(), new Date(Date.now() - 180 * 86400000).toISOString())
+    .bind(new Date(Date.now() - 7 * 86400000).toISOString(), new Date(Date.now() - 180 * 86400000).toISOString())
     .first<{ id: string; title: string; raw_content: string | null; content: string; published_at_utc: string | null; source_type: string }>();
   if (!row) return;
   const sourceId = `performance:${row.id}`;
@@ -1840,6 +1841,37 @@ async function createEvergreenInput(env: Env): Promise<void> {
     VALUES(?,?,?,?,?,?,?,'New',?,?,?,?,?,?,?,'["Evergreen"]',?,1)`).bind(id, `재가공 · ${row.title}`, raw.sanitizedContent, "Performance", "Evergreen",
       "성과가 좋았던 과거 글의 문장이나 구조를 그대로 복제하지 않고 다른 관점으로 재작성한다.", "Threads", hash, raw.privacyScore, raw.risk,
       JSON.stringify(raw.reasons), now, now, sourceId, JSON.stringify({ parentCandidateId: row.id, originalPublishedAtUtc: row.published_at_utc })).run();
+}
+
+const PILLAR_ANGLES = [
+  "실무에서 자주 보는 실수 하나와 피하는 방법",
+  "최근에 생각이 바뀐 지점 하나와 그 이유",
+  "주니어 때 알았으면 좋았을 습관 하나",
+  "도구나 방식 하나의 장단점을 솔직하게 비교",
+  "다른 개발자들은 어떻게 하는지 묻는 질문형 글",
+  "반복 작업을 줄이는 작은 팁 하나",
+];
+
+// Last-resort material: an opinion/tip brief for the most under-served content pillar.
+async function createPillarInput(env: Env): Promise<void> {
+  const today = kstDateOf(new Date());
+  const used = await env.DB.prepare("SELECT COUNT(*) count FROM content_inputs WHERE source_id LIKE ?").bind(`pillar:${today}:%`).first<{ count: number }>();
+  const index = used?.count ?? 0;
+  if (index >= 6) return;
+  const pillars = parsePillars(await settingValue(env, "content_pillars", ""));
+  const { suggestion } = pillarBalance(await recentPlanningPosts(env, 14), pillars);
+  const dayNumber = Math.floor(Date.parse(`${today}T00:00:00Z`) / 86400000);
+  const pillar = pillars.find((item) => item.name === suggestion && index === 0) ?? pillars[(dayNumber + index) % pillars.length]!;
+  const angle = PILLAR_ANGLES[(dayNumber + index) % PILLAR_ANGLES.length]!;
+  const keywords = pillar.keywords.slice(0, 8).join(", ");
+  const raw = `콘텐츠 축: ${pillar.name}\n관련 키워드: ${keywords}\n오늘의 각도: ${angle}\n8년차 개발자가 Threads에 쓰는 짧은 글. 키워드 중 하나를 골라 실무 관점의 의견이나 팁으로 풀어낸다.`;
+  const sourceId = `pillar:${today}:${index}`;
+  const hash = await sha256(`${sourceId}\n${raw}`); const id = crypto.randomUUID(); const now = new Date().toISOString();
+  await env.DB.prepare(`INSERT INTO content_inputs(id,title,raw_content,source_type,content_type,instructions,processing_mode,processing_status,
+    content_hash,privacy_score,risk,privacy_reasons,created_at_utc,updated_at_utc,source_id,tags_json,metadata_json,evergreen)
+    VALUES(?,?,?,?,?,?,?,'New',?,0,'Safe','[]',?,?,?,'["Pillar"]',?,1)`).bind(id, `주제 축 · ${pillar.name}`, raw, "Evergreen", "Evergreen",
+      "구체적인 사건, 날짜, 수치, 회사명, 동료 이야기를 지어내지 않는다. 일반적인 실무 관점의 의견·팁·질문으로만 쓴다.", "Threads", hash,
+      now, now, sourceId, JSON.stringify({ pillar: pillar.name, angle })).run();
 }
 
 async function scheduleAutopilotCandidates(env: Env): Promise<void> {
