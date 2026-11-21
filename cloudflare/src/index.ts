@@ -1730,7 +1730,7 @@ async function runAutopilot(env: Env, context: ExecutionContext): Promise<void> 
 
 async function fillContentGap(env: Env, context: ExecutionContext): Promise<void> {
   const usage = await aiUsageToday(env); const limits = await aiLimits(env);
-  if (usage.total >= limits.daily) return;
+  if (usage.total >= limits.daily - await deadlineAiReserve(env)) return;
   for (let attempt = 0; attempt < 4; attempt++) {
     let input = await nextUnusedInput(env);
     if (!input) { await createGithubInput(env); input = await nextUnusedInput(env); }
@@ -1944,7 +1944,11 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
   if (phase === "before") return;
   const today = kstDateOf(now);
   const marker = await settingValue(env, "deadline_autopilot_last_run", "");
-  if (marker.startsWith(`${today}|`)) return;
+  const retrying = marker === `${today}|retry`;
+  if (marker.startsWith(`${today}|`) && !retrying) return;
+  // After a failed attempt, try again every 30 minutes until 21:00 KST.
+  if (retrying && now.getUTCMinutes() % 30 !== 0) return;
+  const finalAttempt = new Date(now.getTime() + 9 * 3600000).getUTCHours() >= 21;
   const posted = await todayPostCount(env, now);
   if (phase === "reminder") {
     if (posted === 0) await notify(env, `deadline-reminder-${today}`, `${deadlineKst}까지 오늘 글이 없어요`,
@@ -1956,9 +1960,12 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
   if (posted > 0) { await finish("already_posted"); return; }
   let candidate = await findDeadlineCandidate(env);
   if (!candidate && await booleanSetting(env, "gap_filler_enabled", true)) {
-    try { await fillContentGap(env, context); } catch (error) { console.warn("Deadline gap fill failed", safeError(error)); }
+    // Find material (inbox -> GitHub -> search -> evergreen) and write a post, using the reserved AI budget.
+    const deadlineEnv = { ...env, DEADLINE_AI_BYPASS: "1" } as Env;
+    try { await fillContentGap(deadlineEnv, context); } catch (error) { console.warn("Deadline gap fill failed", safeError(error)); }
     candidate = await findDeadlineCandidate(env);
   }
+  if (!candidate && !finalAttempt) { await finish("retry"); return; }
   if (!candidate) {
     await finish("no_candidate");
     await notify(env, `deadline-empty-${today}`, "오늘 자동 예약할 글이 없어요",
@@ -2231,7 +2238,18 @@ async function updateSourceStatus(env: Env, sourceType: string, executionMode: s
 
 async function assertAiQuota(env: Env): Promise<void> {
   const usage = await aiUsageToday(env); const limits = await aiLimits(env);
-  if (usage.total >= limits.daily) throw new QuotaError("오늘의 AI 안전 한도에 도달했습니다. 원문은 보존되었습니다.");
+  if (usage.total >= limits.daily - await deadlineAiReserve(env)) throw new QuotaError("오늘의 AI 안전 한도에 도달했습니다. 원문은 보존되었습니다.");
+}
+
+// AI calls kept back for the daily deadline autopilot, so tests, Growth Studio or photo analysis
+// can never use up the budget the 17:30 post needs. The deadline run itself passes a bypass flag.
+async function deadlineAiReserve(env: Env): Promise<number> {
+  if ((env as Env & { DEADLINE_AI_BYPASS?: string }).DEADLINE_AI_BYPASS === "1") return 0;
+  if (!(await booleanSetting(env, "deadline_autopilot_enabled", true))) return 0;
+  const marker = await settingValue(env, "deadline_autopilot_last_run", "");
+  if (marker.startsWith(`${kstDateOf(new Date())}|`) && !marker.endsWith("|retry")) return 0;
+  const reserve = Number(await settingValue(env, "deadline_ai_reserve", "3"));
+  return Number.isFinite(reserve) ? Math.max(0, Math.min(10, reserve)) : 3;
 }
 
 async function aiLimits(env: Env): Promise<{ daily: number; batch: number }> {

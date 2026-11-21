@@ -157,7 +157,7 @@ function renderDeadline(info, today) {
   const target = $('#deadline-status'); if (!info) { target.textContent = '서버 업데이트 후 표시됩니다.'; return; }
   $('#deadline-title').textContent = info.enabled ? `${info.deadlineKst} 자동 예약` : '자동 예약 꺼짐';
   if (!info.enabled) { target.textContent = '설정에서 켜면 마감 시각까지 글이 없을 때 후보 하나를 자동 예약합니다.'; return; }
-  const results = { scheduled: '오늘 글을 자동으로 예약했어요.', already_posted: '오늘은 이미 글이 있어 건너뛰었어요.', no_candidate: '조건에 맞는 후보가 없어 오늘은 건너뛰었어요.', no_slot: '남은 시간대가 없어 건너뛰었어요.' };
+  const results = { scheduled: '오늘 글을 자동으로 예약했어요.', already_posted: '오늘은 이미 글이 있어 건너뛰었어요.', no_candidate: '조건에 맞는 후보가 없어 오늘은 건너뛰었어요.', no_slot: '남은 시간대가 없어 건너뛰었어요.', retry: '아직 쓸 글을 못 만들었어요. 21시까지 30분마다 다시 시도해요.' };
   const hasPost = Number(today?.published || 0) + Number(today?.scheduled || 0) > 0;
   target.textContent = info.todayResult ? (results[info.todayResult] || `오늘 처리 결과: ${info.todayResult}`)
     : hasPost ? '오늘 예약·게시된 글이 있어요. 자동 예약은 동작하지 않습니다.' : `${info.deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 저녁에 자동 예약합니다.`;
