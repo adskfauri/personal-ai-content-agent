@@ -1,7 +1,7 @@
 // "오늘의 꽃" photo pipeline: photo upload -> vision metadata -> per-platform caption -> platform queue -> publisher.
 // Photos are resized in the browser (max 1440px JPEG) and stored in D1 so Instagram can fetch them
 // from a public, unguessable URL (/media/<token>.jpg). Move to R2 once it is enabled.
-import { InstagramPublisher, PlatformError } from "./instagram";
+import { InstagramPublisher, PlatformError, discoverInstagramAccount } from "./instagram";
 import { composeInstagramCaption, idempotencyKey, isQuestionDay, nextPlatformSlot, parseFlowerCaption, retryDecision } from "./platform-queue";
 
 export interface FlowerEnv {
@@ -251,6 +251,13 @@ export async function routeFlowerStudio(request: Request, env: FlowerEnv, url: U
       await putSetting(env, "instagram_daily_max", String(value));
     }
     return json(await flowerSettings(env));
+  }
+  if (path === "/instagram/discover" && request.method === "POST") {
+    if (!env.INSTAGRAM_ACCESS_TOKEN) return json({ error: "instagram_token_not_configured" }, 400);
+    const account = await discoverInstagramAccount(env.INSTAGRAM_ACCESS_TOKEN, deps.fetcher);
+    if (!account) return json({ error: "instagram_account_not_found" }, 404);
+    await putSetting(env, "instagram_user_id", account.id);
+    return json({ account });
   }
   if (path === "/instagram/check" && request.method === "GET") {
     try {

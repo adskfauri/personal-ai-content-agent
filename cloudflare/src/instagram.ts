@@ -6,6 +6,23 @@
 //  - Carousel: 2..10 items, counts as one post. Caption max 2,200 chars, max 30 hashtags.
 
 export const INSTAGRAM_GRAPH = "https://graph.facebook.com/v23.0";
+export const INSTAGRAM_LOGIN_GRAPH = "https://graph.instagram.com/v23.0";
+// Tokens from "Instagram API with Instagram Login" start with IG and must use graph.instagram.com.
+export function graphHostFor(token: string): string { return token.startsWith("IG") ? INSTAGRAM_LOGIN_GRAPH : INSTAGRAM_GRAPH; }
+
+// Finds the Instagram professional account id the token can publish to.
+export async function discoverInstagramAccount(token: string, fetcher: typeof fetch = fetch): Promise<{ id: string; username: string } | null> {
+  const get = async (url: string) => { const response = await fetcher(url, { headers: { authorization: `Bearer ${token}` } }); return response.ok ? await response.json() as Record<string, unknown> : null; };
+  const host = graphHostFor(token);
+  const me = await get(`${host}/me?fields=${host === INSTAGRAM_LOGIN_GRAPH ? "user_id,username" : "id,name"}`);
+  if (host === INSTAGRAM_LOGIN_GRAPH && me && typeof me.user_id === "string") return { id: me.user_id, username: String(me.username ?? "") };
+  const pages = await get(`${host}/me/accounts?fields=instagram_business_account{id,username}`) as { data?: Array<{ instagram_business_account?: { id: string; username?: string } }> } | null;
+  const linked = pages?.data?.find((page) => page.instagram_business_account)?.instagram_business_account;
+  if (linked) return { id: linked.id, username: linked.username ?? "" };
+  const direct = await get(`${host}/me/instagram_accounts?fields=id,username`) as { data?: Array<{ id: string; username?: string }> } | null;
+  const first = direct?.data?.[0];
+  return first ? { id: first.id, username: first.username ?? "" } : null;
+}
 export const INSTAGRAM_CAPTION_LIMIT = 2200;
 export const INSTAGRAM_HASHTAG_LIMIT = 30;
 export const INSTAGRAM_CAROUSEL_MAX = 10;
@@ -88,7 +105,7 @@ export class InstagramPublisher {
   }
 
   private async call<T>(method: "GET" | "POST", path: string, params: Record<string, string>): Promise<T> {
-    const url = new URL(`${INSTAGRAM_GRAPH}${path}`);
+    const url = new URL(`${graphHostFor(this.options.token)}${path}`);
     const body = new URLSearchParams(params);
     let response: Response;
     try {
