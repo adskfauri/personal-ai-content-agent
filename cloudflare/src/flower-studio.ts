@@ -2,7 +2,7 @@
 // Photos are resized in the browser (max 1440px JPEG) and stored in D1 so Instagram can fetch them
 // from a public, unguessable URL (/media/<token>.jpg). Move to R2 once it is enabled.
 import { InstagramPublisher, PlatformError, discoverInstagramAccount } from "./instagram";
-import { composeInstagramCaption, idempotencyKey, isQuestionDay, nextPlatformSlot, parseFlowerCaption, retryDecision } from "./platform-queue";
+import { composeInstagramCaption, extractJsonObject, filterSeasonTags, idempotencyKey, isQuestionDay, kstSeason, nextPlatformSlot, parseFlowerCaption, retryDecision } from "./platform-queue";
 
 export interface FlowerEnv {
   DB: D1Database;
@@ -108,8 +108,7 @@ export async function analyzeImage(env: FlowerEnv, bytes: Uint8Array, note: stri
   if (lastError) throw lastError;
   const response = (raw as { response?: unknown })?.response;
   const text = typeof response === "string" ? response : JSON.stringify(response ?? {});
-  const match = text.match(/\{[\s\S]*\}/);
-  return match ? JSON.parse(match[0]) as Record<string, unknown> : { raw: text.slice(0, 300) };
+  return extractJsonObject(text) ?? { raw: text.slice(0, 300) };
 }
 
 async function analyzeAsset(env: FlowerEnv, id: string): Promise<void> {
@@ -128,10 +127,10 @@ async function generateInstagramCaption(env: FlowerEnv, deps: FlowerDeps, assets
   const question = isQuestionDay(scheduledAtUtc);
   const facts = assets.map((asset, index) => `${index + 1}. ${JSON.stringify({ ...asset.vision, flower: asset.flowerName, nameConfirmedByOwner: asset.vision?.userCorrected === true, note: asset.note })}`).join("\n");
   const prompt = `인스타그램 "오늘의 꽃" 시리즈 캡션을 쓴다. 사진은 아내가 직접 찍은 꽃 사진이다.
-형식: 첫 줄 "🌸 오늘의 꽃 · {꽃 이름}" / 꽃말 한 줄 / 사진 분위기를 담은 짧은 감성 문장 2~3줄${question ? " / 마지막 줄은 댓글을 유도하는 질문(예: 이 꽃 이름 아시는 분? 또는 A vs B 어느 쪽?)" : ""}.
+형식: 첫 줄 "🌸 오늘의 꽃 · {꽃 이름}" / 꽃말 한 줄 / 사진 분위기를 담은 짧은 감성 문장 2~3줄${question ? " / 마지막 줄은 댓글을 유도하는 질문 하나(꽃 이름이 확실하면 취향·추억을 묻는 질문, 예: 어떤 색이 더 좋으세요? / 꽃 이름이 불확실할 때만 '이 꽃 이름 아시는 분?')" : ""}.
 본문은 한국어로만 쓴다. 일본어·중국어 문장이나 한자를 섞지 않는다(영어는 해시태그에서만).
 과장, 거짓 정보, 판매 유도는 쓰지 않는다. 꽃 이름이 확실하지 않으면 단정하지 말고 질문형으로 쓴다.
-계절 해시태그는 사진에 맞는 계절 하나만 쓴다.
+계절 해시태그는 게시 시점 계절(${({ spring: "봄", summer: "여름", autumn: "가을", winter: "겨울" })[kstSeason(scheduledAtUtc)]}) 하나만 쓴다.
 nameConfirmedByOwner가 true인 꽃 이름은 사람이 확인한 이름이므로 반드시 그 이름을 쓴다. 메모에 꽃 이름이 있으면 AI 추정보다 메모를 우선한다.
 촬영자(아내 등) 이야기나 "직접 찍은 사진" 같은 문구는 본문에 쓰지 않는다.
 해시태그는 한글과 영문을 섞어 15~25개(꽃 이름, 색, 계절, 꽃스타그램, flowerphotography 등).
@@ -141,7 +140,7 @@ ${facts}`;
   const text = await deps.generateText("FLOWER_INSTAGRAM_CAPTION", prompt, 700);
   const parsed = parseFlowerCaption(text);
   if (!parsed) throw new Error(`caption_parse_failed: ${text.replace(/\s+/g, " ").slice(0, 160)}`);
-  return composeInstagramCaption(parsed);
+  return composeInstagramCaption({ ...parsed, hashtags: filterSeasonTags(parsed.hashtags, kstSeason(scheduledAtUtc)) });
 }
 
 async function createInstagramPost(env: FlowerEnv, deps: FlowerDeps, mediaIds: string[], base: string): Promise<Response> {

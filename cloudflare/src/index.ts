@@ -14,7 +14,7 @@ import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogi
 import { routeGrowthStudio } from "./growth-studio";
 import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
-import { DEFAULT_DEADLINE_KST, deadlinePhase, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
+import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
   generateWithLocalAiAgent, LocalAiJobFailedError, LocalAiPendingError, LocalAiUnavailableError } from "./local-ai";
 
@@ -1259,6 +1259,10 @@ async function updateSettings(request: Request, env: Env): Promise<Response> {
     if (typeof body.deadlineAutopilotKst !== "string" || !isValidKstTime(body.deadlineAutopilotKst)) return json({ error: "invalid_deadline_autopilot_kst" }, 400);
     allowed.deadline_autopilot_kst = body.deadlineAutopilotKst;
   }
+  if (body.deadlineRestDayKst !== undefined) {
+    if (typeof body.deadlineRestDayKst !== "string" || !isValidKstTime(body.deadlineRestDayKst)) return json({ error: "invalid_deadline_rest_day_kst" }, 400);
+    allowed.deadline_rest_day_kst = body.deadlineRestDayKst;
+  }
   if (body.blockedTerms !== undefined) {
     if (!Array.isArray(body.blockedTerms) || body.blockedTerms.length > 100
       || body.blockedTerms.some((term) => typeof term !== "string" || term.trim().length > 100)) return json({ error: "invalid_blocked_terms" }, 400);
@@ -1873,13 +1877,19 @@ async function scheduleAutopilotCandidates(env: Env): Promise<void> {
   }
 }
 
-async function deadlineAutopilotStatus(env: Env): Promise<{ enabled: boolean; deadlineKst: string; todayResult: string | null }> {
-  const deadlineKst = await settingValue(env, "deadline_autopilot_kst", DEFAULT_DEADLINE_KST);
+async function deadlineAutopilotStatus(env: Env): Promise<{ enabled: boolean; deadlineKst: string; restDay: boolean; todayResult: string | null }> {
+  const now = new Date();
+  const deadlineKst = await deadlineKstFor(env, now);
   const marker = await settingValue(env, "deadline_autopilot_last_run", "");
   const [date, result] = marker.split("|");
   return { enabled: await booleanSetting(env, "deadline_autopilot_enabled", true),
-    deadlineKst: isValidKstTime(deadlineKst) ? deadlineKst : DEFAULT_DEADLINE_KST,
-    todayResult: date === kstDateOf(new Date()) ? result || null : null };
+    deadlineKst, restDay: isKstRestDay(now),
+    todayResult: date === kstDateOf(now) ? result || null : null };
+}
+
+async function deadlineKstFor(env: Env, now: Date): Promise<string> {
+  return effectiveDeadlineKst(now, await settingValue(env, "deadline_autopilot_kst", DEFAULT_DEADLINE_KST),
+    await settingValue(env, "deadline_rest_day_kst", DEFAULT_REST_DAY_DEADLINE_KST));
 }
 
 async function todayPostCount(env: Env, now: Date): Promise<number> {
@@ -1939,7 +1949,7 @@ async function updatePillars(request: Request, env: Env): Promise<Response> {
 async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Date): Promise<void> {
   if (!(await booleanSetting(env, "deadline_autopilot_enabled", true)) || !(await booleanSetting(env, "auto_mode_enabled", true))) return;
   if (await isEmergencyStopped(env)) return;
-  const deadlineKst = await settingValue(env, "deadline_autopilot_kst", DEFAULT_DEADLINE_KST);
+  const deadlineKst = await deadlineKstFor(env, now);
   const phase = deadlinePhase(now, deadlineKst);
   if (phase === "before") return;
   const today = kstDateOf(now);
@@ -1952,7 +1962,7 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
   const posted = await todayPostCount(env, now);
   if (phase === "reminder") {
     if (posted === 0) await notify(env, `deadline-reminder-${today}`, `${deadlineKst}까지 오늘 글이 없어요`,
-      `${deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 저녁 시간대에 자동 예약합니다.`, "/#today", null, "DEADLINE_REMINDER", "info");
+      `${deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 가장 가까운 시간대에 자동 예약합니다.`, "/#today", null, "DEADLINE_REMINDER", "info");
     return;
   }
   const finish = async (result: string) => env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES('deadline_autopilot_last_run',?,?)

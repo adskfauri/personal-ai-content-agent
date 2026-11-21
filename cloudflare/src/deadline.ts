@@ -14,6 +14,29 @@ export function kstDateOf(now: Date): string {
   return new Date(now.getTime() + KST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
+export const DEFAULT_REST_DAY_DEADLINE_KST = "11:30";
+
+// Korean public holidays incl. substitute holidays (우주항공청 월력요항). Extend yearly.
+export const KR_PUBLIC_HOLIDAYS: ReadonlySet<string> = new Set([
+  "2026-01-01", "2026-02-16", "2026-02-17", "2026-02-18", "2026-03-01", "2026-03-02", "2026-05-01", "2026-05-05",
+  "2026-05-24", "2026-05-25", "2026-06-03", "2026-06-06", "2026-07-17", "2026-08-15", "2026-08-17", "2026-09-24",
+  "2026-09-25", "2026-09-26", "2026-10-03", "2026-10-05", "2026-10-09", "2026-12-25",
+  "2027-01-01", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09", "2027-03-01", "2027-05-01", "2027-05-03",
+  "2027-05-05", "2027-05-13", "2027-06-06", "2027-07-17", "2027-07-19", "2027-08-15", "2027-08-16", "2027-09-14",
+  "2027-09-15", "2027-09-16", "2027-10-03", "2027-10-04", "2027-10-09", "2027-10-11", "2027-12-25", "2027-12-27",
+]);
+
+export function isKstRestDay(now: Date): boolean {
+  const day = new Date(now.getTime() + KST_OFFSET_MS).getUTCDay();
+  return day === 0 || day === 6 || KR_PUBLIC_HOLIDAYS.has(kstDateOf(now));
+}
+
+export function effectiveDeadlineKst(now: Date, weekdayKst: string, restDayKst: string): string {
+  const pick = isKstRestDay(now) ? restDayKst : weekdayKst;
+  const fallback = isKstRestDay(now) ? DEFAULT_REST_DAY_DEADLINE_KST : DEFAULT_DEADLINE_KST;
+  return isValidKstTime(pick) ? pick : fallback;
+}
+
 export function kstTimeToUtc(kstDate: string, time: string): Date {
   return new Date(`${kstDate}T${time}:00+09:00`);
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { InstagramPublisher, PlatformError, clampCaption } from "../src/instagram";
-import { backoffMinutes, composeInstagramCaption, idempotencyKey, isQuestionDay, nextPlatformSlot, parseFlowerCaption, retryDecision } from "../src/platform-queue";
+import { backoffMinutes, composeInstagramCaption, extractJsonObject, filterSeasonTags, idempotencyKey, isQuestionDay, kstSeason, nextPlatformSlot, parseFlowerCaption, retryDecision } from "../src/platform-queue";
 
 const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
 
@@ -92,5 +92,17 @@ describe("platform queue helpers", () => {
     expect(composeInstagramCaption(parsed!)).toBe("🌸 오늘의 꽃 · 수국\n\n#수국 #flower #꽃스타그램");
     expect(parseFlowerCaption("plain caption #a")).toEqual({ caption: "plain caption", hashtags: ["#a"], flower: "" });
     expect(parseFlowerCaption('{"x":1}')).toBeNull();
+  });
+});
+
+describe("caption hygiene", () => {
+  it("extracts the first JSON object even when more text follows", () => {
+    expect(extractJsonObject('{"flower":"장미","note":"a}b"}\n{"x":1}')).toEqual({ flower: "장미", note: "a}b" });
+    expect(extractJsonObject("no json")).toBeNull();
+  });
+  it("keeps only the posting season's tags", () => {
+    expect(kstSeason("2026-11-21T06:00:00Z")).toBe("autumn");
+    expect(kstSeason("2026-12-21T06:00:00Z")).toBe("winter");
+    expect(filterSeasonTags(["#장미", "#봄", "#가을", "#Winter", "#꽃"], "autumn")).toEqual(["#장미", "#가을", "#꽃"]);
   });
 });

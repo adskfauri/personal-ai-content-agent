@@ -54,17 +54,50 @@ function normalizeTags(value: unknown): string[] {
   return [...new Set(list.map((tag) => `#${tag.replace(/[#\s,.]/g, "")}`).filter((tag) => tag.length > 1))].slice(0, 25);
 }
 
+// First balanced {...} block that parses as JSON (models often append a second object or prose).
+export function extractJsonObject(text: string): Record<string, unknown> | null {
+  for (let start = text.indexOf("{"); start !== -1; start = text.indexOf("{", start + 1)) {
+    let depth = 0; let inString = false; let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (inString) { if (escaped) escaped = false; else if (char === "\\") escaped = true; else if (char === "\"") inString = false; continue; }
+      if (char === "\"") inString = true;
+      else if (char === "{") depth += 1;
+      else if (char === "}" && --depth === 0) {
+        try { const value = JSON.parse(text.slice(start, index + 1)) as unknown; if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>; } catch { /* try next */ }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+const SEASON_TAGS: Record<string, readonly string[]> = {
+  spring: ["#봄", "#봄꽃", "#spring"], summer: ["#여름", "#여름꽃", "#summer"],
+  autumn: ["#가을", "#가을꽃", "#autumn", "#fall"], winter: ["#겨울", "#겨울꽃", "#winter"],
+};
+
+export function kstSeason(iso: string): keyof typeof SEASON_TAGS {
+  const month = new Date(new Date(iso).getTime() + 9 * 3600000).getUTCMonth() + 1;
+  return month >= 3 && month <= 5 ? "spring" : month >= 6 && month <= 8 ? "summer" : month >= 9 && month <= 11 ? "autumn" : "winter";
+}
+
+// Keeps season hashtags of the posting season only.
+export function filterSeasonTags(tags: readonly string[], season: keyof typeof SEASON_TAGS): string[] {
+  const other = new Set(Object.entries(SEASON_TAGS).filter(([key]) => key !== season).flatMap(([, list]) => list.map((tag) => tag.toLowerCase())));
+  return tags.filter((tag) => !other.has(tag.toLowerCase()));
+}
+
 // Accepts strict JSON, JSON inside prose/code fences, alternative key names, or plain text with inline #tags.
 export function parseFlowerCaption(text: string): FlowerCaption | null {
-  const match = text.match(/\{[\s\S]*\}/);
-  if (match) {
-    try {
-      const value = JSON.parse(match[0]) as Record<string, unknown>;
+  const value = extractJsonObject(text);
+  if (value) {
+    {
       const raw = [value.caption, value.content, value.text, value.body].find((item): item is string => typeof item === "string" && item.trim().length > 0) ?? "";
       const inlineTags = raw.match(/#[^\s#]+/g) ?? [];
       const caption = raw.replace(/#[^\s#]+/g, "").replace(/[ \t]+\n/g, "\n").trim();
       if (caption) return { caption, hashtags: normalizeTags([...normalizeTags(value.hashtags ?? value.tags), ...inlineTags]), flower: typeof value.flower === "string" ? value.flower.trim().slice(0, 40) : "" };
-    } catch { /* fall through to plain text */ }
+    }
   }
   const plain = text.replace(/```[a-z]*|```/g, "").trim();
   if (!plain || plain.startsWith("{")) return null;

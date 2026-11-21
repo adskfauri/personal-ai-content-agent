@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aiClicheIssues, deadlinePhase, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "../src/deadline";
+import { aiClicheIssues, deadlinePhase, effectiveDeadlineKst, isKstRestDay, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "../src/deadline";
 
 const kst = (value: string) => new Date(`${value}+09:00`);
 
@@ -43,5 +43,19 @@ describe("deadline autopilot helpers", () => {
     ]);
     expect(picked?.id).toBe("mine");
     expect(pickDeadlineCandidate([{ ...base, id: "low", autopilotGenerated: false, contentScore: 10 }])).toBeNull();
+  });
+});
+
+describe("rest-day deadline", () => {
+  it("treats weekends and public holidays as rest days", () => {
+    expect(isKstRestDay(kst("2026-11-21T10:00:00"))).toBe(true); // Sat
+    expect(isKstRestDay(kst("2026-11-23T10:00:00"))).toBe(false); // Mon
+    expect(isKstRestDay(kst("2026-12-25T10:00:00"))).toBe(true); // Christmas (Fri)
+    expect(isKstRestDay(kst("2027-02-09T10:00:00"))).toBe(true); // substitute holiday
+  });
+  it("picks the rest-day time on rest days", () => {
+    expect(effectiveDeadlineKst(kst("2026-11-21T10:00:00"), "17:30", "11:30")).toBe("11:30");
+    expect(effectiveDeadlineKst(kst("2026-11-23T10:00:00"), "17:30", "11:30")).toBe("17:30");
+    expect(effectiveDeadlineKst(kst("2026-11-21T10:00:00"), "17:30", "bad")).toBe("11:30");
   });
 });

@@ -155,12 +155,12 @@ async function loadHome() {
 }
 function renderDeadline(info, today) {
   const target = $('#deadline-status'); if (!info) { target.textContent = '서버 업데이트 후 표시됩니다.'; return; }
-  $('#deadline-title').textContent = info.enabled ? `${info.deadlineKst} 자동 예약` : '자동 예약 꺼짐';
+  $('#deadline-title').textContent = info.enabled ? `${info.restDay ? '주말·공휴일 ' : ''}${info.deadlineKst} 자동 예약` : '자동 예약 꺼짐';
   if (!info.enabled) { target.textContent = '설정에서 켜면 마감 시각까지 글이 없을 때 후보 하나를 자동 예약합니다.'; return; }
   const results = { scheduled: '오늘 글을 자동으로 예약했어요.', already_posted: '오늘은 이미 글이 있어 건너뛰었어요.', no_candidate: '조건에 맞는 후보가 없어 오늘은 건너뛰었어요.', no_slot: '남은 시간대가 없어 건너뛰었어요.', retry: '아직 쓸 글을 못 만들었어요. 21시까지 30분마다 다시 시도해요.' };
   const hasPost = Number(today?.published || 0) + Number(today?.scheduled || 0) > 0;
   target.textContent = info.todayResult ? (results[info.todayResult] || `오늘 처리 결과: ${info.todayResult}`)
-    : hasPost ? '오늘 예약·게시된 글이 있어요. 자동 예약은 동작하지 않습니다.' : `${info.deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 저녁에 자동 예약합니다.`;
+    : hasPost ? '오늘 예약·게시된 글이 있어요. 자동 예약은 동작하지 않습니다.' : `${info.deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 자동 예약합니다.`;
 }
 async function loadPlanning() {
   const data = await api('/api/planning'); state.planning = data;
@@ -504,7 +504,7 @@ async function openSettings() {
     $('#cf-overflow-local').checked = settings.cloudflare_overflow_to_local_ai === 'true';
     await loadInstagramSettings();
     try { $('#pillars-input').value = pillarsToText((state.planning || await api('/api/planning')).pillars); state.pillarsBaseline = $('#pillars-input').value; } catch {}
-    $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30';
+    $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30'; $('#deadline-rest-time').value = settings.deadline_rest_day_kst || '11:30';
     state.prompts = prompts.items; loadPromptEditor(); state.settingsLoaded = true;
   } catch (error) {
     state.settingsLoaded = false;
@@ -705,7 +705,7 @@ async function saveSettings() {
       automaticGithubCollection: $('#github-collection-enabled').checked, webSearchEnabled: $('#web-search-enabled').checked,
       autoPublishNoResponse: $('#no-response-publish-enabled').checked, autoMaxPostsPerDay: Number($('#auto-max-posts').value),
       cloudflareOverflowToLocalAi: $('#cf-overflow-local').checked,
-      deadlineAutopilotEnabled: $('#deadline-enabled').checked, deadlineAutopilotKst: $('#deadline-time').value || '17:30',
+      deadlineAutopilotEnabled: $('#deadline-enabled').checked, deadlineAutopilotKst: $('#deadline-time').value || '17:30', deadlineRestDayKst: $('#deadline-rest-time').value || '11:30',
       blockedTerms: $('#blocked-terms').value.split(',').map(value => value.trim()).filter(Boolean)
     }) });
     $('#settings-dialog').close(); toast(promptSaved ? `설정과 Prompt v${state.promptDraftVersion} 초안을 저장했습니다. 운영 적용은 별도 단계입니다.` : '설정과 AI Provider를 저장했습니다.', 'success'); await switchTab(state.tab, false);
