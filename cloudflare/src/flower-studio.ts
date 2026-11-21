@@ -17,6 +17,10 @@ export interface FlowerDeps {
 }
 
 const MAX_IMAGE_BYTES = 1_500_000;
+// Tolerate common paste mistakes: whitespace/newlines, surrounding quotes, a "Bearer " prefix.
+function instagramToken(env: FlowerEnv): string {
+  return (env.INSTAGRAM_ACCESS_TOKEN ?? "").trim().replace(/^Bearer\s+/i, "").replace(/^["']|["']$/g, "").trim();
+}
 const DEFAULT_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 
@@ -194,7 +198,7 @@ async function publishPost(env: FlowerEnv, deps: FlowerDeps, row: PostRow, now: 
   }
   try {
     const settings = await flowerSettings(env);
-    const publisher = new InstagramPublisher({ token: env.INSTAGRAM_ACCESS_TOKEN ?? "", igUserId: settings.instagramUserId, fetcher: deps.fetcher });
+    const publisher = new InstagramPublisher({ token: instagramToken(env), igUserId: settings.instagramUserId, fetcher: deps.fetcher });
     const result = await publisher.publish({ imageUrls: payload.imageUrls ?? [], caption: row.caption });
     await env.DB.prepare("UPDATE platform_posts SET status='Published',external_id=?,permalink=?,published_at_utc=?,last_error=NULL,next_retry_at_utc=NULL,updated_at_utc=? WHERE id=?")
       .bind(result.id, result.permalink, now.toISOString(), now.toISOString(), row.id).run();
@@ -253,18 +257,20 @@ export async function routeFlowerStudio(request: Request, env: FlowerEnv, url: U
     return json(await flowerSettings(env));
   }
   if (path === "/instagram/discover" && request.method === "POST") {
-    if (!env.INSTAGRAM_ACCESS_TOKEN) return json({ error: "instagram_token_not_configured" }, 400);
+    const token = instagramToken(env);
+    if (!token) return json({ error: "instagram_token_not_configured" }, 400);
     const body = await request.json().catch(() => ({})) as { businessId?: string };
     const businessId = /^\d{5,30}$/.test(body.businessId ?? "") ? body.businessId! : await setting(env, "meta_business_id", "1801159131161336");
-    const { account, tried } = await discoverInstagramAccount(env.INSTAGRAM_ACCESS_TOKEN, deps.fetcher, businessId);
-    if (!account) return json({ error: "instagram_account_not_found", tried }, 404);
+    const { account, tried } = await discoverInstagramAccount(token, deps.fetcher, businessId);
+    // Shape only (never the value) to diagnose paste mistakes such as quotes or a wrong field.
+    if (!account) return json({ error: "instagram_account_not_found", tried, tokenShape: { length: token.length, prefix: token.slice(0, 3), alnumOnly: /^[A-Za-z0-9_-]+$/.test(token) } }, 404);
     await putSetting(env, "instagram_user_id", account.id);
     return json({ account, tried });
   }
   if (path === "/instagram/check" && request.method === "GET") {
     try {
       const settings = await flowerSettings(env);
-      const publisher = new InstagramPublisher({ token: env.INSTAGRAM_ACCESS_TOKEN ?? "", igUserId: settings.instagramUserId, fetcher: deps.fetcher });
+      const publisher = new InstagramPublisher({ token: instagramToken(env), igUserId: settings.instagramUserId, fetcher: deps.fetcher });
       return json({ account: await publisher.account(), limit: await publisher.publishingLimit() });
     } catch (error) {
       return json({ error: error instanceof PlatformError ? (error.code ?? error.message) : "instagram_check_failed", detail: error instanceof Error ? error.message : "" }, 502);
