@@ -254,10 +254,12 @@ export async function routeFlowerStudio(request: Request, env: FlowerEnv, url: U
   }
   if (path === "/instagram/discover" && request.method === "POST") {
     if (!env.INSTAGRAM_ACCESS_TOKEN) return json({ error: "instagram_token_not_configured" }, 400);
-    const account = await discoverInstagramAccount(env.INSTAGRAM_ACCESS_TOKEN, deps.fetcher);
-    if (!account) return json({ error: "instagram_account_not_found" }, 404);
+    const body = await request.json().catch(() => ({})) as { businessId?: string };
+    const businessId = /^\d{5,30}$/.test(body.businessId ?? "") ? body.businessId! : await setting(env, "meta_business_id", "1801159131161336");
+    const { account, tried } = await discoverInstagramAccount(env.INSTAGRAM_ACCESS_TOKEN, deps.fetcher, businessId);
+    if (!account) return json({ error: "instagram_account_not_found", tried }, 404);
     await putSetting(env, "instagram_user_id", account.id);
-    return json({ account });
+    return json({ account, tried });
   }
   if (path === "/instagram/check" && request.method === "GET") {
     try {

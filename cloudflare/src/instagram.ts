@@ -10,19 +10,38 @@ export const INSTAGRAM_LOGIN_GRAPH = "https://graph.instagram.com/v23.0";
 // Tokens from "Instagram API with Instagram Login" start with IG and must use graph.instagram.com.
 export function graphHostFor(token: string): string { return token.startsWith("IG") ? INSTAGRAM_LOGIN_GRAPH : INSTAGRAM_GRAPH; }
 
-// Finds the Instagram professional account id the token can publish to.
-export async function discoverInstagramAccount(token: string, fetcher: typeof fetch = fetch): Promise<{ id: string; username: string } | null> {
-  const get = async (url: string) => { const response = await fetcher(url, { headers: { authorization: `Bearer ${token}` } }); return response.ok ? await response.json() as Record<string, unknown> : null; };
+// Finds the Instagram professional account id the token can publish to. Tries the shapes used by
+// Instagram-login tokens, page-linked tokens and business (system user) tokens; returns diagnostics on failure.
+export async function discoverInstagramAccount(token: string, fetcher: typeof fetch = fetch, businessId = ""):
+  Promise<{ account: { id: string; username: string } | null; tried: Array<{ path: string; status: number; error?: string }> }> {
+  const tried: Array<{ path: string; status: number; error?: string }> = [];
   const host = graphHostFor(token);
-  const me = await get(`${host}/me?fields=${host === INSTAGRAM_LOGIN_GRAPH ? "user_id,username" : "id,name"}`);
-  if (host === INSTAGRAM_LOGIN_GRAPH && me && typeof me.user_id === "string") return { id: me.user_id, username: String(me.username ?? "") };
-  const pages = await get(`${host}/me/accounts?fields=instagram_business_account{id,username}`) as { data?: Array<{ instagram_business_account?: { id: string; username?: string } }> } | null;
-  const linked = pages?.data?.find((page) => page.instagram_business_account)?.instagram_business_account;
-  if (linked) return { id: linked.id, username: linked.username ?? "" };
-  const direct = await get(`${host}/me/instagram_accounts?fields=id,username`) as { data?: Array<{ id: string; username?: string }> } | null;
-  const first = direct?.data?.[0];
-  return first ? { id: first.id, username: first.username ?? "" } : null;
+  const get = async (path: string) => {
+    const response = await fetcher(`${host}${path}`, { headers: { authorization: `Bearer ${token}` } });
+    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+    tried.push({ path: path.split("?")[0]!, status: response.status, error: (body?.error as { message?: string } | undefined)?.message?.slice(0, 120) });
+    return response.ok ? body : null;
+  };
+  const pick = (list: unknown): { id: string; username: string } | null => {
+    const first = (list as { data?: Array<{ id?: string; username?: string; instagram_business_account?: { id: string; username?: string } }> } | null)?.data
+      ?.map((item) => item.instagram_business_account ?? item).find((item) => item && typeof item.id === "string");
+    return first?.id ? { id: first.id, username: first.username ?? "" } : null;
+  };
+  if (host === INSTAGRAM_LOGIN_GRAPH) {
+    const me = await get("/me?fields=user_id,username");
+    if (me && typeof me.user_id === "string") return { account: { id: me.user_id, username: String(me.username ?? "") }, tried };
+    return { account: null, tried };
+  }
+  await get("/me?fields=id,name");
+  const candidates = ["/me/accounts?fields=instagram_business_account{id,username}", "/me/instagram_accounts?fields=id,username"];
+  if (businessId) candidates.push(`/${businessId}/owned_instagram_accounts?fields=id,username`, `/${businessId}/instagram_business_accounts?fields=id,username`, `/${businessId}/instagram_accounts?fields=id,username`);
+  for (const path of candidates) {
+    const account = pick(await get(path));
+    if (account) return { account, tried };
+  }
+  return { account: null, tried };
 }
+
 export const INSTAGRAM_CAPTION_LIMIT = 2200;
 export const INSTAGRAM_HASHTAG_LIMIT = 30;
 export const INSTAGRAM_CAROUSEL_MAX = 10;
