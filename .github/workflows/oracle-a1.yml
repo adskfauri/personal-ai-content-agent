@@ -39,6 +39,8 @@ jobs:
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
             "$(get USER)" "$(get FP)" "$(get TENANCY)" "$(get REGION)" ~/.oci/key.pem > ~/.oci/config
           chmod 600 ~/.oci/config
+          for f in USER TENANCY FP REGION; do v=$(get $f); echo "$f len=${#v} head=${v:0:18}"; done
+          echo "KEY decoded head=$(head -c 27 ~/.oci/key.pem)"
           echo "OCI_TENANCY=$(get TENANCY)" >> "$GITHUB_ENV"
           rm -f /tmp/bundle
       - name: Request A1 instance (one pass over all ADs)
