@@ -1,0 +1,55 @@
+name: oracle-a1-request
+
+# Keeps asking Oracle for the Always Free A1 server (Osaka) every 30 minutes until it exists.
+# Needs the environment secret OCI_BUNDLE produced by scripts/oracle/gh-bundle.sh in Cloud Shell.
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: oracle-a1
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip when not configured
+        id: cfg
+        env:
+          OCI_BUNDLE: ${{ secrets.OCI_BUNDLE }}
+        run: |
+          if [ -z "$OCI_BUNDLE" ]; then echo "OCI_BUNDLE not set"; echo "ok=0" >> "$GITHUB_OUTPUT"; else echo "ok=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Configure OCI CLI
+        if: steps.cfg.outputs.ok == '1'
+        env:
+          OCI_BUNDLE: ${{ secrets.OCI_BUNDLE }}
+        run: |
+          pip install --quiet oci-cli
+          printf '%s' "$OCI_BUNDLE" | base64 -d > /tmp/bundle
+          get() { grep "^$1=" /tmp/bundle | head -1 | cut -d= -f2-; }
+          mkdir -p ~/.oci ~/socialai
+          get KEY | base64 -d > ~/.oci/key.pem; chmod 600 ~/.oci/key.pem
+          get SSHPUB > ~/socialai/id_rsa.pub
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$(get USER)" "$(get FP)" "$(get TENANCY)" "$(get REGION)" ~/.oci/key.pem > ~/.oci/config
+          chmod 600 ~/.oci/config
+          echo "OCI_TENANCY=$(get TENANCY)" >> "$GITHUB_ENV"
+          rm -f /tmp/bundle
+      - name: Request A1 instance (one pass over all ADs)
+        if: steps.cfg.outputs.ok == '1'
+        id: req
+        env:
+          ONE_PASS: "1"
+          OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+        run: bash scripts/oracle/cloudshell-request-a1.sh
+      - name: Summary
+        if: always() && steps.cfg.outputs.ok == '1'
+        run: |
+          if [ -n "${{ steps.req.outputs.CREATED }}" ]; then echo "### ✅ Oracle A1 created: ${{ steps.req.outputs.CREATED }}" >> "$GITHUB_STEP_SUMMARY";
+          elif [ -n "${{ steps.req.outputs.EXISTS }}" ]; then echo "### Oracle A1 already running" >> "$GITHUB_STEP_SUMMARY";
+          else echo "### No capacity this round" >> "$GITHUB_STEP_SUMMARY"; fi

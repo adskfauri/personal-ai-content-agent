@@ -6,11 +6,15 @@
 set -u
 C="${OCI_TENANCY:?run this in Oracle Cloud Shell}"; NAME=socialai-ai-server
 mkdir -p ~/socialai && cd ~/socialai
-[ -f id_rsa ] || ssh-keygen -t rsa -b 4096 -N '' -f id_rsa -q   # Cloud Shell runs in FIPS mode: no ed25519
+[ -f id_rsa.pub ] || ssh-keygen -t rsa -b 4096 -N '' -f id_rsa -q   # Cloud Shell runs in FIPS mode: no ed25519
 q() { "$@" --raw-output 2>/dev/null | grep -o 'ocid1[^" ]*\|^[0-9.]*$' | head -1; }
 
 EXIST=$(q oci compute instance list -c "$C" --display-name $NAME --lifecycle-state RUNNING --query 'data[0].id')
-[ -n "$EXIST" ] && { echo "already running: $EXIST"; exit 0; }
+if [ -n "$EXIST" ]; then
+  OCPU=$(oci compute instance get --instance-id "$EXIST" --query 'data."shape-config".ocpus' --raw-output 2>/dev/null)
+  [ "${OCPU%.*}" -lt 4 ] 2>/dev/null && oci compute instance update --instance-id "$EXIST" --shape-config '{"ocpus":4,"memoryInGBs":24}' --force >/dev/null 2>&1 && echo "resize requested"
+  echo "already running: $EXIST (ocpus=$OCPU)"; echo "EXISTS=1" >> "${GITHUB_OUTPUT:-/dev/null}"; exit 0
+fi
 
 # Reuse an existing VCN (Always Free allows only 2); create one only if none exists.
 VCN=$(q oci network vcn list -c "$C" --lifecycle-state AVAILABLE --query 'data[0].id')
@@ -60,13 +64,16 @@ while true; do
       --wait-for-state RUNNING --max-wait-seconds 900 --query data.id --raw-output 2>&1)
     if [ $? -eq 0 ]; then
       ID=$(echo "$OUT" | grep ocid1.instance | tail -1); echo "created $ID"
-      until oci compute instance update --instance-id "$ID" --shape-config '{"ocpus":4,"memoryInGBs":24}' --force --wait-for-state RUNNING --max-wait-seconds 900 >/dev/null 2>&1; do
+      for try in $(seq 1 30); do
+        oci compute instance update --instance-id "$ID" --shape-config '{"ocpus":4,"memoryInGBs":24}' --force --wait-for-state RUNNING --max-wait-seconds 900 >/dev/null 2>&1 && break
         echo "resize to 4/24 waiting for capacity..."; sleep 60; done
       IP=$(q oci compute instance list-vnics --instance-id "$ID" --query 'data[0]."public-ip"')
-      echo "DONE  ssh -i ~/socialai/id_rsa ubuntu@$IP"; exit 0
+      echo "DONE  ssh -i ~/socialai/id_rsa ubuntu@$IP"; echo "CREATED=$IP" >> "${GITHUB_OUTPUT:-/dev/null}"; exit 0
     fi
     echo "$OUT" | grep -qiE 'capacity|TooManyRequests|InternalError|timed out' && { sleep 5; continue; }
     echo "$OUT" | tail -5; exit 1
   done
+  # GitHub Actions runs one pass per schedule tick instead of looping forever.
+  [ "${ONE_PASS:-0}" = 1 ] && { echo "no capacity this round"; exit 0; }
   sleep 60
 done
