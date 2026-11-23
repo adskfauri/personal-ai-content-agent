@@ -30,7 +30,8 @@ jobs:
           OCI_BUNDLE: ${{ secrets.OCI_BUNDLE }}
         run: |
           pip install --quiet oci-cli
-          printf '%s' "$OCI_BUNDLE" | tr -d ' \r\n\t' | base64 -d > /tmp/bundle || { echo "OCI_BUNDLE is not valid base64 (length ${#OCI_BUNDLE}, starts ${OCI_BUNDLE:0:4})"; exit 1; }
+          V=$(printf '%s' "$OCI_BUNDLE" | tr -d ' \r\n\t'); V=${V##*bash}   # accept "command + output" pasted together
+          printf '%s' "$V" | base64 -d > /tmp/bundle || { echo "OCI_BUNDLE is not valid base64 (length ${#OCI_BUNDLE}, starts ${OCI_BUNDLE:0:4})"; exit 1; }
           get() { grep "^$1=" /tmp/bundle | head -1 | cut -d= -f2-; }
           mkdir -p ~/.oci ~/socialai
           get KEY | base64 -d > ~/.oci/key.pem; chmod 600 ~/.oci/key.pem
