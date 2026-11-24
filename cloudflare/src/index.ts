@@ -1504,7 +1504,7 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
       env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=?").bind(candidate.id),
       // Published topic: archive leftover pending siblings (same source input or same title) so they leave the review list.
       env.DB.prepare(`UPDATE candidates SET archived_at_utc=?,updated_at_utc=? WHERE status='Pending' AND archived_at_utc IS NULL AND deleted_at_utc IS NULL
-        AND id<>? AND ((content_input_id IS NOT NULL AND content_input_id=?) OR title=?)`).bind(completed, completed, candidate.id, candidate.content_input_id, candidate.title),
+        AND id<>? AND ((content_input_id IS NOT NULL AND content_input_id=?) OR title=?)`).bind(completed, completed, candidate.id, candidate.contentInputId ?? null, candidate.title),
     ]);
     await recordCandidateEvent(env, candidate.id, "PUBLISHED", { attemptId, externalPostId: published.externalPostId });
     context.waitUntil(notify(env, `published-${attemptId}`, "Threads 게시 완료", candidate.title, "/#history", candidate.id, "PUBLISH_SUCCEEDED", "success"));
