@@ -1502,6 +1502,9 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
       env.DB.prepare(`UPDATE candidates SET status='Published',publication_state='Succeeded',external_post_id=?,last_publish_result=?,published_at_utc=?,updated_at_utc=?,version=version+1
         WHERE id=? AND status='Approved' AND last_publish_attempt_id=?`).bind(published.externalPostId, published.externalPostId, completed, completed, candidate.id, attemptId),
       env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=?").bind(candidate.id),
+      // Published topic: archive leftover pending siblings (same source input or same title) so they leave the review list.
+      env.DB.prepare(`UPDATE candidates SET archived_at_utc=?,updated_at_utc=? WHERE status='Pending' AND archived_at_utc IS NULL AND deleted_at_utc IS NULL
+        AND id<>? AND ((content_input_id IS NOT NULL AND content_input_id=?) OR title=?)`).bind(completed, completed, candidate.id, candidate.content_input_id, candidate.title),
     ]);
     await recordCandidateEvent(env, candidate.id, "PUBLISHED", { attemptId, externalPostId: published.externalPostId });
     context.waitUntil(notify(env, `published-${attemptId}`, "Threads 게시 완료", candidate.title, "/#history", candidate.id, "PUBLISH_SUCCEEDED", "success"));
@@ -1740,7 +1743,8 @@ async function fillContentGap(env: Env, context: ExecutionContext): Promise<void
     if (!input) { await createGithubInput(env); input = await nextUnusedInput(env); }
     if (!input) { await createSearchInput(env); input = await nextUnusedInput(env); }
     if (!input) { await createEvergreenInput(env); input = await nextUnusedInput(env); }
-    if (!input) { await createPillarInput(env); input = await nextUnusedInput(env); }
+    // AI-written pillar posts only when the deadline autopilot has nothing for today (not on every gap-fill tick).
+    if (!input && (env as Env & { DEADLINE_AI_BYPASS?: string }).DEADLINE_AI_BYPASS === "1") { await createPillarInput(env); input = await nextUnusedInput(env); }
     if (!input) return;
     if (input.risk === "Sensitive" || input.risk === "Blocked") {
       const now = new Date().toISOString();
@@ -1857,7 +1861,7 @@ async function createPillarInput(env: Env): Promise<void> {
   const today = kstDateOf(new Date());
   const used = await env.DB.prepare("SELECT COUNT(*) count FROM content_inputs WHERE source_id LIKE ?").bind(`pillar:${today}:%`).first<{ count: number }>();
   const index = used?.count ?? 0;
-  if (index >= 6) return;
+  if (index >= 3) return;
   const pillars = parsePillars(await settingValue(env, "content_pillars", ""));
   const { suggestion } = pillarBalance(await recentPlanningPosts(env, 14), pillars);
   const dayNumber = Math.floor(Date.parse(`${today}T00:00:00Z`) / 86400000);
