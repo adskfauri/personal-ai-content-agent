@@ -188,6 +188,12 @@
         <div class="button-row"><button type="button" id="ig-check" class="secondary">연결 확인</button><span id="ig-check-result" class="muted" role="status"></span></div>
         <p class="muted">액세스 토큰은 Cloudflare Worker Secret <code>INSTAGRAM_ACCESS_TOKEN</code>에만 저장합니다. 처음엔 Dry-run으로 결과를 확인한 뒤 끄세요.</p>
       </section>
+      <section class="detail-section"><h3>Instagram (Threads 글 같이 올리기)</h3>
+        <div class="field-grid"><label class="inline-check"><input id="xp-enabled" type="checkbox"> Threads 게시 후 인스타에도 올리기</label><label class="inline-check"><input id="xp-dry-run" type="checkbox"> Dry-run (이미지까지만 생성)</label></div>
+        <div class="field-grid"><label>Instagram 계정 ID<input id="xp-user-id" inputmode="numeric" placeholder="1784..."></label><label>Threads 게시 후 대기(분)<input id="xp-delay" type="number" min="0" max="240"></label></div>
+        <div class="button-row"><button type="button" id="xp-check" class="secondary">연결 확인</button><span id="xp-check-result" class="muted" role="status"></span></div>
+        <p class="muted">글 내용에 맞는 그림을 AI가 만들어(글자·로고·사람 없음) 함께 올립니다. 토큰은 <code>INSTAGRAM2_ACCESS_TOKEN</code>(없으면 꽃 계정 토큰)을 씁니다.</p>
+      </section>
       <label>기본 글쓰기 스타일<textarea id="writing-style" rows="4" maxlength="500"></textarea></label>
       <div class="field-grid"><label>하루 AI 최대 호출<input id="daily-ai-limit" type="number" min="1" max="100"></label><label>한 번에 최대 처리<input id="batch-ai-limit" type="number" min="1" max="20"></label></div>
       <label>기본 게시 슬롯 (쉼표 구분)<input id="default-slots" placeholder="18:00,19:00,20:00,21:00"></label>

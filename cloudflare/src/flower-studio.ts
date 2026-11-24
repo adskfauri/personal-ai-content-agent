@@ -278,7 +278,7 @@ export async function routeFlowerStudio(request: Request, env: FlowerEnv, url: U
 
   if (path === "/media" && request.method === "GET") {
     const rows = await env.DB.prepare(`SELECT id,public_token,mime,width,height,bytes,flower_name,vision_json,note,status,created_at_utc FROM media_assets
-      WHERE deleted_at_utc IS NULL ORDER BY created_at_utc DESC LIMIT 60`).all<AssetRow>();
+      WHERE deleted_at_utc IS NULL AND status<>'Generated' ORDER BY created_at_utc DESC LIMIT 60`).all<AssetRow>();
     return json({ items: rows.results.map((row) => toAsset(row, base)) });
   }
   if (path === "/media" && request.method === "POST") {

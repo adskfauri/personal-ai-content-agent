@@ -13,6 +13,7 @@ import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./com
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 import { routeGrowthStudio } from "./growth-studio";
 import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
+import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
@@ -21,7 +22,7 @@ import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeL
 interface Env extends AuthEnv {
   DB: D1Database; AI: AiBinding; ASSETS: Fetcher; ADMIN_KEY: string; COLLECTOR_KEY: string;
   THREADS_ACCESS_TOKEN?: string; VAPID_PUBLIC_KEY?: string; VAPID_PRIVATE_KEY?: string;
-  SELF_HOSTED_AI_API_KEY?: string; LOCAL_AI_AGENT_KEY?: string; INSTAGRAM_ACCESS_TOKEN?: string; PUBLIC_BASE_URL?: string;
+  SELF_HOSTED_AI_API_KEY?: string; LOCAL_AI_AGENT_KEY?: string; INSTAGRAM_ACCESS_TOKEN?: string; INSTAGRAM2_ACCESS_TOKEN?: string; PUBLIC_BASE_URL?: string;
   VAPID_SUBJECT?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string;
   PUBLISH_MODE?: string; AI_MODEL: string; GITHUB_USERNAME?: string; GITHUB_TOKEN?: string; BRAVE_SEARCH_API_KEY?: string;
   AUTH_MODE?: string; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_GOOGLE_EMAIL?: string;
@@ -120,6 +121,7 @@ export default {
     try { await notifyUpcoming(env); } catch { console.warn("Upcoming notification delivery failed"); }
     const scheduled = new Date(controller.scheduledTime);
     try { await runPlatformQueue(env, flowerDeps(env)); } catch (error) { console.error("Platform queue failed", safeError(error)); }
+    try { await runCrosspostQueue(env, flowerDeps(env)); } catch (error) { console.error("Crosspost queue failed", safeError(error)); }
     try { await runDeadlineAutopilot(env, context, scheduled); } catch (error) { console.error("Deadline autopilot failed", safeError(error)); }
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
     if (scheduled.getUTCHours() === 8 && scheduled.getUTCMinutes() === 25) await collectPostMetrics(env);
@@ -136,6 +138,8 @@ function flowerDeps(env: Env): FlowerDeps {
 async function handleApi(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response> {
   const localAiResponse = await routeLocalAiUserApi(request, env, url);
   if (localAiResponse) return localAiResponse;
+  const crosspostResponse = await routeCrosspost(request, env, url, flowerDeps(env));
+  if (crosspostResponse) return crosspostResponse;
   const flowerResponse = await routeFlowerStudio(request, env, url, flowerDeps(env));
   if (flowerResponse) return flowerResponse;
   const growthResponse = await routeGrowthStudio(request, env, url, {
@@ -1507,6 +1511,7 @@ async function publishCandidate(candidate: UiCandidate, env: Env, context: Execu
         AND id<>? AND ((content_input_id IS NOT NULL AND content_input_id=?) OR title=?)`).bind(completed, completed, candidate.id, candidate.contentInputId ?? null, candidate.title),
     ]);
     await recordCandidateEvent(env, candidate.id, "PUBLISHED", { attemptId, externalPostId: published.externalPostId });
+    context.waitUntil(enqueueCrosspost(env, { id: candidate.id, title: candidate.title, content: candidate.content }).catch((error) => console.warn("Crosspost enqueue failed", safeError(error))));
     context.waitUntil(notify(env, `published-${attemptId}`, "Threads 게시 완료", candidate.title, "/#history", candidate.id, "PUBLISH_SUCCEEDED", "success"));
     return { state: "Succeeded", attemptId, externalPostId: published.externalPostId };
   } catch (error) {

@@ -245,6 +245,7 @@ async function makeFlowerPost() {
   await withBusy($('[data-view="write"]'), async () => { try { const post = await api('/api/flower/posts', { method: 'POST', body: JSON.stringify({ platform: 'INSTAGRAM', mediaIds: ids.slice(0, 10) }) }); state.flowerSelected.clear(); toast(`${fmt(post.scheduledAtUtc)} 인스타 게시 예약`, 'success'); } catch (error) { toast(error.message, 'danger'); } });
   await loadFlowers();
 }
+async function loadCrosspostSettings() { try { const s = await api('/api/crosspost/settings'); $('#xp-enabled').checked = s.enabled; $('#xp-dry-run').checked = s.dryRun; $('#xp-user-id').value = s.userId || ''; $('#xp-delay').value = s.delayMinutes; } catch {} }
 async function loadInstagramSettings() { try { const s = await api('/api/flower/settings'); $('#ig-enabled').checked = s.instagramEnabled; $('#ig-dry-run').checked = s.instagramDryRun; $('#ig-user-id').value = s.instagramUserId || ''; $('#ig-daily-max').value = s.instagramDailyMax; $('#ig-slots').value = s.instagramSlots.join(','); $('#ig-check-result').textContent = s.tokenConfigured ? '토큰 등록됨' : 'INSTAGRAM_ACCESS_TOKEN 미등록'; } catch {} }
 function pillarsToText(pillars) { return (pillars || []).map(p => `${p.name} | ${p.keywords.join(', ')} | ${p.target}`).join('\n'); }
 function textToPillars(value) { return value.split('\n').map(line => line.split('|').map(part => part.trim())).filter(parts => parts[0] && parts[1]).map(([name, keywords, target]) => ({ name, keywords: keywords.split(',').map(word => word.trim()).filter(Boolean), target: Number(target) || 0 })); }
@@ -502,7 +503,7 @@ async function openSettings() {
     $('#ai-secret-status').textContent = `SELF_HOSTED_AI_API_KEY ${settings.selfHostedApiKeyConfigured ? '등록됨' : '미등록(인증이 필요하면 Cloudflare Secret에 등록하세요)'} · 키는 D1에 저장하지 않습니다. Ollama 11434를 인터넷에 직접 공개하지 마세요.`;
     refreshAiProviderControls();
     $('#cf-overflow-local').checked = settings.cloudflare_overflow_to_local_ai === 'true';
-    await loadInstagramSettings();
+    await loadInstagramSettings(); await loadCrosspostSettings();
     try { $('#pillars-input').value = pillarsToText((state.planning || await api('/api/planning')).pillars); state.pillarsBaseline = $('#pillars-input').value; } catch {}
     $('#deadline-enabled').checked = settings.deadline_autopilot_enabled !== 'false'; $('#deadline-time').value = settings.deadline_autopilot_kst || '17:30'; $('#deadline-rest-time').value = settings.deadline_rest_day_kst || '11:30';
     state.prompts = prompts.items; loadPromptEditor(); state.settingsLoaded = true;
@@ -686,6 +687,7 @@ async function saveSettings() {
   let promptSaved = false;
   try {
     if ($('#prompt-content').value !== state.promptEditorBaseline) { await persistPromptDraft(); promptSaved = true; }
+    await api('/api/crosspost/settings', { method: 'PUT', body: JSON.stringify({ enabled: $('#xp-enabled').checked, dryRun: $('#xp-dry-run').checked, userId: $('#xp-user-id').value.trim(), delayMinutes: Number($('#xp-delay').value) || 10 }) });
     await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ instagramEnabled: $('#ig-enabled').checked, instagramDryRun: $('#ig-dry-run').checked, instagramUserId: $('#ig-user-id').value.trim(), instagramDailyMax: Number($('#ig-daily-max').value) || 2, instagramSlots: $('#ig-slots').value.split(',').map(v => v.trim()).filter(Boolean) }) });
     if ($('#pillars-input').value.trim() && $('#pillars-input').value !== state.pillarsBaseline) { const pillars = textToPillars($('#pillars-input').value); if (!pillars.length) throw new Error('주제 형식을 확인해주세요: 이름 | 키워드, 키워드 | 목표%'); state.planning = await api('/api/planning/pillars', { method: 'PUT', body: JSON.stringify({ pillars }) }); }
     const provider = $('#ai-provider').value;
@@ -1157,6 +1159,7 @@ document.querySelectorAll('[data-write-page]').forEach(item => item.addEventList
 document.querySelectorAll('[data-goto]').forEach(item => item.addEventListener('click', () => { state.writePage = 'candidates'; switchTab(item.dataset.goto); }));
 $('#growth-button').addEventListener('click', () => switchTab('growth'));
 $('#flower-upload').addEventListener('click', uploadFlowers); $('#flower-make-post').addEventListener('click', makeFlowerPost); $('#flower-refresh').addEventListener('click', () => loadFlowers().catch(error => toast(error.message, 'danger')));
+$('#xp-check').addEventListener('click', async () => { const target = $('#xp-check-result'); target.textContent = '확인 중…'; try { await api('/api/crosspost/settings', { method: 'PUT', body: JSON.stringify({ userId: $('#xp-user-id').value.trim() }) }); const r = await api('/api/crosspost/check'); target.textContent = `@${r.account.username} 연결됨 · 24시간 게시 ${r.limit.usage}/${r.limit.total}`; target.className = 'success'; } catch (error) { target.textContent = `연결 실패 · ${error.data?.detail || error.message}`; target.className = 'danger'; } });
 $('#ig-check').addEventListener('click', async () => { const target = $('#ig-check-result'); target.textContent = '확인 중…'; try { if (!$('#ig-user-id').value.trim()) { const found = await api('/api/flower/instagram/discover', { method: 'POST', body: '{}' }); $('#ig-user-id').value = found.account.id; } else await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ instagramUserId: $('#ig-user-id').value.trim() }) }); const r = await api('/api/flower/instagram/check'); target.textContent = `@${r.account.username} 연결됨 · 24시간 게시 ${r.limit.usage}/${r.limit.total}`; target.className = 'success'; } catch (error) { target.textContent = `연결 실패 · ${error.data?.detail || error.message}`; target.className = 'danger'; } });
 $('#edit-content').addEventListener('input', updateEditMeta); $('#edit-save').addEventListener('click', saveEditDialog); $('#schedule-save').addEventListener('click', saveScheduleDialog);
 window.addEventListener('hashchange', () => switchTab(location.hash.replace('#', '').split('/')[0], false));
