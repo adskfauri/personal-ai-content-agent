@@ -54,6 +54,9 @@ jobs:
           if [ -n "$INSTAGRAM2_ACCESS_TOKEN" ]; then
             printf '%s' "$INSTAGRAM2_ACCESS_TOKEN" | npx wrangler secret put INSTAGRAM2_ACCESS_TOKEN
           fi
+          if [ -n "$THREADS_ACCESS_TOKEN" ]; then
+            printf '%s' "$THREADS_ACCESS_TOKEN" | npx wrangler secret put THREADS_ACCESS_TOKEN
+          fi
           if [ -n "$SOCIALAI_GITHUB_TOKEN" ]; then
             printf '%s' "$SOCIALAI_GITHUB_TOKEN" | npx wrangler secret put GITHUB_TOKEN
           fi
@@ -63,3 +66,4 @@ jobs:
           INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
           INSTAGRAM2_ACCESS_TOKEN: ${{ secrets.INSTAGRAM2_ACCESS_TOKEN }}
           SOCIALAI_GITHUB_TOKEN: ${{ secrets.SOCIALAI_GITHUB_TOKEN }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}

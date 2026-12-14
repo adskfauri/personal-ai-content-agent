@@ -14,6 +14,7 @@ import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogi
 import { routeGrowthStudio } from "./growth-studio";
 import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
+import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
 import { classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
@@ -71,9 +72,10 @@ const FIXED_AI_GUARDRAIL = [
 ].join("\n");
 
 export default {
-  async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, rawEnv: Env, context: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
+      const env = url.pathname.startsWith("/api/") ? await withStoredTokens(rawEnv) : rawEnv;
       const publicPage = publicLegalPage(url.pathname);
       if (publicPage) {
         if (request.method !== "GET" && request.method !== "HEAD") return withAssetSecurity(new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } }));
@@ -116,7 +118,8 @@ export default {
       return json({ error: "internal_error" }, 500);
     }
   },
-  async scheduled(controller: ScheduledController, env: Env, context: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, rawEnv: Env, context: ExecutionContext): Promise<void> {
+    const env = await withStoredTokens(rawEnv);
     await recordHeartbeat(env);
     if (!await isEmergencyStopped(env)) await publishDue(env, context);
     try { await notifyUpcoming(env); } catch { console.warn("Upcoming notification delivery failed"); }
@@ -126,7 +129,11 @@ export default {
     try { await runDeadlineAutopilot(env, context, scheduled); } catch (error) { console.error("Deadline autopilot failed", safeError(error)); }
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
     if (scheduled.getUTCMinutes() % 10 === 5) { try { await runHealthChecks(env, context, scheduled); } catch (error) { console.error("Health checks failed", safeError(error)); } }
-    if (scheduled.getUTCHours() === 8 && scheduled.getUTCMinutes() === 25) await collectPostMetrics(env);
+    if (scheduled.getUTCMinutes() === 25) { try { await collectPostMetrics(env); } catch (error) { console.error("Metrics collection failed", safeError(error)); } }
+    if (scheduled.getUTCMinutes() === 35) {
+      try { await maintainTokens(rawEnv, (key, title, body) => notify(rawEnv, key, title, body, "/#home", null, "TOKEN_RECONNECT", "error")); }
+      catch (error) { console.error("Token maintenance failed", safeError(error)); }
+    }
   },
 } satisfies ExportedHandler<Env>;
 
@@ -2140,7 +2147,7 @@ async function collectPostMetrics(env: Env): Promise<void> {
   const since = new Date(Date.now() - 24 * 3600000).toISOString();
   const rows = await env.DB.prepare(`SELECT c.id,c.external_post_id FROM candidates c WHERE c.status='Published' AND c.publication_state='Succeeded'
     AND c.external_post_id IS NOT NULL AND c.deleted_at_utc IS NULL AND NOT EXISTS(
-      SELECT 1 FROM post_metrics m WHERE m.candidate_id=c.id AND m.fetched_at_utc>?) ORDER BY c.published_at_utc DESC LIMIT 30`)
+      SELECT 1 FROM post_metrics m WHERE m.candidate_id=c.id AND m.fetched_at_utc>?) ORDER BY c.published_at_utc DESC LIMIT 8`)
     .bind(since).all<{ id: string; external_post_id: string }>();
   let collected = 0; let error: string | null = null;
   for (const row of rows.results) {
@@ -2548,7 +2555,15 @@ async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Prom
   const failed = await env.DB.prepare(`SELECT id,title,topic,last_publish_result,updated_at_utc FROM candidates WHERE deleted_at_utc IS NULL AND status='Failed'
     AND updated_at_utc>=? AND updated_at_utc<? ORDER BY updated_at_utc DESC LIMIT 10`).bind(startUtc, endUtc)
     .all<{ id: string; title: string | null; topic: string | null; last_publish_result: string | null; updated_at_utc: string }>();
+  const tokenLabels: Record<string, string> = { THREADS_ACCESS_TOKEN: "Threads", INSTAGRAM_ACCESS_TOKEN: "인스타(꽃)", INSTAGRAM2_ACCESS_TOKEN: "인스타(개발)" };
+  const tokenIssues: DashboardIssue[] = (await tokenHealth(env).catch(() => [])).filter((item) => !item.ok && isAuthExpiredError(item.lastError)).map((item) => ({
+    kind: "source" as const, title: `${tokenLabels[item.name] ?? item.name} 토큰 만료 · 재연결 필요`, cause: item.lastError ?? "토큰 만료",
+    action: item.name === "THREADS_ACCESS_TOKEN"
+      ? "Meta 개발자 > 앱 > Threads 사용 사례에서 사용자 토큰을 새로 만들어 GitHub Secrets THREADS_ACCESS_TOKEN에 등록하세요. 배포되면 이후엔 매주 자동 연장됩니다."
+      : "Graph API 탐색기에서 토큰을 새로 받아 GitHub Secrets에 등록하세요. 이후엔 만료 없는 페이지 토큰으로 자동 전환됩니다.",
+    reconnect: true, at: item.checkedAtUtc, link: item.name === "THREADS_ACCESS_TOKEN" ? "https://developers.facebook.com/apps/" : "https://developers.facebook.com/tools/explorer/" }));
   return [
+    ...tokenIssues,
     ...sources.results.map((row) => { const advice = sourceIssueAdvice(row.source_type, row.last_error);
       return { kind: "source" as const, title: `${row.source_type} 수집 실패 · ${row.last_error.split(" · ")[0]}`, cause: advice.cause, action: advice.action,
         reconnect: advice.reconnect, at: row.last_attempt_at_utc, link: advice.reconnect && row.source_type === "GitHub" ? "https://github.com/settings/personal-access-tokens/new" : null }; }),
