@@ -14,6 +14,7 @@ import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogi
 import { routeGrowthStudio } from "./growth-studio";
 import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
+import { classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
@@ -124,6 +125,7 @@ export default {
     try { await runCrosspostQueue(env, flowerDeps(env)); } catch (error) { console.error("Crosspost queue failed", safeError(error)); }
     try { await runDeadlineAutopilot(env, context, scheduled); } catch (error) { console.error("Deadline autopilot failed", safeError(error)); }
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
+    if (scheduled.getUTCMinutes() % 10 === 5) { try { await runHealthChecks(env, context, scheduled); } catch (error) { console.error("Health checks failed", safeError(error)); } }
     if (scheduled.getUTCHours() === 8 && scheduled.getUTCMinutes() === 25) await collectPostMetrics(env);
   },
 } satisfies ExportedHandler<Env>;
@@ -895,6 +897,9 @@ async function dashboard(env: Env): Promise<Response> {
   const stopped = await isEmergencyStopped(env);
   const autoMode = await booleanSetting(env, "auto_mode_enabled", true);
   const weekly = await weeklyStatsPayload(env);
+  const issues = await dashboardIssues(env, today.startUtc, today.endUtc);
+  const pipeline = await pipelineState(env);
+  const strandedFlowers = await strandedFlowerAssets(env);
   return json({ counts: { activities: Number(activities?.total ?? 0), unprocessedActivities: Number(activities?.pending ?? 0),
       inbox: Number(inbox?.total ?? 0), inboxPending: Number(inbox?.pending ?? 0), ...counts },
     nextPost: next ? { id: next.id, title: next.title || next.topic, scheduledAtUtc: next.scheduled_at_utc } : null,
@@ -906,6 +911,8 @@ async function dashboard(env: Env): Promise<Response> {
       deadlineAutopilot: await deadlineAutopilotStatus(env) },
     today: { published: Number(todayCounts?.published ?? 0), scheduled: Number(todayCounts?.scheduled ?? 0),
       issueCount: Number(todayCounts?.issues ?? 0) + Number(sourceIssues?.count ?? 0), weekly },
+    issues, pipeline,
+    strandedFlowers: { count: strandedFlowers.length, items: strandedFlowers.slice(0, 12), seasonalFlowers: seasonalFlowers(new Date().toISOString()) },
     aiUsage: { ...aiUsage, dailyLimit: limits.daily, batchLimit: limits.batch },
     emptyReason: Number(counts.pending ?? 0) > 0 ? null : Number(inbox?.pending ?? 0) === 0 ? "NO_NEW_MATERIAL" : "INBOX_WAITING_FOR_SELECTION" });
 }
@@ -1681,11 +1688,18 @@ async function sendTelegram(env: Env, title: string, body: string, url: string):
 async function collectGitHub(env: Env): Promise<{ collected: number; skipped: boolean; reason?: string }> {
   if (!env.GITHUB_USERNAME) return { collected: 0, skipped: true, reason: "GITHUB_USERNAME_NOT_CONFIGURED" };
   const now = new Date().toISOString(); const headers = new Headers({ accept: "application/vnd.github+json", "user-agent": "SocialAI-Collector" });
+  const limitedUntil = await settingValue(env, "github_rate_limit_until", "");
+  if (limitedUntil && Date.parse(limitedUntil) > Date.now()) return { collected: 0, skipped: true, reason: "GITHUB_RATE_LIMITED" };
   if (env.GITHUB_TOKEN) headers.set("authorization", `Bearer ${env.GITHUB_TOKEN}`);
   try {
     const endpoint = env.GITHUB_TOKEN ? "events" : "events/public";
     const response = await fetch(`https://api.github.com/users/${encodeURIComponent(env.GITHUB_USERNAME)}/${endpoint}?per_page=30`, { headers });
-    if (!response.ok) throw new Error(`GitHub HTTP ${response.status}`);
+    if (!response.ok) {
+      const failure = classifyGithubFailure(response.status, response.headers, Boolean(env.GITHUB_TOKEN));
+      if (failure.kind === "rate_limit" && failure.resetAtUtc) await putSetting(env, "github_rate_limit_until", failure.resetAtUtc);
+      throw new Error(failure.message);
+    }
+    await putSetting(env, "github_rate_limit_until", "");
     const events = await response.json() as Array<{ id: string; type: string; created_at: string; repo: { name: string }; public?: boolean; payload?: Record<string, unknown> }>;
     let collected = 0;
     const privateTerms = await blockedTerms(env);
@@ -2511,6 +2525,75 @@ async function booleanSetting(env: Env, key: string, fallback: boolean): Promise
   return row ? row.setting_value.toLowerCase() === "true" : fallback; }
 async function settingValue(env: Env, key: string, fallback: string): Promise<string> { const row = await env.DB.prepare("SELECT setting_value FROM system_settings WHERE setting_key=?").bind(key).first<{ setting_value: string }>();
   return row?.setting_value ?? fallback; }
+async function putSetting(env: Env, key: string, value: string): Promise<void> {
+  await env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,?,?)
+    ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`).bind(key, value, new Date().toISOString()).run();
+}
+
+interface DashboardIssue { kind: "source" | "candidate"; title: string; cause: string; action: string; reconnect: boolean; at: string | null; link: string | null; }
+async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Promise<DashboardIssue[]> {
+  const sources = await env.DB.prepare("SELECT source_type,last_error,last_attempt_at_utc FROM source_status WHERE last_error IS NOT NULL AND updated_at_utc>=?")
+    .bind(startUtc).all<{ source_type: string; last_error: string; last_attempt_at_utc: string | null }>();
+  const failed = await env.DB.prepare(`SELECT id,title,topic,last_publish_result,updated_at_utc FROM candidates WHERE deleted_at_utc IS NULL AND status='Failed'
+    AND updated_at_utc>=? AND updated_at_utc<? ORDER BY updated_at_utc DESC LIMIT 10`).bind(startUtc, endUtc)
+    .all<{ id: string; title: string | null; topic: string | null; last_publish_result: string | null; updated_at_utc: string }>();
+  return [
+    ...sources.results.map((row) => { const advice = sourceIssueAdvice(row.source_type, row.last_error);
+      return { kind: "source" as const, title: `${row.source_type} 수집 실패 · ${row.last_error.split(" · ")[0]}`, cause: advice.cause, action: advice.action,
+        reconnect: advice.reconnect, at: row.last_attempt_at_utc, link: advice.reconnect && row.source_type === "GitHub" ? "https://github.com/settings/personal-access-tokens/new" : null }; }),
+    ...failed.results.map((row) => ({ kind: "candidate" as const, title: `게시 실패 · ${row.title || row.topic || row.id}`,
+      cause: row.last_publish_result || "게시 중 오류가 발생했습니다.", action: "후보 관리 > 실패 탭에서 내용을 확인한 뒤 다시 승인하거나 건너뛰세요.",
+      reconnect: false, at: row.updated_at_utc, link: "/#write" })),
+  ];
+}
+
+async function pipelineState(env: Env): Promise<{ pending: number; approved: number; empty: boolean; emptySinceUtc: string | null }> {
+  const row = await env.DB.prepare(`SELECT SUM(CASE WHEN status='Pending' AND archived_at_utc IS NULL THEN 1 ELSE 0 END) pending,
+    SUM(CASE WHEN status='Approved' AND publication_state NOT IN ('Succeeded','Uncertain') THEN 1 ELSE 0 END) approved
+    FROM candidates WHERE deleted_at_utc IS NULL`).first<{ pending: number | null; approved: number | null }>();
+  const pending = Number(row?.pending ?? 0); const approved = Number(row?.approved ?? 0);
+  const since = await settingValue(env, "pipeline_empty_since", "");
+  return { pending, approved, empty: pending + approved === 0, emptySinceUtc: pending + approved === 0 && since ? since : null };
+}
+
+interface StrandedFlower { id: string; url: string; flowerName: string | null; status: string; createdAtUtc: string; }
+async function strandedFlowerAssets(env: Env): Promise<StrandedFlower[]> {
+  const cutoff = new Date(Date.now() - STRANDED_FLOWER_HOURS * 3600000).toISOString();
+  const rows = await env.DB.prepare(`SELECT m.id,m.public_token,m.flower_name,m.status,m.created_at_utc FROM media_assets m
+    WHERE m.deleted_at_utc IS NULL AND m.status IN ('Queued','Analyzed') AND m.created_at_utc<?
+    AND NOT EXISTS (SELECT 1 FROM platform_posts p, json_each(p.media_ids) j WHERE j.value=m.id AND p.status IN ('Scheduled','Publishing','Published','DryRun'))
+    ORDER BY m.created_at_utc DESC LIMIT 60`).bind(cutoff).all<{ id: string; public_token: string; flower_name: string | null; status: string; created_at_utc: string }>();
+  const base = (env as Env & { PUBLIC_BASE_URL?: string }).PUBLIC_BASE_URL ?? "";
+  return sortBySeason(rows.results.map((row) => ({ id: row.id, url: `${base}/media/${row.public_token}.jpg`, flowerName: row.flower_name, status: row.status, createdAtUtc: row.created_at_utc })), new Date().toISOString());
+}
+
+async function runHealthChecks(env: Env, context: ExecutionContext, now: Date): Promise<void> {
+  const today = kstDate(now);
+  const pipeline = await pipelineState(env);
+  if (!pipeline.empty) { if (await settingValue(env, "pipeline_empty_since", "")) await putSetting(env, "pipeline_empty_since", ""); }
+  else {
+    let since = await settingValue(env, "pipeline_empty_since", "");
+    if (!since) { since = now.toISOString(); await putSetting(env, "pipeline_empty_since", since); }
+    if (now.getTime() - Date.parse(since) >= PIPELINE_EMPTY_GRACE_MINUTES * 60000) {
+      await notify(env, `pipeline-empty-${today}`, "게시 후보가 없어요", "확인 필요·승인·예약 후보가 모두 0입니다. 자동으로 후보를 만들고 있어요. 확인 필요 탭에서 검토해주세요.",
+        "/#write", null, "PIPELINE_EMPTY", "warning");
+      if (await booleanSetting(env, "auto_mode_enabled", true) && await booleanSetting(env, "gap_filler_enabled", true) && !await isEmergencyStopped(env)) {
+        const refillEnv = { ...env, DEADLINE_AI_BYPASS: "1" } as Env;
+        await fillContentGap(refillEnv, context);
+      }
+    }
+  }
+  // Release photos whose queued post was cancelled/deleted, then alert on photos left without a schedule.
+  await env.DB.prepare(`UPDATE media_assets SET status='Analyzed' WHERE status='Queued' AND deleted_at_utc IS NULL
+    AND NOT EXISTS (SELECT 1 FROM platform_posts p, json_each(p.media_ids) j WHERE j.value=media_assets.id AND p.status IN ('Draft','Scheduled','Publishing','Published','DryRun','Failed'))`).run();
+  const stranded = await strandedFlowerAssets(env);
+  if (stranded.length > 0) {
+    const hint = stranded.slice(0, 3).map((item) => item.flowerName || "이름 미확인").join(", ");
+    await notify(env, `flower-stranded-${today}`, `꽃 사진 ${stranded.length}장이 예약 없이 대기 중`, `${hint} 등 · 홈에서 '선택한 사진으로 게시물 만들기'를 눌러 예약하세요.`,
+      "/#today", null, "FLOWER_STRANDED", "warning");
+  }
+}
+
 function kstDate(date: Date): string { return new Date(date.getTime() + 9 * 3600000).toISOString().slice(0, 10); }
 function kstDayBounds(date: Date): { startUtc: string; endUtc: string } {
   const startUtc = new Date(`${kstDate(date)}T00:00:00+09:00`).toISOString();

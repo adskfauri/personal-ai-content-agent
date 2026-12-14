@@ -2,6 +2,7 @@
 // Photos are resized in the browser (max 1440px JPEG) and stored in D1 so Instagram can fetch them
 // from a public, unguessable URL (/media/<token>.jpg). Move to R2 once it is enabled.
 import { InstagramPublisher, PlatformError, discoverInstagramAccount } from "./instagram";
+import { kstMonth, seasonalFlowers, seasonScore } from "./health";
 import { composeInstagramCaption, extractJsonObject, filterSeasonTags, idempotencyKey, isQuestionDay, kstSeason, nextPlatformSlot, parseFlowerCaption, retryDecision } from "./platform-queue";
 
 export interface FlowerEnv {
@@ -71,7 +72,8 @@ interface AssetRow { id: string; public_token: string; mime: string; width: numb
 function toAsset(row: AssetRow, base: string) {
   let vision: Record<string, unknown> = {}; try { vision = JSON.parse(row.vision_json) as Record<string, unknown>; } catch { /* ignore */ }
   return { id: row.id, url: `${base}/media/${row.public_token}.jpg`, width: row.width, height: row.height, bytes: row.bytes,
-    flowerName: row.flower_name, vision, note: row.note, status: row.status, createdAtUtc: row.created_at_utc };
+    flowerName: row.flower_name, vision, note: row.note, status: row.status, createdAtUtc: row.created_at_utc,
+    seasonScore: seasonScore(row.flower_name, new Date().toISOString()) };
 }
 
 // Public, unauthenticated image route used by Instagram/Pinterest to fetch media.
@@ -131,6 +133,7 @@ async function generateInstagramCaption(env: FlowerEnv, deps: FlowerDeps, assets
 본문은 한국어로만 쓴다. 일본어·중국어 문장이나 한자를 섞지 않는다(영어는 해시태그에서만).
 과장, 거짓 정보, 판매 유도는 쓰지 않는다. 꽃 이름이 확실하지 않으면 단정하지 말고 질문형으로 쓴다.
 계절 해시태그는 게시 시점 계절(${({ spring: "봄", summer: "여름", autumn: "가을", winter: "겨울" })[kstSeason(scheduledAtUtc)]}) 하나만 쓴다.
+이번 달(${kstMonth(scheduledAtUtc)}월) 제철 꽃: ${seasonalFlowers(scheduledAtUtc).join(", ")}. 사진 속 꽃이 이 목록에 있으면 제철이라는 점을 한 줄로 자연스럽게 살리고, 없으면 제철이라고 쓰지 않는다. 이 목록을 근거로 꽃 이름을 바꾸지 않는다.
 nameConfirmedByOwner가 true인 꽃 이름은 사람이 확인한 이름이므로 반드시 그 이름을 쓴다. 메모에 꽃 이름이 있으면 AI 추정보다 메모를 우선한다.
 촬영자(아내 등) 이야기나 "직접 찍은 사진" 같은 문구는 본문에 쓰지 않는다.
 해시태그는 한글과 영문을 섞어 15~25개(꽃 이름, 색, 계절, 꽃스타그램, flowerphotography 등).

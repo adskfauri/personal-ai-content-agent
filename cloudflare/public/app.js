@@ -123,8 +123,10 @@ async function loadHome() {
   $('#emergency-stop-button').textContent = stopped ? '자동 게시 다시 켜기' : '오늘 자동 게시 중지';
   const summary = $('#summary'); summary.replaceChildren();
   [['게시 완료', dashboard.today?.published], ['게시 예정', dashboard.today?.scheduled], ['문제', dashboard.today?.issueCount]].forEach(([label, value]) => {
-    const item = el('div', 'summary-item'); item.append(el('strong', '', String(value ?? 0)), el('span', '', label)); summary.append(item);
+    const isIssue = label === '문제'; const item = el(isIssue ? 'button' : 'div', `summary-item${isIssue && value ? ' clickable danger-border' : ''}`); item.append(el('strong', '', String(value ?? 0)), el('span', '', isIssue && value ? `${label} · 눌러서 보기` : label));
+    if (isIssue) { item.type = 'button'; item.addEventListener('click', () => openIssues(dashboard.issues || [])); } summary.append(item);
   });
+  renderHomeAlerts(dashboard);
   const next = $('#next-post'); next.replaceChildren();
   if (dashboard.nextPost) {
     next.append(el('strong', '', dashboard.nextPost.title), el('time', '', fmt(dashboard.nextPost.scheduledAtUtc)));
@@ -193,7 +195,7 @@ async function loadFlowers() {
     check.addEventListener('change', () => { check.checked ? state.flowerSelected.add(item.id) : state.flowerSelected.delete(item.id); card.classList.toggle('selected', check.checked); });
     const img = document.createElement('img'); img.src = item.url; img.loading = 'lazy'; img.alt = item.flowerName || '꽃 사진';
     const info = [item.vision?.color, item.vision?.mood].filter(Boolean).join(' · ');
-    const name = el('strong', '', `${item.flowerName || (item.status === 'AnalyzeFailed' ? '분석 실패' : '분석 대기')}${item.vision?.userCorrected ? ' ✓' : ''}`);
+    const name = el('strong', '', `${item.flowerName || (item.status === 'AnalyzeFailed' ? '분석 실패' : '분석 대기')}${item.vision?.userCorrected ? ' ✓' : ''}${item.seasonScore === 2 ? ' · 제철' : ''}`);
     const tools = el('div', 'flower-card-tools');
     const stop = handler => async event => { event.preventDefault(); event.stopPropagation(); await handler(); };
     const rename = button('이름 수정', () => {}, 'text-button'); rename.onclick = stop(async () => { const value = prompt('정확한 꽃 이름을 입력하세요. 캡션에 이 이름을 그대로 씁니다.', item.flowerName || ''); if (!value?.trim()) return; try { await api(`/api/flower/media/${item.id}`, { method: 'PUT', body: JSON.stringify({ flowerName: value.trim() }) }); toast('꽃 이름을 고쳤어요. 대기 중인 게시물은 "캡션 다시 만들기"를 눌러주세요.', 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } });
@@ -480,6 +482,34 @@ async function loadSchedule() { const data = await api('/api/schedule'); const t
 }
 async function loadHistory(page = 1) { const data = await api(`/api/publish-history?page=${page}&pageSize=20`); const target = $('#history-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '아직 게시 시도 기록이 없습니다.'));
   data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${ko(item.state)} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id) { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `예약 ${$('#schedule-list').querySelectorAll('.timeline-item').length}개 · 게시 시도 ${data.total}건`;
+}
+function openIssues(issues) {
+  const target = $('#issues-list'); target.replaceChildren();
+  if (!issues.length) target.append(el('p', 'muted', '오늘 기록된 문제가 없습니다. 이미 해결됐거나 다음 수집에서 정상화됐을 수 있어요.'));
+  issues.forEach(issue => { const row = el('article', 'compact-item'); row.append(el('strong', '', issue.title), el('p', '', `원인: ${issue.cause}`), el('p', '', `조치: ${issue.action}`));
+    if (issue.at) row.append(el('p', 'tiny-status', fmt(issue.at)));
+    if (issue.link) { const link = el('a', 'link-button', issue.reconnect ? '재연결(토큰 발급) 열기' : '이동'); link.href = issue.link; if (/^https?:/.test(issue.link)) { link.target = '_blank'; link.rel = 'noopener'; } else link.addEventListener('click', () => $('#issues-dialog').close()); row.append(link); }
+    target.append(row); });
+  $('#issues-dialog').showModal();
+}
+function renderHomeAlerts(dashboard) {
+  const box = $('#home-alerts'); box.replaceChildren(); const alerts = [];
+  const reconnect = (dashboard.issues || []).find(issue => issue.reconnect);
+  if (reconnect) { const card = el('div', 'warning'); card.append(el('strong', '', `${reconnect.title} — 재연결 필요`), el('p', '', reconnect.action)); const more = button('자세히', () => openIssues(dashboard.issues || []), 'text-button'); card.append(more); alerts.push(card); }
+  if (dashboard.pipeline?.empty) { const card = el('div', 'warning'); card.append(el('strong', '', '후보 없음 · 확인 필요/승인/예약이 모두 0개'),
+      el('p', '', dashboard.pipeline.emptySinceUtc ? `${fmt(dashboard.pipeline.emptySinceUtc)}부터 비어 있어요. 30분이 지나면 자동으로 후보를 만들어 확인 필요에 올립니다.` : '곧 자동 후보 생성을 시도합니다. 직접 글을 쓰거나 Inbox 소재를 선택해도 됩니다.'));
+    card.append(button('새 글 쓰기', () => { location.hash = '#write'; }, 'text-button')); alerts.push(card); }
+  const stranded = dashboard.strandedFlowers;
+  if (stranded?.count) { const card = el('div', 'notice flower-alert'); card.append(el('strong', '', `🌸 꽃 사진 ${stranded.count}장이 예약 없이 대기 중`),
+      el('p', '', `이번 달 제철: ${(stranded.seasonalFlowers || []).slice(0, 5).join(' · ')} — 제철 꽃 사진을 앞에 두고 1장을 미리 골라뒀어요.`));
+    const grid = el('div', 'flower-alert-grid'); const picked = new Set(stranded.items.slice(0, 1).map(item => item.id));
+    stranded.items.forEach(item => { const cell = el('label', `flower-card ${picked.has(item.id) ? 'selected' : ''}`); const check = document.createElement('input'); check.type = 'checkbox'; check.checked = picked.has(item.id);
+      check.addEventListener('change', () => { check.checked ? picked.add(item.id) : picked.delete(item.id); cell.classList.toggle('selected', check.checked); });
+      const img = document.createElement('img'); img.src = item.url; img.loading = 'lazy'; img.alt = item.flowerName || '꽃 사진'; cell.append(check, img, el('strong', '', item.flowerName || '이름 미확인')); grid.append(cell); });
+    const go = button('선택한 사진으로 게시물 만들기', async () => { const ids = [...picked]; if (!ids.length) return toast('게시할 사진을 선택해주세요.', 'danger');
+      try { const post = await api('/api/flower/posts', { method: 'POST', body: JSON.stringify({ platform: 'INSTAGRAM', mediaIds: ids.slice(0, 10) }) }); toast(`${fmt(post.scheduledAtUtc)} 인스타 게시 예약`, 'success'); await loadHome(); } catch (error) { toast(error.message, 'danger'); } }, 'primary wide');
+    card.append(grid, go); alerts.push(card); }
+  box.hidden = alerts.length === 0; box.append(...alerts);
 }
 async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); if ($('#notifications-dialog').open) return; items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { try { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); } catch {} row.classList.remove('unread'); if (!item.read_at_utc) { item.read_at_utc = 'read'; const badge = $('#notification-badge'); updateNotificationBadge(Math.max(0, Number(badge.textContent || 0) - 1)); } if (item.action_url) { $('#notifications-dialog').close(); location.hash = item.action_url.replace('/#', ''); } }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
 async function openSettings() {
