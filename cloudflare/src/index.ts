@@ -899,7 +899,7 @@ async function dashboard(env: Env): Promise<Response> {
   const weekly = await weeklyStatsPayload(env);
   const issues = await dashboardIssues(env, today.startUtc, today.endUtc);
   const pipeline = await pipelineState(env);
-  const strandedFlowers = await strandedFlowerAssets(env);
+  const strandedFlowers = await strandedFlowerAssets(env).catch((error: unknown) => { console.warn("Stranded flower check failed", safeError(error)); return [] as StrandedFlower[]; });
   return json({ counts: { activities: Number(activities?.total ?? 0), unprocessedActivities: Number(activities?.pending ?? 0),
       inbox: Number(inbox?.total ?? 0), inboxPending: Number(inbox?.pending ?? 0), ...counts },
     nextPost: next ? { id: next.id, title: next.title || next.topic, scheduledAtUtc: next.scheduled_at_utc } : null,
