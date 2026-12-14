@@ -497,7 +497,7 @@ function renderHomeAlerts(dashboard) {
   const reconnect = (dashboard.issues || []).find(issue => issue.reconnect);
   if (reconnect) { const card = el('div', 'warning'); card.append(el('strong', '', `${reconnect.title} — 재연결 필요`), el('p', '', reconnect.action)); const more = button('자세히', () => openIssues(dashboard.issues || []), 'text-button'); card.append(more); alerts.push(card); }
   if (dashboard.pipeline?.empty) { const card = el('div', 'warning'); card.append(el('strong', '', '후보 없음 · 확인 필요/승인/예약이 모두 0개'),
-      el('p', '', dashboard.pipeline.emptySinceUtc ? `${fmt(dashboard.pipeline.emptySinceUtc)}부터 비어 있어요. 30분이 지나면 자동으로 후보를 만들어 확인 필요에 올립니다.` : '곧 자동 후보 생성을 시도합니다. 직접 글을 쓰거나 Inbox 소재를 선택해도 됩니다.'));
+      el('p', '', dashboard.pipeline.emptySinceUtc ? `${fmt(dashboard.pipeline.emptySinceUtc)}부터 비어 있어요. 30분이 지나면 로컬 AI로(꺼져 있으면 Cloudflare) 후보를 만들어 확인 필요에 올립니다.` : '곧 자동 후보 생성을 시도합니다. 직접 글을 쓰거나 Inbox 소재를 선택해도 됩니다.'));
     card.append(button('새 글 쓰기', () => { location.hash = '#write'; }, 'text-button')); alerts.push(card); }
   const stranded = dashboard.strandedFlowers;
   if (stranded?.count) { const card = el('div', 'notice flower-alert'); card.append(el('strong', '', `🌸 꽃 사진 ${stranded.count}장이 예약 없이 대기 중`),

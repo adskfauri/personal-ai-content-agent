@@ -1807,6 +1807,12 @@ async function fillContentGap(env: Env, context: ExecutionContext): Promise<void
       await recordInputEvent(env, input.id, "AUTOPILOT_CANDIDATES_CREATED", { candidateIds: candidates.map((item) => item.id), sourceType: input.source_type });
       return;
     } catch (error) {
+      if (error instanceof LocalAiPendingError) {
+        // Local AI job queued: release the input so the next tick re-requests the same (cached) job and picks up the result.
+        await env.DB.prepare("UPDATE content_inputs SET processing_status='New',selected_at_utc=NULL,updated_at_utc=? WHERE id=?").bind(new Date().toISOString(), input.id).run();
+        await recordInputEvent(env, input.id, "AUTOPILOT_LOCAL_AI_PENDING", { jobId: error.jobId });
+        return;
+      }
       const message = safeError(error); const now = new Date().toISOString();
       await env.DB.prepare("UPDATE content_inputs SET processing_status='Error',last_error=?,updated_at_utc=? WHERE id=?").bind(message, now, input.id).run();
       await recordInputEvent(env, input.id, "AUTOPILOT_GENERATION_FAILED", { sourceType: input.source_type, error: message });
@@ -2429,6 +2435,11 @@ async function callAi(
       throw error;
     }
   }
+  // Empty-pipeline refill prefers the user's Local AI Agent; Cloudflare is used only if it is off/offline/failing.
+  if ((env as Env & { PREFER_LOCAL_AI?: string }).PREFER_LOCAL_AI === "1" && action !== "CONNECTION_TEST") {
+    try { return await generateWithLocalAiAgent(env, action, prompt, maxTokens, () => assertAiQuota(env), await settingValue(env, "local_ai_selected_model", "") || undefined); }
+    catch (error) { if (error instanceof LocalAiPendingError) throw error; console.warn("Preferred Local AI unavailable; using Cloudflare", safeError(error)); }
+  }
   try {
     const result = await runWithAiFallback(config.primary, config.fallback,
       (providerConfig, operation) => executeAiAttempt(env, providerConfig, action, prompt, context, operation, correlationId, maxTokens, config.primary.provider),
@@ -2575,10 +2586,10 @@ async function runHealthChecks(env: Env, context: ExecutionContext, now: Date): 
     let since = await settingValue(env, "pipeline_empty_since", "");
     if (!since) { since = now.toISOString(); await putSetting(env, "pipeline_empty_since", since); }
     if (now.getTime() - Date.parse(since) >= PIPELINE_EMPTY_GRACE_MINUTES * 60000) {
-      await notify(env, `pipeline-empty-${today}`, "게시 후보가 없어요", "확인 필요·승인·예약 후보가 모두 0입니다. 자동으로 후보를 만들고 있어요. 확인 필요 탭에서 검토해주세요.",
+      await notify(env, `pipeline-empty-${today}`, "게시 후보가 없어요", "확인 필요·승인·예약 후보가 모두 0입니다. 로컬 AI로 후보를 만들고 있어요(오프라인이면 Cloudflare). 확인 필요 탭에서 검토해주세요.",
         "/#write", null, "PIPELINE_EMPTY", "warning");
       if (await booleanSetting(env, "auto_mode_enabled", true) && await booleanSetting(env, "gap_filler_enabled", true) && !await isEmergencyStopped(env)) {
-        const refillEnv = { ...env, DEADLINE_AI_BYPASS: "1" } as Env;
+        const refillEnv = { ...env, DEADLINE_AI_BYPASS: "1", PREFER_LOCAL_AI: "1" } as Env;
         await fillContentGap(refillEnv, context);
       }
     }
