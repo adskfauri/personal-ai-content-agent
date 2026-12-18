@@ -15,6 +15,7 @@ import { routeGrowthStudio } from "./growth-studio";
 import { flowerQueueStatus, routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
+import { collectFollowers, collectInstagramPostMetrics, engagementScore, fillThreadsPermalinks, followerSeries, performancePromptHint, summarizePerformance } from "./metrics";
 import { QUEUE_WARNING_DAYS } from "./platform-queue";
 import { backoffActive, braveDecision, DEFAULT_BRAVE_LIMITS, daysUntil, EXPIRY_WARN_DAYS, parseGithubExpiry, rollBraveUsage, SOURCE_FAILURE_WARN_AT } from "./automation";
 import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
@@ -131,7 +132,9 @@ export default {
     try { await runDeadlineAutopilot(env, context, scheduled); } catch (error) { console.error("Deadline autopilot failed", safeError(error)); }
     if (scheduled.getUTCMinutes() % 30 === 0) await runAutopilot(env, context);
     if (scheduled.getUTCMinutes() % 10 === 5) { try { await runHealthChecks(env, context, scheduled); } catch (error) { console.error("Health checks failed", safeError(error)); } }
-    if (scheduled.getUTCMinutes() === 25) { try { await collectPostMetrics(env); } catch (error) { console.error("Metrics collection failed", safeError(error)); } }
+    if (scheduled.getUTCMinutes() === 25) { try { await collectPostMetrics(env); await fillThreadsPermalinks(env); } catch (error) { console.error("Metrics collection failed", safeError(error)); } }
+    // 매일 KST 23:40: 팔로워 추이와 인스타 게시물 성과 기록
+    if (scheduled.getUTCHours() === 14 && scheduled.getUTCMinutes() === 40) { try { await runDailyMetrics(env); } catch (error) { console.error("Daily metrics failed", safeError(error)); } }
     if (scheduled.getUTCMinutes() === 35) {
       try { await maintainTokens(rawEnv, (key, title, body) => notify(rawEnv, key, title, body, "/#home", null, "TOKEN_RECONNECT", "error")); }
       catch (error) { console.error("Token maintenance failed", safeError(error)); }
@@ -185,6 +188,9 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/inbox/process" && request.method === "POST") return processInboxItems(request, env, context);
   if (url.pathname === "/api/prompts" && request.method === "GET") return listPrompts(env);
   if (url.pathname === "/api/prompts" && request.method === "POST") return savePromptDraft(request, env);
+  if (url.pathname === "/api/metrics/followers" && request.method === "GET") return json({ series: await followerSeries(env, Math.min(180, positiveInt(url.searchParams.get("days"), 30))), labels: { THREADS: "Threads (개발)", IG_FLOWER: "인스타 · 오늘의 꽃", IG_DEV: "인스타 · 개발" } });
+  if (url.pathname === "/api/metrics/posts" && request.method === "GET") return metricsPosts(env);
+  if (url.pathname === "/api/metrics/collect" && request.method === "POST") return json(await runDailyMetrics(env));
   if (url.pathname === "/api/schedule" && request.method === "GET") return scheduleOverview(env);
   if (url.pathname === "/api/schedule/reorder" && request.method === "POST") return reorderThreadsSchedule(request, env);
   if (url.pathname === "/api/notifications/read-all" && request.method === "POST") return markAllNotificationsRead(request, env);
@@ -961,7 +967,9 @@ async function candidateDetail(id: string, env: Env): Promise<Response> {
   const events = await env.DB.prepare("SELECT * FROM candidate_events WHERE candidate_id=? ORDER BY created_at_utc DESC LIMIT 100").bind(id).all();
   const attempts = await env.DB.prepare("SELECT * FROM publication_attempts WHERE candidate_id=? ORDER BY started_at_utc DESC LIMIT 30").bind(id).all();
   const overrides = await env.DB.prepare("SELECT * FROM safety_overrides WHERE candidate_id=? ORDER BY override_at_utc DESC LIMIT 30").bind(id).all();
-  return json({ candidate, versions: versions.results, events: events.results, attempts: attempts.results,
+  const linkRow = await env.DB.prepare("SELECT permalink FROM candidates WHERE id=?").bind(id).first<{ permalink: string | null }>();
+  const performance = await env.DB.prepare("SELECT views,likes,replies,reposts,quotes,shares,fetched_at_utc FROM post_metrics WHERE candidate_id=? ORDER BY fetched_at_utc DESC LIMIT 1").bind(id).first();
+  return json({ candidate, permalink: linkRow?.permalink ?? null, performance: performance ?? null, versions: versions.results, events: events.results, attempts: attempts.results,
     overrides: overrides.results, privacy: { risk: candidate.risk, score: candidate.privacyScore } });
 }
 
@@ -1671,7 +1679,8 @@ async function publishThreadsReliable(text: string, attemptId: string, env: Env)
 
 async function generatePosts(env: Env, input: ContentInputRow, mode: string, style: string, instruction: string, desiredCount?: number): Promise<GeneratedPost[]> {
   const prompt = await loadPrompt(env, "THREADS_WRITE");
-  const writingStyle = await settingValue(env, "writing_style", "간결하고 자연스러운 개발자 학습 기록");
+  const performanceHint = performancePromptHint(await pillarPerformance(env).catch(() => []));
+  const writingStyle = `${await settingValue(env, "writing_style", "간결하고 자연스러운 개발자 학습 기록")}${performanceHint ? `\n${performanceHint}` : ""}`;
   const edits = await env.DB.prepare("SELECT original_content,edited_content FROM style_edits ORDER BY created_at_utc DESC LIMIT 3")
     .all<{ original_content: string; edited_content: string }>();
   const learnedStyle = edits.results.map((item, index) => `[수정 예시 ${index + 1}]\nAI 초안: ${item.original_content.slice(0, 600)}\n사용자 수정: ${item.edited_content.slice(0, 600)}`).join("\n\n");
@@ -2242,6 +2251,30 @@ function isTrustedSearchUrl(value: string): boolean {
   } catch { return false; }
 }
 
+async function runDailyMetrics(env: Env): Promise<Record<string, unknown>> {
+  const report = async (type: string, count: number, error: string | null, detail: string | null) => {
+    const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : undefined;
+    await updateSourceStatus(env, type, "Graph API", new Date().toISOString(), count, error, 0, detail, hint);
+  };
+  const followers = await collectFollowers(env, report); const posts = await collectInstagramPostMetrics(env, report);
+  return { followers, instagramPosts: posts };
+}
+async function metricsPosts(env: Env): Promise<Response> {
+  const threads = await env.DB.prepare(`SELECT c.id,COALESCE(c.title,c.topic) title,c.permalink,c.published_at_utc,m.views,m.likes,m.replies,m.reposts,m.quotes,m.shares
+    FROM candidates c JOIN post_metrics m ON m.candidate_id=c.id AND m.fetched_at_utc=(SELECT MAX(fetched_at_utc) FROM post_metrics WHERE candidate_id=c.id)
+    WHERE c.status='Published' AND c.deleted_at_utc IS NULL AND c.published_at_utc>=? ORDER BY c.published_at_utc DESC LIMIT 40`).bind(new Date(Date.now() - 30 * 86400000).toISOString()).all();
+  const instagram = await env.DB.prepare(`SELECT m.account,m.post_ref,m.reach,m.views,m.likes,m.comments,m.saves,m.shares,m.date_kst,p.permalink,substr(p.caption,1,40) title FROM platform_post_metrics m
+    LEFT JOIN platform_posts p ON p.external_id=m.post_ref WHERE m.date_kst=(SELECT MAX(date_kst) FROM platform_post_metrics x WHERE x.post_ref=m.post_ref) ORDER BY m.date_kst DESC LIMIT 40`).all();
+  return json({ threads: threads.results, instagram: instagram.results, pillarPerformance: await pillarPerformance(env) });
+}
+async function pillarPerformance(env: Env) {
+  const pillars = parsePillars(await settingValue(env, "content_pillars", ""));
+  const rows = await env.DB.prepare(`SELECT c.pillar,c.topic,c.title,c.content,m.likes,m.replies,m.reposts,m.quotes FROM candidates c
+    JOIN post_metrics m ON m.candidate_id=c.id AND m.fetched_at_utc=(SELECT MAX(fetched_at_utc) FROM post_metrics WHERE candidate_id=c.id)
+    WHERE c.status='Published' AND c.deleted_at_utc IS NULL AND c.published_at_utc>=?`).bind(new Date(Date.now() - 30 * 86400000).toISOString())
+    .all<{ pillar: string | null; topic: string; title: string | null; content: string; likes: number | null; replies: number | null; reposts: number | null; quotes: number | null }>();
+  return summarizePerformance(rows.results.map((row) => ({ pillar: row.pillar ?? classifyPillar(`${row.topic} ${row.title ?? ""} ${row.content}`, pillars), score: engagementScore(row) })));
+}
 async function collectPostMetrics(env: Env): Promise<void> {
   if (await sourceBackoff(env, "Threads Insights")) return;
   if (!env.THREADS_ACCESS_TOKEN) return;

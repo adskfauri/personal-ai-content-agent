@@ -34,3 +34,19 @@ describe("github expiry", () => {
   });
   it("counts days", () => expect(daysUntil("2026-12-28T00:00:00Z", new Date("2026-12-18T00:00:00Z"))).toBe(10));
 });
+
+import { engagementScore, explainGraphError, performancePromptHint, summarizePerformance } from "../src/metrics";
+describe("metrics helpers", () => {
+  it("explains permission errors", () => {
+    expect(explainGraphError(400, JSON.stringify({ error: { code: 10, message: "Application does not have permission" } }), "instagram_manage_insights")).toContain("instagram_manage_insights");
+    expect(explainGraphError(401, JSON.stringify({ error: { code: 190, message: "expired" } }), "x")).toContain("재발급");
+  });
+  it("summarizes pillar performance and builds a hint only with enough data", () => {
+    const summary = summarizePerformance([{ pillar: "A", score: 10 }, { pillar: "A", score: 20 }, { pillar: "B", score: 4 }, { pillar: null, score: 99 }]);
+    expect(summary[0]).toEqual({ name: "A", posts: 2, average: 15 });
+    expect(performancePromptHint(summary)).toBe("");
+    const many = summarizePerformance([...Array(4).fill({ pillar: "A", score: 10 }), ...Array(2).fill({ pillar: "B", score: 2 })]);
+    expect(performancePromptHint(many)).toContain("A 10점(4편)");
+    expect(engagementScore({ likes: 3, replies: 1, reposts: 1, quotes: 0 })).toBe(7);
+  });
+});

@@ -165,7 +165,7 @@ async function loadHome() {
   renderDeadline(dashboard.operations.deadlineAutopilot, dashboard.today);
   await loadTodayPending();
   await loadPlanning().catch(error => { $('#pillar-note').textContent = `주제 균형을 불러오지 못했습니다: ${error.message}`; });
-  updateAttention(dashboard.issues || []); renderSources(sources); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : !dashboard.operations.schedulerHealthy ? '자동 운영 확인 필요' : (dashboard.issues?.length ? `주의 · 문제 ${dashboard.issues.length}건` : '자동 운영 정상')} · ${fmt(new Date().toISOString())} 갱신`;
+  updateAttention(dashboard.issues || []); renderSources(sources); loadMetrics().catch(() => {}); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : !dashboard.operations.schedulerHealthy ? '자동 운영 확인 필요' : (dashboard.issues?.length ? `주의 · 문제 ${dashboard.issues.length}건` : '자동 운영 정상')} · ${fmt(new Date().toISOString())} 갱신`;
 }
 function renderDeadline(info, today) {
   const target = $('#deadline-status'); if (!info) { target.textContent = '서버 업데이트 후 표시됩니다.'; return; }
@@ -274,6 +274,24 @@ async function loadTodayPending() {
     const actions = el('div', 'card-actions'); actions.append(button('수정', () => editCandidatePrompt(candidate)), button('거절', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
     row.append(actions); target.append(row); });
   if (data.total > 3) target.append(el('p', 'muted', `외 ${data.total - 3}개`));
+}
+const SERIES_COLORS = { THREADS: '#8b7cff', IG_FLOWER: '#ff6fae', IG_DEV: '#65dfbf' };
+async function loadMetrics() {
+  const [followers, posts] = await Promise.all([api('/api/metrics/followers?days=30'), api('/api/metrics/posts')]);
+  const chart = $('#follower-chart'); chart.replaceChildren(); const keys = Object.keys(followers.series);
+  if (!keys.length) chart.append(el('p', 'muted', '아직 기록된 팔로워 수가 없어요. 매일 23:40(KST)에 수집하고, 권한이 막히면 위 수집 상태에 이유가 표시돼요.'));
+  else { const dates = [...new Set(keys.flatMap(key => followers.series[key].map(point => point.date)))].sort(); const values = keys.flatMap(key => followers.series[key].map(point => point.followers).filter(value => value !== null));
+    const min = Math.min(...values), max = Math.max(...values), span = Math.max(1, max - min), W = 320, H = 120, pad = 8;
+    const x = date => dates.length < 2 ? W / 2 : pad + (dates.indexOf(date) / (dates.length - 1)) * (W - pad * 2); const y = value => H - pad - ((value - min) / span) * (H - pad * 2);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', '팔로워 추이');
+    keys.forEach(key => { const points = followers.series[key].filter(point => point.followers !== null); if (!points.length) return;
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'polyline'); path.setAttribute('points', points.map(point => `${x(point.date)},${y(point.followers)}`).join(' ')); path.setAttribute('fill', 'none'); path.setAttribute('stroke', SERIES_COLORS[key] || '#999'); path.setAttribute('stroke-width', '2'); svg.append(path);
+      points.forEach(point => { const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle'); dot.setAttribute('cx', x(point.date)); dot.setAttribute('cy', y(point.followers)); dot.setAttribute('r', '2.5'); dot.setAttribute('fill', SERIES_COLORS[key] || '#999'); svg.append(dot); }); });
+    chart.append(svg); const legend = el('div', 'chip-list');
+    keys.forEach(key => { const last = followers.series[key].filter(point => point.followers !== null).at(-1); const chip = el('span', 'chip', `${followers.labels[key] || key} ${last ? `${last.followers.toLocaleString('ko-KR')}명` : '-'}`); chip.style.borderLeft = `4px solid ${SERIES_COLORS[key] || '#999'}`; legend.append(chip); }); chart.append(legend); }
+  const summary = $('#metrics-summary'); summary.replaceChildren();
+  if (posts.pillarPerformance?.length) summary.append(el('p', '', `주제별 평균 반응(30일): ${posts.pillarPerformance.map(item => `${item.name} ${item.average}점(${item.posts}편)`).join(' · ')}`));
+  if (posts.instagram?.length) summary.append(el('p', 'muted', `인스타 게시물 성과 ${posts.instagram.length}건 기록 · 최근 도달 ${posts.instagram[0].reach ?? '-'} · 좋아요 ${posts.instagram[0].likes ?? '-'}`));
 }
 function updateAttention(issues) { let chip = $('#attention-chip'); if (!chip) { chip = el('button', 'chip attention-chip'); chip.id = 'attention-chip'; chip.type = 'button'; $('#status-line').after(chip); chip.addEventListener('click', () => openIssues(state.dashboard?.issues || [])); }
   chip.hidden = !issues.length; chip.textContent = `주의 · 문제 ${issues.length}건`; }
@@ -491,6 +509,9 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   const QUALITY = { markdown: '마크다운 문법', internal_doc_title: '내부 문서 같은 제목', foreign_characters: '한자·외국어 문자 혼입', too_short: '너무 짧음', weekday_mismatch: '요일이 예약일과 다름' };
   const created = (detail.events || []).find(event => event.action === 'CREATED'); let qIssues = []; let dupTitle = false; try { const d = JSON.parse(created?.details || '{}'); qIssues = d.qualityIssues || []; dupTitle = Boolean(d.duplicateTitle); } catch {}
   if (qIssues.length || dupTitle) meta.append(el('p', 'danger', `확인 필요 사유: ${[...qIssues.map(item => QUALITY[item] || item), ...(dupTitle ? ['최근 30일 내 같은 제목'] : [])].join(' · ')} · 수정 후 저장하면 자동 게시 대상으로 돌아갑니다.`));
+  const perfSection = el('section', 'detail-section'); perfSection.append(el('h3', '', '성과 · 원문'));
+  if (detail.performance) perfSection.append(el('p', '', `조회 ${detail.performance.views ?? '-'} · 좋아요 ${detail.performance.likes ?? '-'} · 댓글 ${detail.performance.replies ?? '-'} · 리포스트 ${detail.performance.reposts ?? '-'} · 인용 ${detail.performance.quotes ?? '-'} (${fmt(detail.performance.fetched_at_utc)} 수집)`)); else perfSection.append(el('p', 'muted', candidate.status === 'Published' ? '아직 수집된 성과가 없어요.' : '게시 후 성과가 기록돼요.'));
+  if (detail.permalink) { const link = el('a', 'link-button', 'Threads에서 원문 보기'); link.href = detail.permalink; link.target = '_blank'; link.rel = 'noopener'; perfSection.append(link); }
   const attemptsSection = el('section', 'detail-section'); attemptsSection.append(el('h3', '', '게시 시도 이력'));
   const attempts = detail.attempts || [];
   if (!attempts.length) attemptsSection.append(el('p', 'muted', '기록 없음'));
@@ -501,7 +522,7 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   if (candidate.status === 'Approved') actions.append(button('시간 변경', () => schedulePrompt(candidate)), button('건너뛰기', () => candidateAction(candidate.id, 'skip')), button('지금 게시', () => publishNow(candidate), 'primary'));
   if (!candidate.deletedAtUtc && candidate.status !== 'Published' && candidate.publicationState !== 'Publishing') actions.append(button('삭제', () => confirm('휴지통으로 이동할까요?') && candidateAction(candidate.id, 'delete'), 'danger'));
   if (candidate.deletedAtUtc) actions.append(button('복원', () => candidateAction(candidate.id, 'restore'), 'primary'));
-  target.append(final, meta, raw, attemptsSection, history, actions);
+  target.append(final, meta, raw, perfSection, attemptsSection, history, actions);
 }
 const AI_CLICHES = [[/여러분/, '여러분'], [/해\s?보세요/, '~해보세요'], [/알아보겠습니다|알아볼까요|살펴보겠습니다/, '알아보겠습니다'], [/결론적으로|요약하자면|정리하자면/, '결론적으로'], [/중요합니다|매우 중요/, '중요합니다'], [/도움이 되(셨|었)?길/, '도움이 되길'], [/게임\s?체인저|혁신적인|획기적인/, '과장 표현'], [/어떻게 생각하시나요\?/, '억지 질문']];
 function updateInputCounter() { const length = [...$('#input-content').value].length; const limit = state.config?.threadsTextLimit || 800; const counter = $('#input-counter');
@@ -1347,3 +1368,4 @@ if (document.readyState === 'loading') {
 }
 $('#input-content').addEventListener('input', updateInputCounter);
 $('#flower-caption-save').addEventListener('click', async () => { try { await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ captionSections: { meaning: $('#cap-meaning').checked, care: $('#cap-care').checked, question: $('#cap-question').checked, hashtags: $('#cap-hashtags').checked }, captionExtra: $('#cap-extra').value, aiNoticeEnabled: $('#ai-notice-enabled').checked, aiNoticeText: $('#ai-notice-text').value }) }); toast('캡션 설정을 저장했어요.', 'success'); } catch (error) { toast(error.message, 'danger'); } });
+$('#metrics-refresh').addEventListener('click', async () => { try { toast('팔로워·성과를 수집하는 중…'); const result = await api('/api/metrics/collect', { method: 'POST', body: '{}' }); const bad = Object.entries(result.followers || {}).filter(([, value]) => value !== 'ok'); toast(bad.length ? `일부 수집 실패: ${bad.map(([key, value]) => `${key} ${value}`).join(' · ').slice(0, 160)}` : '수집했어요.', bad.length ? 'danger' : 'success'); await loadMetrics(); await loadHome(); } catch (error) { toast(error.message, 'danger'); } });

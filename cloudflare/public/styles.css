@@ -83,3 +83,4 @@ button.armed{outline:2px solid var(--danger);font-weight:700}
 .pinned-issues{display:grid;gap:7px;padding:10px;border:1px solid #ff747b66;border-radius:14px;background:#ff747b12}.compact-item.pinned{text-align:left}
 .compact-item.sev-warning strong.warning-text{color:#eac66d}.compact-item.unread{border-color:var(--accent)}
 .attention-chip{margin-top:6px;border:1px solid #ff747b66;background:#ff747b1c;color:#ff9ea3;font-weight:700}.attention-chip[hidden]{display:none}
+.follower-chart svg{width:100%;height:auto;background:#0f131a;border-radius:12px}
