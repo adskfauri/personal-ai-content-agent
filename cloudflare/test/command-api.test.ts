@@ -55,6 +55,7 @@ const migrationFiles = [
   "0014_disable_cloud_run_provider.sql",
   "0015_local_ai_model_catalog.sql",
   "0016_local_ai_job_agent_target.sql",
+  "0020_source_status_detail.sql",
 ];
 
 let connection: SqliteConnection;
