@@ -44,8 +44,13 @@ public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient worker
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
             catch (HttpRequestException)
             {
-                Console.Error.WriteLine("SocialAI Worker is unreachable; the Agent will retry. No prompt or key was logged.");
+                Console.Error.WriteLine($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] SocialAI Worker is unreachable or returned an error; the Agent will retry. No prompt or key was logged.");
                 await Task.Delay(TimeSpan.FromSeconds(Math.Min(60, settings.PollIntervalSeconds * 4)), cancellationToken);
+            }
+            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                Console.Error.WriteLine($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] poll timed out (no response from the Worker); the Agent will retry.");
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(60, settings.PollIntervalSeconds * 2)), cancellationToken);
             }
             catch (AgentAuthenticationException)
             {
@@ -67,6 +72,8 @@ public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient worker
         if (models is not null) request["models"] = models.Select(model => new
             { modelId = model.ModelId, sizeBytes = model.SizeBytes, modifiedAtUtc = model.ModifiedAtUtc }).ToArray();
         using var response = await PostAsync("api/local-ai/agent/poll", request, cancellationToken);
+        // 매 poll 결과를 한 줄로 남긴다(상태 코드·시각·Ollama 상태만. 키와 프롬프트는 기록하지 않는다).
+        Console.WriteLine($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] poll HTTP {(int)response.StatusCode} host={settings.ApiBaseUri.Host} agent={_agentId[..Math.Min(8, _agentId.Length)]} ollama={(runtimeError ?? "ready")} models={(models is null ? "-" : models.Count.ToString())}");
         if (response.StatusCode == HttpStatusCode.Unauthorized) throw new AgentAuthenticationException();
         if (!response.IsSuccessStatusCode) throw new HttpRequestException("SocialAI Agent poll failed with HTTP " + (int)response.StatusCode);
         var payload = await response.Content.ReadFromJsonAsync<PollResponse>(JsonOptions, cancellationToken);

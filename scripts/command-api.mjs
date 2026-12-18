@@ -41,9 +41,11 @@ try {
   process.exit(2);
 }
 
-const key = await localApiKey();
+// 우선순위: 개인 API 토큰(SOCIALAI_API_TOKEN, 권장) → 기존 정적 키(폐기 예정).
+const apiToken = process.env.SOCIALAI_API_TOKEN || '';
+const key = apiToken || await localApiKey();
 if (!key) {
-  process.stderr.write('PERSONAL_API_KEY를 환경변수 또는 cloudflare/.dev.vars에 설정하세요.\n');
+  process.stderr.write('SOCIALAI_API_TOKEN(권장) 또는 PERSONAL_API_KEY를 환경변수로 설정하세요.\n');
   process.exit(2);
 }
 
@@ -63,7 +65,7 @@ if (endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1', '::1'].include
 try {
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'X-SocialAI-Key': key },
+    headers: { 'content-type': 'application/json', ...(apiToken ? { Authorization: `Bearer ${apiToken}` } : { 'X-SocialAI-Key': key }) },
     body: JSON.stringify(payload),
   });
   const text = await response.text();

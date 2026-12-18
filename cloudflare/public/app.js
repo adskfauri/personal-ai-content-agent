@@ -165,7 +165,7 @@ async function loadHome() {
   renderDeadline(dashboard.operations.deadlineAutopilot, dashboard.today);
   await loadTodayPending();
   await loadPlanning().catch(error => { $('#pillar-note').textContent = `주제 균형을 불러오지 못했습니다: ${error.message}`; });
-  updateAttention(dashboard.issues || []); renderSources(sources); loadMetrics().catch(() => {}); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : !dashboard.operations.schedulerHealthy ? '자동 운영 확인 필요' : (dashboard.issues?.length ? `주의 · 문제 ${dashboard.issues.length}건` : '자동 운영 정상')} · ${fmt(new Date().toISOString())} 갱신`;
+  updateAttention(dashboard.issues || []); renderSources(sources); loadMetrics().catch(() => {}); loadComments().catch(() => {}); updateNotificationBadge(dashboard.operations.unreadNotifications); $('#status-line').textContent = `${stopped ? '오늘 자동 게시 중지' : !dashboard.operations.schedulerHealthy ? '자동 운영 확인 필요' : (dashboard.issues?.length ? `주의 · 문제 ${dashboard.issues.length}건` : '자동 운영 정상')} · ${fmt(new Date().toISOString())} 갱신`;
 }
 function renderDeadline(info, today) {
   const target = $('#deadline-status'); if (!info) { target.textContent = '서버 업데이트 후 표시됩니다.'; return; }
@@ -1369,3 +1369,45 @@ if (document.readyState === 'loading') {
 $('#input-content').addEventListener('input', updateInputCounter);
 $('#flower-caption-save').addEventListener('click', async () => { try { await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ captionSections: { meaning: $('#cap-meaning').checked, care: $('#cap-care').checked, question: $('#cap-question').checked, hashtags: $('#cap-hashtags').checked }, captionExtra: $('#cap-extra').value, aiNoticeEnabled: $('#ai-notice-enabled').checked, aiNoticeText: $('#ai-notice-text').value }) }); toast('캡션 설정을 저장했어요.', 'success'); } catch (error) { toast(error.message, 'danger'); } });
 $('#metrics-refresh').addEventListener('click', async () => { try { toast('팔로워·성과를 수집하는 중…'); const result = await api('/api/metrics/collect', { method: 'POST', body: '{}' }); const bad = Object.entries(result.followers || {}).filter(([, value]) => value !== 'ok'); toast(bad.length ? `일부 수집 실패: ${bad.map(([key, value]) => `${key} ${value}`).join(' · ').slice(0, 160)}` : '수집했어요.', bad.length ? 'danger' : 'success'); await loadMetrics(); await loadHome(); } catch (error) { toast(error.message, 'danger'); } });
+async function loadComments() {
+  const data = await api('/api/comments'); const list = $('#comment-list'); list.replaceChildren();
+  $('#comment-unsupported').textContent = `API로 할 수 없는 것: ${data.unsupported.join(' · ')}`;
+  if (!data.comments.length) { list.append(el('p', 'muted', '확인할 새 댓글이 없어요.')); return; }
+  data.comments.forEach(item => {
+    const card = el('div', 'compact-item'); card.append(el('strong', '', `${item.category === 'NOTIFY_ONLY' ? '⚠ 문의·구매·협업 · ' : ''}@${item.author || '?'} · ${item.postTitle || ''}`.slice(0, 80)), el('p', '', item.text));
+    if (item.lastError) card.append(el('p', 'warning', item.lastError));
+    const area = document.createElement('textarea'); area.rows = 2; area.maxLength = 300; area.value = item.draftReply || ''; area.placeholder = item.category === 'NOTIFY_ONLY' ? '문의성 댓글은 직접 쓴 답글만 보낼 수 있어요' : '답글을 쓰거나 초안을 고치세요'; card.append(area);
+    const row = el('div', 'button-row'); const send = el('button', 'primary', '승인하고 답글 보내기'); const skip = el('button', 'secondary', '무시');
+    send.type = skip.type = 'button';
+    send.addEventListener('click', async () => { const text = area.value.trim(); if (!text) { toast('답글 내용을 입력하세요.', 'danger'); return; } if (!confirm(`@${item.author || ''}에게 이 답글을 보낼까요?\n\n${text}`)) return; try { await api(`/api/comments/${encodeURIComponent(item.id)}/approve`, { method: 'POST', body: JSON.stringify({ text }) }); toast('답글을 보냈어요.', 'success'); await loadComments(); } catch (error) { toast(error.message, 'danger'); await loadComments(); } });
+    skip.addEventListener('click', async () => { await api(`/api/comments/${encodeURIComponent(item.id)}/ignore`, { method: 'POST', body: '{}' }); await loadComments(); });
+    row.append(send, skip); card.append(row); list.append(card);
+  });
+}
+$('#comments-refresh').addEventListener('click', async () => { try { toast('댓글을 확인하는 중…'); const result = await api('/api/comments/collect', { method: 'POST', body: '{}' }); const errors = Object.entries(result.errors || {}); toast(errors.length ? `일부 실패: ${errors.map(([key, value]) => `${key} ${value}`).join(' · ').slice(0, 160)}` : `새 댓글 ${result.newComments}건`, errors.length ? 'danger' : 'success'); await loadComments(); await loadHome(); } catch (error) { toast(error.message, 'danger'); } });
+async function loadTokens() {
+  const data = await api('/api/tokens'); const list = $('#token-list'); list.replaceChildren();
+  if (!data.tokens.length) list.append(el('p', 'muted', '발급된 토큰이 없어요.'));
+  data.tokens.forEach(token => {
+    const dead = token.revokedAtUtc || Date.parse(token.expiresAtUtc) <= Date.now(); const card = el('div', 'compact-item');
+    card.append(el('strong', '', `${token.name} · ${token.prefix}…${dead ? ' (폐기/만료)' : ''}`), el('p', 'muted', `범위 ${token.scopes.join(', ')} · 만료 ${fmt(token.expiresAtUtc)} · 마지막 사용 ${token.lastUsedAtUtc ? fmt(token.lastUsedAtUtc) : '없음'}${token.revokeAfterUtc ? ` · 교체됨(${fmt(token.revokeAfterUtc)}까지 유효)` : ''}`));
+    if (!dead) { const row = el('div', 'button-row'); const rotate = el('button', 'secondary', '교체'); const revoke = el('button', 'secondary', '폐기'); rotate.type = revoke.type = 'button';
+      rotate.addEventListener('click', async () => { const created = await api(`/api/tokens/${token.id}/rotate`, { method: 'POST', body: '{}' }); showNewToken(created.token); await loadTokens(); });
+      revoke.addEventListener('click', async () => { if (!confirm('이 토큰을 폐기할까요? 바로 사용할 수 없게 돼요.')) return; await api(`/api/tokens/${token.id}/revoke`, { method: 'POST', body: '{}' }); await loadTokens(); });
+      row.append(rotate, revoke); card.append(row); }
+    list.append(card);
+  });
+  const sk = data.staticKey; const phaseText = { full: '정상 사용 중', read_only: '읽기 전용으로 전환됨', disabled: '차단됨' }[sk.phase];
+  $('#static-key-note').textContent = sk.demoteAtUtc ? `기존 정적 키: ${phaseText} · 읽기 전용 ${fmt(sk.demoteAtUtc)} · 완전 차단 ${fmt(sk.sunsetAtUtc)}` : '기존 정적 키: 첫 토큰을 발급하면 14일 뒤 읽기 전용, 30일 뒤 차단 일정이 시작돼요.';
+  const audit = $('#audit-list'); audit.replaceChildren(); data.audit.forEach(row => audit.append(el('p', 'tiny-status', `${fmt(row.t)} · ${row.actor} · ${row.method} ${row.path} → ${row.status}`)));
+}
+function showNewToken(value) { $('#token-new').hidden = false; $('#token-new-value').value = value; }
+$('#token-issue').addEventListener('click', async () => {
+  const scopes = [...document.querySelectorAll('.token-scope')].filter(box => box.checked).map(box => box.value); const name = $('#token-name').value.trim();
+  if (!name || !scopes.length) { toast('이름과 범위를 하나 이상 선택하세요.', 'danger'); return; }
+  if (scopes.some(scope => scope !== 'schedule:read') && !confirm(`쓰기 권한(${scopes.filter(scope => scope !== 'schedule:read').join(', ')})이 포함된 토큰을 발급할까요?`)) return;
+  try { const created = await api('/api/tokens', { method: 'POST', body: JSON.stringify({ name, scopes, days: Number($('#token-days').value) || 90 }) }); showNewToken(created.token); $('#token-name').value = ''; await loadTokens(); } catch (error) { toast(error.message, 'danger'); }
+});
+$('#token-copy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#token-new-value').value); toast('복사했어요.', 'success'); } catch { $('#token-new-value').select(); toast('직접 복사하세요.'); } });
+document.getElementById('settings-dialog').addEventListener('close', () => { $('#token-new-value').value = ''; $('#token-new').hidden = true; });
+$('#settings-button').addEventListener('click', () => { loadTokens().catch(() => {}); });

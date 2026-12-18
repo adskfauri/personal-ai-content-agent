@@ -10,18 +10,20 @@ import {
   type ContentScoreBreakdown, type GenerationType, type RiskLevel,
 } from "./core";
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
-import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
+import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, hasSession, logout, startGoogleLogin, type AuthEnv } from "./auth";
+import { authenticateBearer, commandScope, handleTokenManagement, idempotencyReplay, idempotencyStore, rateLimited, recordAudit, requiredScope } from "./api-tokens";
 import { routeGrowthStudio } from "./growth-studio";
 import { flowerQueueStatus, routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
+import { collectComments, sendCommentReply } from "./comments";
 import { collectFollowers, collectInstagramPostMetrics, engagementScore, fillThreadsPermalinks, followerSeries, performancePromptHint, summarizePerformance } from "./metrics";
 import { QUEUE_WARNING_DAYS } from "./platform-queue";
 import { backoffActive, braveDecision, DEFAULT_BRAVE_LIMITS, daysUntil, EXPIRY_WARN_DAYS, parseGithubExpiry, rollBraveUsage, SOURCE_FAILURE_WARN_AT } from "./automation";
 import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
-import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
+import { localAiAgentOnline, localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
   generateWithLocalAiAgent, LocalAiJobFailedError, LocalAiPendingError, LocalAiUnavailableError } from "./local-ai";
 
 interface Env extends AuthEnv {
@@ -101,6 +103,10 @@ export default {
           threadsAttachmentLimit: THREADS_ATTACHMENT_TEXT_LIMIT,
           scheduleDelayNotice: "예약 시각 이후 다음 1분 Cron에서 처리되며 실행 지연이 있을 수 있습니다." });
       }
+      if (url.pathname === "/api/commands" || url.pathname.startsWith("/api/")) {
+        const bearerResponse = await handleBearerRequest(request, env, context, url);
+        if (bearerResponse) return bearerResponse;
+      }
       if (url.pathname === "/api/commands") {
         if (request.method !== "POST") return json({ error: "method_not_allowed", allowed: ["POST"] }, 405);
         if (!(await authorizeCommandRequest(request, env))) return json({ error: "unauthorized" }, 401);
@@ -111,6 +117,11 @@ export default {
         const collectorRoute = url.pathname === "/api/activities" || url.pathname === "/api/sources/report";
         if (!(await authorizeRequest(request, env, collectorRoute))) return json({ error: "unauthorized" }, 401);
         if (request.method !== "GET" && !sameOriginOrNonBrowser(request, url)) return json({ error: "origin_not_allowed" }, 403);
+        if (url.pathname.startsWith("/api/tokens")) { // 토큰 관리는 로그인 세션에서만
+          if (!(await hasSession(request, env))) return json({ error: "session_required" }, 403);
+          const managed = await handleTokenManagement(request, env, url);
+          if (managed) return managed;
+        }
         return handleApi(request, env, context, url);
       }
       return withAssetSecurity(await env.ASSETS.fetch(request));
@@ -134,6 +145,7 @@ export default {
     if (scheduled.getUTCMinutes() % 10 === 5) { try { await runHealthChecks(env, context, scheduled); } catch (error) { console.error("Health checks failed", safeError(error)); } }
     if (scheduled.getUTCMinutes() === 25) { try { await collectPostMetrics(env); await fillThreadsPermalinks(env); } catch (error) { console.error("Metrics collection failed", safeError(error)); } }
     // 매일 KST 23:40: 팔로워 추이와 인스타 게시물 성과 기록
+    if (scheduled.getUTCMinutes() % 10 === 7) { try { await runCommentCollection(env); } catch (error) { console.error("Comment collection failed", safeError(error)); } }
     if (scheduled.getUTCHours() === 14 && scheduled.getUTCMinutes() === 40) { try { await runDailyMetrics(env); } catch (error) { console.error("Daily metrics failed", safeError(error)); } }
     if (scheduled.getUTCMinutes() === 35) {
       try { await maintainTokens(rawEnv, (key, title, body) => notify(rawEnv, key, title, body, "/#home", null, "TOKEN_RECONNECT", "error")); }
@@ -191,6 +203,10 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/metrics/followers" && request.method === "GET") return json({ series: await followerSeries(env, Math.min(180, positiveInt(url.searchParams.get("days"), 30))), labels: { THREADS: "Threads (개발)", IG_FLOWER: "인스타 · 오늘의 꽃", IG_DEV: "인스타 · 개발" } });
   if (url.pathname === "/api/metrics/posts" && request.method === "GET") return metricsPosts(env);
   if (url.pathname === "/api/metrics/collect" && request.method === "POST") return json(await runDailyMetrics(env));
+  if (url.pathname === "/api/comments" && request.method === "GET") return listComments(env);
+  if (url.pathname === "/api/comments/collect" && request.method === "POST") return json(await runCommentCollection(env));
+  const commentAction = url.pathname.match(/^\/api\/comments\/([^/]+)\/(approve|ignore)$/);
+  if (commentAction && request.method === "POST") return commentDecision(decodeURIComponent(commentAction[1] ?? ""), commentAction[2] as "approve" | "ignore", request, env);
   if (url.pathname === "/api/schedule" && request.method === "GET") return scheduleOverview(env);
   if (url.pathname === "/api/schedule/reorder" && request.method === "POST") return reorderThreadsSchedule(request, env);
   if (url.pathname === "/api/notifications/read-all" && request.method === "POST") return markAllNotificationsRead(request, env);
@@ -225,6 +241,8 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   const detail = url.pathname.match(/^\/api\/candidates\/([^/]+)$/);
   if (detail && request.method === "GET") return candidateDetail(decodeURIComponent(detail[1] ?? ""), env);
   if (detail && request.method === "PUT") return editCandidate(decodeURIComponent(detail[1] ?? ""), request, env);
+  const retryRoute = url.pathname.match(/^\/api\/candidates\/([^/]+)\/retry$/);
+  if (retryRoute && request.method === "POST") return retryFailedCandidate(decodeURIComponent(retryRoute[1] ?? ""), request, env, context);
   const action = url.pathname.match(/^\/api\/candidates\/([^/]+)\/(approve|cancel-approval|reject|skip|rewrite-preview|schedule|cancel-schedule|delete|restore|publish-now)$/);
   if (action && request.method === "POST") {
     const id = decodeURIComponent(action[1] ?? "");
@@ -1487,6 +1505,14 @@ async function curate(env: Env, context: ExecutionContext): Promise<number> {
   return created;
 }
 
+
+/** 실패한 게시물만 다시 시도한다. 게시됨·불확실·진행 중이면 중복 게시를 막기 위해 거부한다. */
+async function retryFailedCandidate(id: string, request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
+  if (candidate.status === "Published" || ["Publishing", "Succeeded", "Uncertain"].includes(candidate.publicationState)) return json({ error: "candidate_already_published_or_uncertain" }, 409);
+  if (candidate.status !== "Failed" && candidate.publicationState !== "Failed") return json({ error: "candidate_not_failed" }, 409);
+  return publishNow(id, jsonRequest(request, { confirm: true }), env, context, false);
+}
 async function publishNow(id: string, request: Request, env: Env, context: ExecutionContext, dashboardRequest = false): Promise<Response> {
   const body = await readJson<{ confirm?: boolean; safetyOverride?: boolean; reviewedVersion?: number }>(request); if (body?.confirm !== true) return json({ error: "explicit_confirmation_required" }, 400);
   if (await isEmergencyStopped(env)) return json({ error: "automation_paused_today" }, 409);
@@ -1740,7 +1766,7 @@ async function compose(env: Env, source: string[], purpose: string, style = "nat
   return cleaned.sanitizedContent;
 }
 
-const REPEAT_SUPPRESSED_TYPES = new Set(["SOURCE_FAILING", "FLOWER_STRANDED", "FLOWER_QUEUE_LOW", "PIPELINE_EMPTY", "THREADS_INSIGHTS_AUTH"]);
+const REPEAT_SUPPRESSED_TYPES = new Set(["SOURCE_FAILING", "FLOWER_STRANDED", "FLOWER_QUEUE_LOW", "PIPELINE_EMPTY", "THREADS_INSIGHTS_AUTH", "AI_STOPPED"]);
 async function notify(env: Env, dedupeKey: string, title: string, body: string, url: string, candidateId: string | null, type: string, severity: string,
   actions: Array<{ action: string; title: string }> = []): Promise<void> {
   // 같은 경고가 매일 반복되지 않도록, 반복성 알림은 같은 종류·제목이면 72시간 동안 한 번만 만든다.
@@ -2251,6 +2277,33 @@ function isTrustedSearchUrl(value: string): boolean {
   } catch { return false; }
 }
 
+
+async function runCommentCollection(env: Env) {
+  return collectComments(env, {
+    report: async (type, count, error, detail) => {
+      const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : undefined;
+      await updateSourceStatus(env, type, "Graph API", new Date().toISOString(), count, error, 0, detail, hint);
+    },
+    notify: (key, title, body, severity, type) => notify(env, key, title, body, "/#home", null, type, severity),
+    draft: async (text, postTitle) => {
+      const prompt = ["다음은 개발자(8년차) 계정의 게시물에 달린 댓글이다. 한국어로 따뜻하고 짧게(100자 이내) 답글 초안 하나만 쓴다.", "과장·홍보·링크·구매 유도는 금지하고, 댓글에 없는 사실은 만들지 않는다.", `게시물: ${postTitle.slice(0, 60)}`, `댓글: ${text.slice(0, 300)}`].join("\n");
+      const reply = (await callAi(env, "COMMENT_REPLY_DRAFT", prompt, {}, 200)).trim().replace(/^["“]|["”]$/g, "");
+      return reply && reply.length <= 300 ? reply : null;
+    },
+  });
+}
+async function listComments(env: Env): Promise<Response> {
+  const rows = await env.DB.prepare(`SELECT id,platform,account,post_title postTitle,author,text,created_at_utc createdAtUtc,category,status,draft_reply draftReply,last_error lastError
+    FROM comments WHERE status IN ('New','DraftReady','NotifyOnly') ORDER BY detected_at_utc DESC LIMIT 50`).all();
+  return json({ comments: rows.results, unsupported: ["댓글 좋아요 — API 미제공", "남의 게시물 댓글·좋아요·팔로우 — 정책상 구현하지 않음"] });
+}
+async function commentDecision(id: string, decision: "approve" | "ignore", request: Request, env: Env): Promise<Response> {
+  if (decision === "ignore") { await env.DB.prepare("UPDATE comments SET status='Ignored' WHERE id=?").bind(id).run(); return json({ ignored: true }); }
+  const body = await readJson<{ text?: string }>(request); const text = (body?.text ?? "").trim();
+  if (!text || text.length > 300) return json({ error: "reply_text_required_max_300" }, 400);
+  const result = await sendCommentReply(env, id, text);
+  return json(result, result.ok ? 200 : result.error === "not_found" ? 404 : 502);
+}
 async function runDailyMetrics(env: Env): Promise<Record<string, unknown>> {
   const report = async (type: string, count: number, error: string | null, detail: string | null) => {
     const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : undefined;
@@ -2628,7 +2681,10 @@ async function callAi(
       && error instanceof AiProviderError && error.provider === "CLOUDFLARE_WORKERS_AI"
       && await booleanSetting(env, "cloudflare_overflow_to_local_ai", false) && await booleanSetting(env, "local_ai_enabled", false)) {
       const localModel = await settingValue(env, "local_ai_selected_model", "");
-      if (localModel) {
+      if (!(await localAiAgentOnline(env))) {
+        // 로컬도 죽어 있으면 큐에 쌓지 않고 멈춘다. 알림만 보낸다.
+        await notify(env, `ai-stopped:${kstDateOf(new Date())}`, "AI 생성 중단 · Local AI 오프라인", "Cloudflare AI 한도/오류로 Local AI로 넘기려 했지만 Agent가 오프라인이라 생성을 멈췄어요. 원문은 보존돼요.", "/#settings", null, "AI_STOPPED", "high");
+      } else if (localModel) {
         console.warn("Workers AI failed; overflowing to Local AI Agent", action);
         try { return await generateWithLocalAiAgent(env, action, prompt, maxTokens, () => assertAiQuota(env), localModel); }
         catch (localError) { if (localError instanceof LocalAiPendingError) throw localError; console.warn("Local AI overflow failed", safeError(localError)); }
@@ -2681,6 +2737,33 @@ function canonicalSourceType(value: string): string { const source = value.trim(
 function normalizeMode(value?: string): "Summary" | "Threads" | "Split" | "Direct" | null { const mode = (value || "Threads").toLowerCase();
   if (mode === "summary") return "Summary"; if (mode === "threads") return "Threads"; if (mode === "split") return "Split"; if (mode === "direct") return "Direct"; return null; }
 function positiveInt(value: string | null, fallback: number): number { const parsed = Number.parseInt(value || "", 10); return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback; }
+
+/** Authorization: Bearer sai_… 요청 처리: 범위 검사, 속도 제한, Idempotency-Key, 감사 로그. 토큰 요청이 아니면 null. */
+async function handleBearerRequest(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response | null> {
+  const header = request.headers.get("authorization") ?? "";
+  if (!/^Bearer\s+sai_/i.test(header)) return null;
+  if (url.pathname.startsWith("/api/tokens") || url.pathname.startsWith("/api/auth")) { await recordAudit(env, request, "invalid", null, 403); return json({ error: "session_required" }, 403); }
+  const auth = await authenticateBearer(request, env);
+  if (!auth) { await recordAudit(env, request, "invalid", null, 401); return json({ error: "unauthorized" }, 401); }
+  const actor = `token:${auth.prefix}`; const finish = async (response: Response) => { await recordAudit(env, request, actor, auth.id, response.status); return response; };
+  if (await rateLimited(env, auth.id)) return finish(json({ error: "rate_limited", limitPerMinute: 60 }, 429));
+  if (request.method !== "GET" && !sameOriginOrNonBrowser(request, url)) return finish(json({ error: "origin_not_allowed" }, 403));
+  let bodyText = ""; let scope = requiredScope(request.method, url.pathname);
+  if (request.method !== "GET" && request.method !== "HEAD") bodyText = await request.clone().text();
+  if (url.pathname === "/api/commands") {
+    if (request.method !== "POST") return finish(json({ error: "method_not_allowed" }, 405));
+    let intent: string | undefined; try { const body = JSON.parse(bodyText) as { intent?: string; command?: { intent?: string } }; intent = body.command?.intent ?? body.intent; } catch { /* 아래에서 거부 */ }
+    scope = commandScope(intent);
+  }
+  if (!scope) return finish(json({ error: "session_only_action" }, 403));
+  if (!auth.scopes.includes(scope)) return finish(json({ error: "insufficient_scope", required: scope, granted: auth.scopes }, 403));
+  const key = request.headers.get("idempotency-key")?.slice(0, 120);
+  const signature = key ? await sha256(`${request.method} ${url.pathname}${url.search}\n${bodyText}`) : "";
+  if (key) { const replay = await idempotencyReplay(env, auth.id, key, signature); if (replay) return finish(replay); }
+  const response = url.pathname === "/api/commands" ? await handleCommands(request, env, context) : await handleApi(request, env, context, url);
+  if (key && request.method !== "GET") await idempotencyStore(env, auth.id, key, signature, response);
+  return finish(response);
+}
 async function authorize(request: Request, env: Env, collectorAllowed: boolean): Promise<boolean> { const supplied = request.headers.get("X-SocialAI-Key") ?? "";
   if (!supplied) return false; const suppliedHash = await sha256(supplied); const expected = collectorAllowed ? [env.ADMIN_KEY, env.COLLECTOR_KEY] : [env.ADMIN_KEY];
   for (const value of expected.filter(Boolean)) if ((await sha256(value)) === suppliedHash) return true; return false; }
@@ -2731,6 +2814,8 @@ async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Prom
   for (const row of metaRows.results) { try { const meta = JSON.parse(row.meta_json) as { tokenExpiresAtUtc?: string | null }; const left = daysUntil(meta.tokenExpiresAtUtc);
     if (left !== null && left < EXPIRY_WARN_DAYS) expiryIssues.push({ kind: "source", title: `${row.source_type} 토큰 만료 ${left <= 0 ? "됨" : `D-${Math.ceil(left)}`}`, cause: `토큰 만료일 ${meta.tokenExpiresAtUtc}`,
       action: "새 토큰을 발급해 production 환경 비밀값(SOCIALAI_GITHUB_TOKEN)을 교체하세요.", reconnect: true, at: null, link: "https://github.com/settings/personal-access-tokens/new" }); } catch { /* ignore */ } }
+  const apiAnomaly = await env.DB.prepare("SELECT COUNT(*) n FROM audit_log WHERE status IN (401,403,429) AND created_at_utc>?").bind(new Date(Date.now() - 3600_000).toISOString()).first<{ n: number }>().catch(() => null);
+  if (Number(apiAnomaly?.n ?? 0) >= 10) expiryIssues.push({ kind: "source", title: `API 토큰 비정상 요청 ${apiAnomaly!.n}건 (최근 1시간)`, cause: "거부(401/403/429)된 API 요청이 짧은 시간에 몰렸어요.", action: "설정의 API 토큰 화면에서 감사 로그를 확인하고, 의심되면 토큰을 폐기하세요.", reconnect: false, at: null, link: null });
   return [
     ...tokenIssues, ...expiryIssues,
     ...sources.results.map((row) => { const advice = sourceIssueAdvice(row.source_type, row.last_error);

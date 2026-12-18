@@ -522,6 +522,13 @@ async function readInstalledModels(env: LocalAiEnv, agentId?: string): Promise<I
   return rows.results.map((row) => ({ modelId: row.model_id, sizeBytes: row.size_bytes, modifiedAtUtc: row.modified_at_utc }));
 }
 
+/** 활성 Agent가 90초 안에 신호를 보냈고 Ollama가 준비 상태인지. 오프라인이면 작업을 큐에 쌓지 않고 멈추기 위해 사용한다. */
+export async function localAiAgentOnline(env: LocalAiEnv): Promise<boolean> {
+  const id = await readActiveAgentId(env); if (!id) return false;
+  const row = await env.DB.prepare("SELECT last_seen_utc,runtime_ready FROM local_ai_agents WHERE agent_id=?").bind(id).first<{ last_seen_utc: string; runtime_ready: number }>();
+  return Boolean(row && row.runtime_ready === 1 && Date.now() - Date.parse(row.last_seen_utc) <= 90_000);
+}
+
 async function readActiveAgentId(env: LocalAiEnv): Promise<string | null> {
   const configured = await readSetting(env, "local_ai_active_agent_id", "");
   if (configured) return configured;

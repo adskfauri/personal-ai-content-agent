@@ -1,4 +1,5 @@
 import { json, sha256 } from "./core";
+import { staticKeyStatus } from "./api-tokens";
 
 export interface AuthEnv {
   DB: D1Database;
@@ -22,7 +23,10 @@ interface GoogleClaims {
 
 const SESSION_COOKIE = "socialai_session";
 const STATE_COOKIE = "socialai_oauth_state";
-const SESSION_SECONDS = 7 * 24 * 60 * 60;
+// 세션은 사용할 때마다 연장되는 30일 슬라이딩 방식이고, 최초 로그인 후 90일이 지나면 반드시 다시 로그인한다.
+const SESSION_SECONDS = 30 * 24 * 60 * 60;
+const SESSION_HARD_CAP_SECONDS = 90 * 24 * 60 * 60;
+const SESSION_EXTEND_AFTER_MS = 24 * 60 * 60 * 1000;
 
 export async function authConfig(request: Request, env: AuthEnv): Promise<Response> {
   const session = await readSession(request, env);
@@ -102,7 +106,7 @@ export async function finishGoogleLogin(request: Request, env: AuthEnv): Promise
   await env.DB.prepare(`INSERT INTO auth_sessions(token_hash,email,created_at_utc,expires_at_utc,last_seen_at_utc)
     VALUES(?,?,?,?,?)`).bind(await sha256(sessionToken), claims.email, now.toISOString(), expires.toISOString(), now.toISOString()).run();
   const response = new Response(null, { status: 302, headers: { Location: `${url.origin}/#home` } });
-  response.headers.append("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_SECONDS}`);
+  response.headers.append("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_HARD_CAP_SECONDS}`);
   response.headers.append("Set-Cookie", `${STATE_COOKIE}=; Path=/api/auth; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
   return response;
 }
@@ -119,14 +123,23 @@ export async function authorizeRequest(request: Request, env: AuthEnv, collector
   if (await readSession(request, env)) return true;
   const supplied = request.headers.get("X-SocialAI-Key") ?? "";
   if (!supplied) return false;
-  const legacyKeys = [env.ADMIN_KEY, env.PERSONAL_API_KEY];
-  const expected = collectorAllowed ? [env.COLLECTOR_KEY, ...(legacyKeyAllowed(request, env) ? legacyKeys : [])] : legacyKeyAllowed(request, env) ? legacyKeys : [];
   const suppliedHash = await sha256(supplied);
-  for (const value of expected.filter((item): item is string => Boolean(item))) {
-    if (await sha256(value) === suppliedHash) return true;
+  if (collectorAllowed && env.COLLECTOR_KEY && await sha256(env.COLLECTOR_KEY) === suppliedHash) return true;
+  if (!legacyKeyAllowed(request, env)) return false;
+  for (const value of [env.ADMIN_KEY, env.PERSONAL_API_KEY].filter((item): item is string => Boolean(item))) {
+    if (await sha256(value) === suppliedHash) return legacyKeyPhaseAllows(request, env);
   }
   return false;
 }
+
+/** 신규 API 토큰 안정화 후 정적 키 폐기 일정: D+14 이후 읽기 전용, D+30 이후 차단. */
+async function legacyKeyPhaseAllows(request: Request, env: AuthEnv): Promise<boolean> {
+  const status = await staticKeyStatus(env);
+  if (status.phase === "disabled") return false;
+  return status.phase === "full" || request.method === "GET" || request.method === "HEAD";
+}
+
+export async function hasSession(request: Request, env: AuthEnv): Promise<boolean> { return Boolean(await readSession(request, env)); }
 
 // The cross-platform command adapter gets its own key scope so a personal
 // integration key can work with Google login enabled without opening every
@@ -135,7 +148,8 @@ export async function authorizeCommandRequest(request: Request, env: AuthEnv): P
   if (await readSession(request, env)) return true;
   const supplied = request.headers.get("X-SocialAI-Key") ?? "";
   if (!supplied || !env.PERSONAL_API_KEY) return false;
-  return (await sha256(supplied)) === (await sha256(env.PERSONAL_API_KEY));
+  if ((await sha256(supplied)) !== (await sha256(env.PERSONAL_API_KEY))) return false;
+  return legacyKeyPhaseAllows(request, env);
 }
 
 function googleEnabled(env: AuthEnv): boolean {
@@ -155,11 +169,13 @@ async function readSession(request: Request, env: AuthEnv): Promise<{ email: str
   const token = cookie(request, SESSION_COOKIE);
   if (!token) return null;
   const hash = await sha256(token);
-  const row = await env.DB.prepare(`SELECT email,expires_at_utc,revoked_at_utc,last_seen_at_utc FROM auth_sessions WHERE token_hash=?`)
-    .bind(hash).first<{ email: string; expires_at_utc: string; revoked_at_utc: string | null; last_seen_at_utc: string }>();
-  if (!row || row.revoked_at_utc || Date.parse(row.expires_at_utc) <= Date.now()) return null;
-  if (Date.now() - Date.parse(row.last_seen_at_utc) > 5 * 60_000) {
-    await env.DB.prepare("UPDATE auth_sessions SET last_seen_at_utc=? WHERE token_hash=?").bind(new Date().toISOString(), hash).run();
+  const row = await env.DB.prepare(`SELECT email,created_at_utc,expires_at_utc,revoked_at_utc,last_seen_at_utc FROM auth_sessions WHERE token_hash=?`)
+    .bind(hash).first<{ email: string; created_at_utc: string; expires_at_utc: string; revoked_at_utc: string | null; last_seen_at_utc: string }>();
+  const now = Date.now();
+  if (!row || row.revoked_at_utc || Date.parse(row.expires_at_utc) <= now || Date.parse(row.created_at_utc) + SESSION_HARD_CAP_SECONDS * 1000 <= now) return null;
+  if (now - Date.parse(row.last_seen_at_utc) > SESSION_EXTEND_AFTER_MS) { // D1 쓰기는 하루 한 번만
+    const expires = new Date(Math.min(now + SESSION_SECONDS * 1000, Date.parse(row.created_at_utc) + SESSION_HARD_CAP_SECONDS * 1000)).toISOString();
+    await env.DB.prepare("UPDATE auth_sessions SET last_seen_at_utc=?,expires_at_utc=? WHERE token_hash=?").bind(new Date(now).toISOString(), expires, hash).run();
   }
   return { email: row.email };
 }
