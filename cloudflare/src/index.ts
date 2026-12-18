@@ -12,9 +12,10 @@ import {
 import { COMMAND_INTENTS, parseCommandRequest, type CommandRequest } from "./commands";
 import { authConfig, authorizeCommandRequest, authorizeRequest, finishGoogleLogin, logout, startGoogleLogin, type AuthEnv } from "./auth";
 import { routeGrowthStudio } from "./growth-studio";
-import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
+import { flowerQueueStatus, routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
+import { QUEUE_WARNING_DAYS } from "./platform-queue";
 import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
@@ -184,6 +185,8 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/prompts" && request.method === "GET") return listPrompts(env);
   if (url.pathname === "/api/prompts" && request.method === "POST") return savePromptDraft(request, env);
   if (url.pathname === "/api/schedule" && request.method === "GET") return scheduleOverview(env);
+  if (url.pathname === "/api/schedule/reorder" && request.method === "POST") return reorderThreadsSchedule(request, env);
+  if (url.pathname === "/api/notifications/read-all" && request.method === "POST") return markAllNotificationsRead(request, env);
   if (url.pathname === "/api/publish-history" && request.method === "GET") return publishHistory(url, env);
   if (url.pathname === "/api/notifications" && request.method === "GET") return listNotifications(url, env);
   if (url.pathname === "/api/sources" && request.method === "GET") return sourceStatuses(env);
@@ -205,7 +208,7 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   const generate = url.pathname.match(/^\/api\/content-inputs\/([^/]+)\/generate$/);
   if (generate && request.method === "POST") return generateContent(decodeURIComponent(generate[1] ?? ""), request, env, context);
   const inboxAction = url.pathname.match(/^\/api\/inbox\/([^/]+)\/(ignore|delete|restore|direct-candidate)$/);
-  if (inboxAction && request.method === "POST") return updateInboxItem(decodeURIComponent(inboxAction[1] ?? ""), inboxAction[2] ?? "", env);
+  if (inboxAction && request.method === "POST") return updateInboxItem(decodeURIComponent(inboxAction[1] ?? ""), inboxAction[2] ?? "", env, request);
   const promptAction = url.pathname.match(/^\/api\/prompts\/(THREADS_WRITE|THREADS_REWRITE|THREADS_MERGE)\/(\d+)\/(test|activate)$/);
   if (promptAction && request.method === "POST") return promptActionRoute(promptAction[1] ?? "", Number(promptAction[2]), promptAction[3] ?? "", request, env);
   const saveGenerated = url.pathname.match(/^\/api\/content-inputs\/([^/]+)\/candidates$/);
@@ -805,7 +808,7 @@ async function processInboxItems(request: Request, env: Env, context: ExecutionC
   return json({ results, processed: results.filter((item) => item.status === "Processed").length });
 }
 
-async function updateInboxItem(id: string, action: string, env: Env): Promise<Response> {
+async function updateInboxItem(id: string, action: string, env: Env, request?: Request): Promise<Response> {
   const input = await getContentInput(id, env);
   if (!input) return json({ error: "not_found" }, 404);
   const now = new Date().toISOString();
@@ -824,6 +827,11 @@ async function updateInboxItem(id: string, action: string, env: Env): Promise<Re
     const needsReview = [...cleaned.sanitizedContent.trim()].length > THREADS_TEXT_LIMIT;
     const candidate = await createCandidateFromInput(env, input, { title: input.title, content: cleaned.sanitizedContent, needsReview }, "Original");
     await env.DB.prepare("UPDATE content_inputs SET processing_status='Processed',processed_at_utc=?,candidate_count=candidate_count+1,updated_at_utc=? WHERE id=?").bind(now, now, id).run();
+    const requestedPillar = request ? (await request.clone().json().catch(() => null) as { pillar?: unknown } | null)?.pillar : undefined;
+    if (typeof requestedPillar === "string" && requestedPillar) {
+      const pillars = parsePillars(await settingValue(env, "content_pillars", ""));
+      if (pillars.some((pillar) => pillar.name === requestedPillar)) await env.DB.prepare("UPDATE candidates SET pillar=? WHERE id=?").bind(requestedPillar, candidate.id).run();
+    }
     await recordInputEvent(env, id, "INBOX_DIRECT_CANDIDATE", { candidateId: candidate.id, aiCalled: false });
     return json({ candidate }, 201);
   } else return json({ error: "invalid_inbox_action" }, 400);
@@ -906,6 +914,7 @@ async function dashboard(env: Env): Promise<Response> {
   const weekly = await weeklyStatsPayload(env);
   const issues = await dashboardIssues(env, today.startUtc, today.endUtc);
   const pipeline = await pipelineState(env);
+  const flowerQueue = await flowerQueueStatus(env).catch(() => null);
   const strandedFlowers = await strandedFlowerAssets(env).catch((error: unknown) => { console.warn("Stranded flower check failed", safeError(error)); return [] as StrandedFlower[]; });
   return json({ counts: { activities: Number(activities?.total ?? 0), unprocessedActivities: Number(activities?.pending ?? 0),
       inbox: Number(inbox?.total ?? 0), inboxPending: Number(inbox?.pending ?? 0), ...counts },
@@ -919,6 +928,7 @@ async function dashboard(env: Env): Promise<Response> {
     today: { published: Number(todayCounts?.published ?? 0), scheduled: Number(todayCounts?.scheduled ?? 0),
       issueCount: Number(todayCounts?.issues ?? 0) + Number(sourceIssues?.count ?? 0), weekly },
     issues, pipeline,
+    flowerQueue,
     strandedFlowers: { count: strandedFlowers.length, items: strandedFlowers.slice(0, 12), seasonalFlowers: seasonalFlowers(new Date().toISOString()) },
     aiUsage: { ...aiUsage, dailyLimit: limits.daily, batchLimit: limits.batch },
     emptyReason: Number(counts.pending ?? 0) > 0 ? null : Number(inbox?.pending ?? 0) === 0 ? "NO_NEW_MATERIAL" : "INBOX_WAITING_FOR_SELECTION" });
@@ -1157,16 +1167,59 @@ async function rewritePreview(id: string, request: Request, env: Env): Promise<R
     status: "Draft", generationType: "Rewrite", parentCandidateIds: [source.id], promptOption: body?.style ?? "natural", createdAtUtc: now, updatedAtUtc: now });
 }
 
+// 캘린더·예약 목록·빈 슬롯이 모두 같은 범위(KST 오늘부터 7일)를 쓴다.
+const SCHEDULE_DAYS = 7;
 async function scheduleOverview(env: Env): Promise<Response> {
-  const now = new Date(); const end = new Date(now.getTime() + 8 * 86400000).toISOString();
-  const rows = await env.DB.prepare("SELECT * FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc<=? ORDER BY scheduled_at_utc").bind(end).all<CandidateRow>();
+  const now = new Date(); const startUtc = kstDayBounds(now).startUtc; const end = new Date(Date.parse(startUtc) + SCHEDULE_DAYS * 86400000).toISOString();
+  const rows = await env.DB.prepare("SELECT * FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL AND scheduled_at_utc<? ORDER BY scheduled_at_utc").bind(end).all<CandidateRow>();
   const occupied = new Set(rows.results.map((row) => row.scheduled_at_utc)); const slots: string[] = [];
-  for (let day = 0; day < 7; day++) for (const slot of await defaultSlots(env)) {
+  for (let day = 0; day < SCHEDULE_DAYS; day++) for (const slot of await defaultSlots(env)) {
     const value = resolveKstSlotUtc(new Date(now.getTime() + day * 86400000), slot);
     if (Date.parse(value) > now.getTime() && !occupied.has(value)) slots.push(value);
   }
-  return json({ timezone: "Asia/Seoul", items: rows.results.map(toCandidate), emptyDefaultSlots: slots,
+  // 꽃(인스타) 예약과 빈 슬롯
+  let flowerItems: Array<{ id: string; title: string; scheduledAtUtc: string; status: string; imageUrl: string | null; dryRun: boolean }> = []; const flowerSlots: string[] = [];
+  try {
+    const posts = await env.DB.prepare(`SELECT id,caption,status,scheduled_at_utc,payload_json,dry_run FROM platform_posts WHERE platform='INSTAGRAM' AND status IN ('Scheduled','Publishing')
+      AND scheduled_at_utc<? ORDER BY scheduled_at_utc`).bind(end).all<{ id: string; caption: string; status: string; scheduled_at_utc: string; payload_json: string; dry_run: number }>();
+    flowerItems = posts.results.map((row) => { let image: string | null = null; try { image = (JSON.parse(row.payload_json) as { imageUrls?: string[] }).imageUrls?.[0] ?? null; } catch { /* ignore */ }
+      return { id: row.id, title: row.caption.split("\n")[0]?.slice(0, 60) || "오늘의 꽃", scheduledAtUtc: row.scheduled_at_utc, status: row.status, imageUrl: image, dryRun: row.dry_run === 1 }; });
+    const slotJson = await settingValue(env, "instagram_slots_kst", '["12:30","20:30"]'); let igSlots: string[] = []; try { igSlots = JSON.parse(slotJson) as string[]; } catch { igSlots = []; }
+    const taken = new Set(flowerItems.map((item) => item.scheduledAtUtc));
+    for (let day = 0; day < SCHEDULE_DAYS; day++) for (const slot of igSlots) {
+      const value = resolveKstSlotUtc(new Date(now.getTime() + day * 86400000), slot);
+      if (Date.parse(value) > now.getTime() && !taken.has(value)) flowerSlots.push(value);
+    }
+  } catch (error) { console.warn("Flower schedule overview failed", safeError(error)); }
+  return json({ timezone: "Asia/Seoul", rangeDays: SCHEDULE_DAYS, rangeStartUtc: startUtc, rangeEndUtc: end, items: rows.results.map(toCandidate), emptyDefaultSlots: slots,
+    flowerItems, emptyFlowerSlots: flowerSlots,
     delayNotice: "예약 시각 이후 다음 1분 Cron에서 처리되며 수 분 지연될 수 있습니다." });
+}
+
+// 승인된 Threads 예약들이 가진 시각을 그대로 두고, 새 순서대로 다시 배정한다(슬롯 충돌 없음).
+async function reorderThreadsSchedule(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ ids?: unknown }>(request);
+  const ids = Array.isArray(body?.ids) ? body.ids.filter((id): id is string => typeof id === "string").slice(0, 50) : [];
+  if (ids.length < 2 || new Set(ids).size !== ids.length) return json({ error: "invalid_reorder" }, 400);
+  const rows = await env.DB.prepare(`SELECT id,scheduled_at_utc,version FROM candidates WHERE status='Approved' AND deleted_at_utc IS NULL AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')
+    AND id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all<{ id: string; scheduled_at_utc: string; version: number }>();
+  if (rows.results.length !== ids.length) return json({ error: "candidate_not_schedulable" }, 409);
+  const times = rows.results.map((row) => row.scheduled_at_utc).sort(); const byId = new Map(rows.results.map((row) => [row.id, row]));
+  const moves = ids.map((id, index) => ({ id, to: times[index]!, from: byId.get(id)!.scheduled_at_utc, version: byId.get(id)!.version })).filter((move) => move.from !== move.to);
+  if (!moves.length) return json({ ok: true, changed: 0 });
+  const now = new Date().toISOString();
+  // 슬롯 UNIQUE 충돌을 피하려고 같은 배치 안에서 임시 시각을 거쳐 최종 시각으로 옮긴다.
+  const temp = (index: number) => new Date(Date.UTC(2099, 0, 1, 0, index)).toISOString();
+  try {
+    await env.DB.batch([
+      ...moves.map((move, index) => env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,schedule_type='Manual',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND version=?").bind(temp(index), now, move.id, move.version)),
+      ...moves.map((move, index) => env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,version=version+1,updated_at_utc=? WHERE id=? AND scheduled_at_utc=?").bind(move.to, now, move.id, temp(index))),
+    ]);
+  } catch { return json({ error: "schedule_conflict" }, 409); }
+  const stuck = await env.DB.prepare(`SELECT COUNT(*) count FROM candidates WHERE scheduled_at_utc>='2099-01-01' AND id IN (${ids.map(() => "?").join(",")})`).bind(...ids).first<{ count: number }>();
+  if (Number(stuck?.count ?? 0) > 0) return json({ error: "concurrent_update" }, 409);
+  for (const move of moves) await recordCandidateEvent(env, move.id, "SCHEDULE_REORDERED", { from: move.from, to: move.to });
+  return json({ ok: true, changed: moves.length });
 }
 
 async function publishHistory(url: URL, env: Env): Promise<Response> {
@@ -1180,6 +1233,16 @@ async function publishHistory(url: URL, env: Env): Promise<Response> {
 async function listNotifications(url: URL, env: Env): Promise<Response> {
   const rows = await env.DB.prepare(`SELECT * FROM notifications ${url.searchParams.get("unread") === "true" ? "WHERE read_at_utc IS NULL" : ""} ORDER BY created_at_utc DESC LIMIT 100`).all();
   return json(rows.results);
+}
+async function markAllNotificationsRead(request: Request, env: Env): Promise<Response> {
+  const body = await readJson<{ ids?: unknown; type?: string; title?: string }>(request); const now = new Date().toISOString();
+  if (Array.isArray(body?.ids) && body.ids.length) {
+    const ids = body.ids.filter((id): id is string => typeof id === "string").slice(0, 200);
+    if (ids.length) await env.DB.prepare(`UPDATE notifications SET read_at_utc=? WHERE read_at_utc IS NULL AND id IN (${ids.map(() => "?").join(",")})`).bind(now, ...ids).run();
+  } else if (body?.type && body?.title) await env.DB.prepare("UPDATE notifications SET read_at_utc=? WHERE read_at_utc IS NULL AND type=? AND title=?").bind(now, body.type, body.title).run();
+  else await env.DB.prepare("UPDATE notifications SET read_at_utc=? WHERE read_at_utc IS NULL").bind(now).run();
+  const left = await env.DB.prepare("SELECT COUNT(*) count FROM notifications WHERE read_at_utc IS NULL").first<{ count: number }>();
+  return json({ ok: true, unread: Number(left?.count ?? 0) });
 }
 async function markNotificationRead(id: string, env: Env): Promise<Response> {
   await env.DB.prepare("UPDATE notifications SET read_at_utc=? WHERE id=?").bind(new Date().toISOString(), id).run(); return new Response(null, { status: 204 });
@@ -1667,8 +1730,15 @@ async function compose(env: Env, source: string[], purpose: string, style = "nat
   return cleaned.sanitizedContent;
 }
 
+const REPEAT_SUPPRESSED_TYPES = new Set(["FLOWER_STRANDED", "FLOWER_QUEUE_LOW", "PIPELINE_EMPTY", "THREADS_INSIGHTS_AUTH"]);
 async function notify(env: Env, dedupeKey: string, title: string, body: string, url: string, candidateId: string | null, type: string, severity: string,
   actions: Array<{ action: string; title: string }> = []): Promise<void> {
+  // 같은 경고가 매일 반복되지 않도록, 반복성 알림은 같은 종류·제목이면 72시간 동안 한 번만 만든다.
+  if (REPEAT_SUPPRESSED_TYPES.has(type)) {
+    const recent = await env.DB.prepare("SELECT 1 hit FROM notifications WHERE type=? AND created_at_utc>? LIMIT 1")
+      .bind(type, new Date(Date.now() - 72 * 3600000).toISOString()).first();
+    if (recent) return;
+  }
   const inserted = await env.DB.prepare("INSERT OR IGNORE INTO notifications(id,type,severity,title,body,candidate_id,action_url,dedupe_key,created_at_utc) VALUES(?,?,?,?,?,?,?,?,?)")
     .bind(crypto.randomUUID(), type, severity, title, body.slice(0, 500), candidateId, url, dedupeKey, new Date().toISOString()).run();
   if ((inserted.meta.changes ?? 0) === 0) return;
@@ -1990,10 +2060,10 @@ async function findDeadlineCandidate(env: Env): Promise<UiCandidate | null> {
 
 async function recentPlanningPosts(env: Env, days: number): Promise<PlanningPost[]> {
   const since = new Date(Date.now() - days * 86400000).toISOString();
-  const rows = await env.DB.prepare(`SELECT id,COALESCE(title,topic) title,content,topic,status,COALESCE(published_at_utc,scheduled_at_utc) at_utc
+  const rows = await env.DB.prepare(`SELECT id,COALESCE(title,topic) title,content,topic,status,pillar,COALESCE(published_at_utc,scheduled_at_utc) at_utc
     FROM candidates WHERE deleted_at_utc IS NULL AND status IN ('Published','Approved') AND COALESCE(published_at_utc,scheduled_at_utc)>=?
-    ORDER BY at_utc DESC LIMIT 300`).bind(since).all<{ id: string; title: string; content: string; topic: string; status: string; at_utc: string }>();
-  return rows.results.map((row) => ({ id: row.id, title: row.title, content: row.content, topic: row.topic, status: row.status, atUtc: row.at_utc }));
+    ORDER BY at_utc DESC LIMIT 300`).bind(since).all<{ id: string; title: string; content: string; topic: string; status: string; pillar: string | null; at_utc: string }>();
+  return rows.results.map((row) => ({ id: row.id, title: row.title, content: row.content, topic: row.topic, status: row.status, pillar: row.pillar ?? undefined, atUtc: row.at_utc }));
 }
 
 async function planningOverview(env: Env): Promise<Response> {
@@ -2005,10 +2075,17 @@ async function planningOverview(env: Env): Promise<Response> {
     AND COALESCE(published_at_utc,scheduled_at_utc)>=? AND COALESCE(published_at_utc,scheduled_at_utc)<?`)
     .bind(new Date(now.getTime() - 4 * 86400000).toISOString(), new Date(now.getTime() + 8 * 86400000).toISOString())
     .all<{ id: string; title: string; content: string; topic: string; status: string; at_utc: string }>();
-  const calendar = buildCalendar(now, calendarRows.results.map((row) => ({ id: row.id, title: row.title, content: "", topic: row.topic, status: row.status, atUtc: row.at_utc })));
+  let flowerCalendar: PlanningPost[] = [];
+  try {
+    const flowerRows = await env.DB.prepare(`SELECT id,caption,status,COALESCE(published_at_utc,scheduled_at_utc) at_utc FROM platform_posts WHERE platform='INSTAGRAM'
+      AND status IN ('Scheduled','Publishing','Published') AND COALESCE(published_at_utc,scheduled_at_utc)>=? AND COALESCE(published_at_utc,scheduled_at_utc)<?`)
+      .bind(new Date(now.getTime() - 4 * 86400000).toISOString(), new Date(now.getTime() + 8 * 86400000).toISOString()).all<{ id: string; caption: string; status: string; at_utc: string }>();
+    flowerCalendar = flowerRows.results.map((row) => ({ id: row.id, title: row.caption.split("\n")[0]?.slice(0, 40) || "오늘의 꽃", content: "", topic: "", status: row.status === "Published" ? "Published" : "Approved", atUtc: row.at_utc, channel: "INSTAGRAM" }));
+  } catch (error) { console.warn("Flower calendar failed", safeError(error)); }
+  const calendar = buildCalendar(now, [...calendarRows.results.map((row) => ({ id: row.id, title: row.title, content: "", topic: row.topic, status: row.status, atUtc: row.at_utc, channel: "THREADS" })), ...flowerCalendar]);
   const balance = pillarBalance(recent, pillars);
   return json({ pillars, balance: { ...balance, sample: recent.length, days: 14 },
-    calendar: calendar.map((day) => ({ ...day, published: day.published.map(({ id, title }) => ({ id, title })), scheduled: day.scheduled.map(({ id, title }) => ({ id, title })) })) });
+    calendar: calendar.map((day) => ({ ...day, published: day.published.map(({ id, title, channel }) => ({ id, title, channel })), scheduled: day.scheduled.map(({ id, title, channel }) => ({ id, title, channel })) })) });
 }
 
 async function updatePillars(request: Request, env: Env): Promise<Response> {
@@ -2635,10 +2712,17 @@ async function runHealthChecks(env: Env, context: ExecutionContext, now: Date): 
   // Release photos whose queued post was cancelled/deleted, then alert on photos left without a schedule.
   await env.DB.prepare(`UPDATE media_assets SET status='Analyzed' WHERE status='Queued' AND deleted_at_utc IS NULL
     AND NOT EXISTS (SELECT 1 FROM platform_posts p, json_each(p.media_ids) j WHERE j.value=media_assets.id AND p.status IN ('Draft','Scheduled','Publishing','Published','DryRun','Failed'))`).run();
+  // 인스타 대기열이 비기 3일 전에 미리 경고한다(하루 1회·72시간 중복 억제).
+  const queue = await flowerQueueStatus(env).catch(() => null);
+  if (queue?.enabled && queue.daysCovered < QUEUE_WARNING_DAYS) {
+    const ends = queue.lastAtUtc ? `${kstDateTime(queue.lastAtUtc).replace("T", " ")}까지만 예약돼 있어요` : "예약된 게시물이 없어요";
+    await notify(env, `flower-queue-low-${today}`, "꽃 게시 대기열이 곧 비어요", `${ends} (약 ${queue.daysCovered.toFixed(1)}일 치). 미사용 사진 ${queue.unusedPhotos}장 · ${queue.unusedPhotos ? "홈에서 게시물을 만들어 채우세요." : "새 사진을 올려주세요."}`,
+      "/#today", null, "FLOWER_QUEUE_LOW", "warning");
+  }
   const stranded = await strandedFlowerAssets(env);
   if (stranded.length > 0) {
     const hint = stranded.slice(0, 3).map((item) => item.flowerName || "이름 미확인").join(", ");
-    await notify(env, `flower-stranded-${today}`, `꽃 사진 ${stranded.length}장이 예약 없이 대기 중`, `${hint} 등 · 홈에서 '선택한 사진으로 게시물 만들기'를 눌러 예약하세요.`,
+    await notify(env, `flower-stranded-${today}`, `꽃 사진 미사용 ${stranded.length}장`, `${hint} 등 · 아직 게시물에 연결되지 않았어요. 홈에서 '선택한 사진으로 게시물 만들기'를 눌러 예약하세요.`,
       "/#today", null, "FLOWER_STRANDED", "warning");
   }
 }

@@ -44,7 +44,9 @@
         <div class="section-heading"><div><p class="kicker">NEW MATERIAL</p><h2>콘텐츠 등록</h2></div><span id="draft-state" class="tiny-status">자동 임시 저장</span></div>
         <label>제목 <input id="input-title" maxlength="160" placeholder="비워두면 첫 문장에서 만들어요"></label>
         <div class="field-grid"><label>출처<select id="input-source"><option value="ChatGPT">ChatGPT</option><option value="Codex">Codex</option><option value="GitHub">GitHub</option><option value="Manual" selected>직접 작성</option><option value="Other">기타</option></select></label><label>콘텐츠 유형<select id="input-type"><option selected>개발 학습</option><option>AI 활용</option><option>프로젝트 기록</option><option>팁</option><option>기타</option></select></label></div>
+        <div class="field-grid"><label>예약 시간 (선택, 한국시간)<input id="input-scheduled" type="datetime-local"></label><label>주제 카테고리<select id="input-pillar"><option value="">자동 분류</option></select></label></div>
         <label>원문<textarea id="input-content" rows="11" maxlength="50000" placeholder="ChatGPT/Codex 내용을 붙여넣거나 Markdown 파일을 올려주세요."></textarea></label>
+        <p id="input-counter" class="tiny-status" aria-live="polite">0자</p>
         <div class="file-drop"><input id="markdown-files" type="file" accept=".md,.markdown,text/markdown,text/plain" multiple><p><strong>Markdown 파일 선택</strong><br><span>여러 파일을 한 번에 등록할 수 있어요.</span></p></div>
         <label>추가 메모 <input id="input-instruction" maxlength="500" placeholder="AI 가공 때 참고할 내용 (선택)"></label>
         <p class="muted">"바로 후보로"는 AI 없이 그대로 후보가 됩니다. 민감정보는 자동 차단돼요.</p>
@@ -68,6 +70,13 @@
           <div class="button-row"><button id="flower-upload" class="primary">업로드</button></div>
           <p id="flower-upload-status" class="muted" role="status"></p>
         </section>
+        <details class="panel advanced-details"><summary>캡션 템플릿 · AI 제작 표기</summary>
+          <div class="form-panel"><p class="muted">AI가 캡션을 쓸 때 넣을 항목을 고르세요. 설정은 다음 캡션부터 적용돼요.</p>
+            <div class="chip-list"><label class="inline-check"><input id="cap-meaning" type="checkbox"> 꽃말</label><label class="inline-check"><input id="cap-care" type="checkbox"> 관리 팁</label><label class="inline-check"><input id="cap-question" type="checkbox"> 질문(화·목·토)</label><label class="inline-check"><input id="cap-hashtags" type="checkbox"> 해시태그</label></div>
+            <label>추가 지시 (선택)<input id="cap-extra" maxlength="600" placeholder="예: 존댓말, 이모지는 1~2개만"></label>
+            <label class="inline-check"><input id="ai-notice-enabled" type="checkbox"> AI로 만든 이미지에는 제작 표기를 자동으로 넣기</label>
+            <label>표기 문구<input id="ai-notice-text" maxlength="120"></label>
+            <div class="button-row"><button id="flower-caption-save" class="primary">설정 저장</button></div></div></details>
         <section class="panel"><div class="section-heading"><div><p class="kicker">MEDIA</p><h2>사진</h2></div><button id="flower-make-post" class="secondary">선택한 사진으로 게시물 만들기</button></div><div id="flower-media" class="flower-grid"></div></section>
         <section class="panel"><div class="section-heading"><div><p class="kicker">INSTAGRAM</p><h2>인스타 게시 대기열</h2></div><button id="flower-refresh" class="text-button">새로고침</button></div><div id="flower-posts" class="compact-list"></div></section>
       </div>
@@ -83,8 +92,8 @@
 
     <section class="view" data-view="schedule">
       <section class="panel"><div class="section-heading"><div><p class="kicker">CALENDAR</p><h2>콘텐츠 캘린더</h2></div></div><div id="planning-calendar" class="planning-calendar"></div><p class="muted">빈 날이 보이면 글 탭에서 후보를 승인하거나 예약 시간을 옮겨 채우세요.</p></section>
-      <section class="panel"><div class="section-heading"><div><p class="kicker">UPCOMING</p><h2>예약된 게시</h2></div></div><p class="muted">한국시간 기준 · 예약 시각에서 1~2분 늦게 올라갈 수 있어요.</p><div id="schedule-list" class="timeline"></div></section>
-      <details class="panel advanced-details"><summary>빈 기본 슬롯</summary><div id="open-slots" class="chip-list"></div></details>
+      <section class="panel"><div class="section-heading"><div><p class="kicker">UPCOMING</p><h2>예약된 게시</h2></div><span id="schedule-range" class="tiny-status"></span></div><p class="muted"><span class="chip channel-chip ch-threads">Threads</span> <span class="chip channel-chip ch-instagram">꽃·인스타</span> ▲▼ 또는 끌어서 같은 채널 안에서 순서를 바꿔요. 한국시간 기준 · 예약 시각에서 1~2분 늦게 올라갈 수 있어요.</p><div id="schedule-list" class="timeline"></div></section>
+      <details class="panel advanced-details"><summary>빈 슬롯 (오늘부터 7일)</summary><div id="open-slots" class="chip-list"></div></details>
       <section class="panel"><div class="section-heading"><div><p class="kicker">PUBLISH LOG</p><h2>게시 기록</h2></div></div><div id="history-list" class="compact-list"></div><div id="history-pagination" class="pagination"></div></section>
     </section>
 

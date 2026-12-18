@@ -21,7 +21,7 @@ const filterLabels = { pending: '확인 필요', all: '전체', approved: '승�
 const errorLabels = {
   unauthorized: '개인 API 키를 확인해주세요.', content_required: '원문을 입력해주세요.', content_too_large: '원문이 너무 깁니다.',
   sensitive_content_not_stored: '비밀정보나 개인정보가 감지되어 서버에 저장하지 않았습니다.', threads_text_too_long: '게시글은 SocialAI 기준 800자 이하여야 합니다.',
-  schedule_conflict: '같은 예약 시각에 다른 게시글이 있습니다.', schedule_must_be_future: '현재보다 미래 시간을 선택해주세요.',
+  schedule_conflict: '같은 예약 시각에 다른 게시글이 있습니다.', daily_limit_reached: '그 날짜의 하루 게시 한도에 이미 도달했어요.', invalid_reorder: '순서를 바꿀 수 없는 상태예요.', post_not_reorderable: '예약 상태인 게시물만 순서를 바꿀 수 있어요.', schedule_must_be_future: '현재보다 미래 시간을 선택해주세요.',
   explicit_confirmation_required: '실행 여부를 다시 확인해주세요.', concurrent_update: '다른 작업과 겹쳤습니다. 새로고침 후 다시 시도해주세요.',
   batch_limit_exceeded: '한 번에 처리할 수 있는 수를 초과했습니다.',
   candidate_requires_length_review: 'Threads 글자 수 제한을 확인하고 직접 수정해주세요.', prompt_test_required: '적용 전에 원재료로 비교 테스트를 실행해주세요.',
@@ -108,7 +108,7 @@ async function switchTab(tab, updateHash = true) {
   document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.dataset.view === tab));
   document.querySelectorAll('.bottom-nav button').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
   $('#page-title').textContent = labels[tab]; if (updateHash) history.replaceState(null, '', `#${tab}`);
-  try { if (tab === 'today') await loadHome(); if (tab === 'write') await loadWritePage(); if (tab === 'schedule') { await loadSchedule(); await loadHistory(); renderCalendar((await loadPlanning().catch(() => null))?.calendar); } if (tab === 'growth') await loadGrowth(); }
+  try { if (tab === 'today') await loadHome(); if (tab === 'write') await loadWritePage(); if (tab === 'schedule') { ['#schedule-list', '#open-slots', '#history-list'].forEach(selector => { const node = $(selector); if (node && !node.children.length) node.append(el('p', 'muted loading-text', '불러오는 중…')); }); const cal = $('#planning-calendar'); if (cal && !cal.children.length) cal.append(el('p', 'muted loading-text', '불러오는 중…')); await loadSchedule(); await loadHistory(); renderCalendar((await loadPlanning().catch(() => null))?.calendar); } if (tab === 'growth') await loadGrowth(); }
   catch (error) { $('#status-line').textContent = error.message; toast(error.message, 'danger'); }
 }
 
@@ -121,7 +121,7 @@ async function setWritePage(name) {
 async function loadWritePage() {
   document.querySelectorAll('[data-write-page]').forEach(item => item.classList.toggle('active', item.dataset.writePage === state.writePage));
   document.querySelectorAll('[data-write-page-body]').forEach(item => item.classList.toggle('active', item.dataset.writePageBody === state.writePage));
-  if (state.writePage === 'candidates') await loadCandidates(); else if (state.writePage === 'flowers') await loadFlowers(); else { restoreDraft(); if (state.writePage === 'inbox') await loadContentHistory(); }
+  if (state.writePage === 'candidates') await loadCandidates(); else if (state.writePage === 'flowers') await loadFlowers(); else { restoreDraft(); updateInputCounter(); loadPillarOptions(); if (state.writePage === 'inbox') await loadContentHistory(); }
 }
 async function loadConfig() { const response = await fetch('/api/config'); if (!response.ok) throw new Error(`서버 설정을 불러오지 못했습니다 (${response.status})`); state.config = await response.json(); return state.config; }
 async function loadHome() {
@@ -189,8 +189,8 @@ function renderCalendar(days) {
   const target = $('#planning-calendar'); if (!target || !days) return; target.replaceChildren();
   days.forEach(day => { const cell = el('div', `calendar-day${day.isToday ? ' today' : ''}${day.isPast ? ' past' : ''}${!day.published.length && !day.scheduled.length ? ' empty' : ''}`);
     cell.append(el('strong', '', day.label));
-    day.published.forEach(item => cell.append(el('p', 'calendar-item published', `✓ ${item.title}`)));
-    day.scheduled.forEach(item => cell.append(el('p', 'calendar-item scheduled', `◷ ${item.title}`)));
+    day.published.forEach(item => cell.append(el('p', `calendar-item published ${item.channel === 'INSTAGRAM' ? 'ch-instagram' : 'ch-threads'}`, `✓ ${item.channel === 'INSTAGRAM' ? '🌸 ' : ''}${item.title}`)));
+    day.scheduled.forEach(item => cell.append(el('p', `calendar-item scheduled ${item.channel === 'INSTAGRAM' ? 'ch-instagram' : 'ch-threads'}`, `◷ ${item.channel === 'INSTAGRAM' ? '🌸 ' : ''}${item.title}`)));
     if (!day.published.length && !day.scheduled.length) cell.append(el('p', 'muted', day.isPast ? '게시 없음' : '비어 있음'));
     target.append(cell); });
 }
@@ -199,6 +199,8 @@ state.flowerSelected = new Set();
 async function loadFlowers() {
   const [settings, media, posts] = await Promise.all([api('/api/flower/settings'), api('/api/flower/media'), api('/api/flower/posts')]);
   state.flowerSettings = settings;
+  if (settings.captionSections) { $('#cap-meaning').checked = settings.captionSections.meaning; $('#cap-care').checked = settings.captionSections.care; $('#cap-question').checked = settings.captionSections.question; $('#cap-hashtags').checked = settings.captionSections.hashtags;
+    $('#cap-extra').value = settings.captionExtra || ''; $('#ai-notice-enabled').checked = settings.aiNoticeEnabled; $('#ai-notice-text').value = settings.aiNoticeText || ''; }
   $('#flower-ig-state').textContent = !settings.instagramEnabled ? '인스타 자동 게시 꺼짐' : settings.instagramDryRun ? '인스타 Dry-run' : '인스타 실제 게시';
   const grid = $('#flower-media'); grid.replaceChildren();
   if (!media.items.length) grid.append(el('p', 'muted', '올린 꽃 사진이 없어요.'));
@@ -212,7 +214,7 @@ async function loadFlowers() {
     const rename = button('이름 수정', () => {}, 'text-button'); rename.onclick = stop(async () => { const value = prompt('정확한 꽃 이름을 입력하세요. 캡션에 이 이름을 그대로 씁니다.', item.flowerName || ''); if (!value?.trim()) return; try { await api(`/api/flower/media/${item.id}`, { method: 'PUT', body: JSON.stringify({ flowerName: value.trim() }) }); toast('꽃 이름을 고쳤어요. 대기 중인 게시물은 "캡션 다시 만들기"를 눌러주세요.', 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } });
     const remove = button('삭제', () => {}, 'text-button danger-text'); remove.onclick = stop(async () => { if (!confirm('이 사진을 삭제할까요? 이미 게시된 인스타 글은 지워지지 않습니다.')) return; try { await api(`/api/flower/media/${item.id}`, { method: 'DELETE' }); state.flowerSelected.delete(item.id); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } });
     tools.append(rename, remove);
-    card.append(check, img, name, el('small', 'muted', `${info}${info ? ' · ' : ''}${ko(item.status)}`), tools); grid.append(card); });
+    card.append(check, img, name, el('small', 'muted', `${info}${info ? ' · ' : ''}${({ Unused: '미사용', Scheduled: '예약됨', Published: '게시됨' })[item.usage] || '미사용'}${item.aiMade ? ' · AI 제작' : ''}`), tools); grid.append(card); });
   const list = $('#flower-posts'); list.replaceChildren();
   if (!posts.items.length) list.append(el('p', 'muted', '대기 중인 게시물이 없어요.'));
   posts.items.forEach(post => { const row = el('article', 'compact-item flower-post'); const thumbs = el('div', 'flower-thumbs'); post.imageUrls.slice(0, 4).forEach(url => { const img = document.createElement('img'); img.src = url; img.loading = 'lazy'; thumbs.append(img); });
@@ -222,6 +224,7 @@ async function loadFlowers() {
     if (post.permalink) { const link = el('a', 'link-button', '인스타에서 보기'); link.href = post.permalink; link.target = '_blank'; link.rel = 'noopener'; row.append(link); }
     const actions = el('div', 'card-actions');
     if (['Draft', 'Cancelled', 'DryRun', 'Failed'].includes(post.status)) actions.append(confirmButton('삭제', '한 번 더 누르면 삭제(사진은 남아요)', async () => { await api(`/api/flower/posts/${post.id}`, { method: 'DELETE' }); toast('대기열에서 지웠어요.', 'success'); await loadFlowers(); }, 'danger'));
+    if (post.status === 'Scheduled') actions.append(button('시간 변경', () => schedulePrompt({ ...post, channel: 'INSTAGRAM' })));
     if (!caption.disabled) actions.append(button('캡션 다시 만들기', async () => { try { await withBusy($('[data-view="write"]'), () => api(`/api/flower/posts/${post.id}/regenerate`, { method: 'POST', body: '{}' })); toast('캡션을 새로 만들었어요.', 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }));
     if (!caption.disabled) actions.append(button('캡션 저장', async () => { try { await api(`/api/flower/posts/${post.id}`, { method: 'PUT', body: JSON.stringify({ caption: caption.value }) }); toast('캡션을 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }),
       confirmButton('취소', '한 번 더 누르면 취소', async () => { const result = await api(`/api/flower/posts/${post.id}/cancel`, { method: 'POST', body: '{}' }); if (result?.status !== 'Cancelled') throw new Error(`취소되지 않았어요(현재 상태: ${result?.status || '알 수 없음'})`); toast('예약을 취소했어요.', 'success'); await loadFlowers(); }, 'danger'),
@@ -329,9 +332,14 @@ async function directCandidateContent() {
         const input = await api('/api/content-inputs', { method: 'POST', body: JSON.stringify(payload) });
         if (input.duplicate) duplicates++;
         if (!input.id) throw new Error('원재료 ID를 받지 못했습니다.');
-        const result = await api(`/api/inbox/${encodeURIComponent(input.id)}/direct-candidate`, { method: 'POST', body: '{}' });
+        const result = await api(`/api/inbox/${encodeURIComponent(input.id)}/direct-candidate`, { method: 'POST', body: JSON.stringify({ pillar: $('#input-pillar').value || undefined }) });
         created++;
         if (result.candidate?.needsReview) needsReview++;
+        const when = $('#input-scheduled').value;
+        if (when && payloads.length === 1 && result.candidate?.id) {
+          if (result.candidate.needsReview) toast('확인 필요 글이라 예약하지 않았어요. 수정 후 승인해주세요.', 'danger');
+          else await api(`/api/candidates/${result.candidate.id}/approve`, { method: 'POST', body: JSON.stringify({ scheduledAtUtc: kstInputToIso(when) }) });
+        }
       } catch (error) {
         failures.push(`${payload.title || '제목 없는 글'}: ${error.message}`);
       }
@@ -442,7 +450,7 @@ async function deleteInboxNow(ids) {
   await loadContentHistory();
 }
 
-function clearInputForm() { $('#input-title').value = ''; $('#input-content').value = ''; $('#input-instruction').value = ''; $('#markdown-files').value = ''; $('#upload-preview').hidden = true; $('#upload-preview').replaceChildren(); state.files = []; localStorage.removeItem('socialai-draft'); }
+function clearInputForm() { $('#input-scheduled').value = ''; $('#input-pillar').value = ''; $('#input-title').value = ''; $('#input-content').value = ''; $('#input-instruction').value = ''; $('#markdown-files').value = ''; $('#upload-preview').hidden = true; $('#upload-preview').replaceChildren(); state.files = []; localStorage.removeItem('socialai-draft'); }
 
 async function loadCandidates() {
   const params = new URLSearchParams({ view: state.candidateView, page: state.candidatePage, pageSize: 20 }); if ($('#candidate-search').value.trim()) params.set('q', $('#candidate-search').value.trim()); if ($('#candidate-date').value) params.set('date', $('#candidate-date').value);
@@ -486,11 +494,17 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   target.append(final, meta, raw, attemptsSection, history, actions);
 }
 const AI_CLICHES = [[/여러분/, '여러분'], [/해\s?보세요/, '~해보세요'], [/알아보겠습니다|알아볼까요|살펴보겠습니다/, '알아보겠습니다'], [/결론적으로|요약하자면|정리하자면/, '결론적으로'], [/중요합니다|매우 중요/, '중요합니다'], [/도움이 되(셨|었)?길/, '도움이 되길'], [/게임\s?체인저|혁신적인|획기적인/, '과장 표현'], [/어떻게 생각하시나요\?/, '억지 질문']];
+function updateInputCounter() { const length = [...$('#input-content').value].length; const limit = state.config?.threadsTextLimit || 800; const counter = $('#input-counter');
+  counter.textContent = `${length}자 · Threads 한도 ${limit}자${length > limit ? ` · ${length - limit}자 초과 (확인 필요로 등록돼요)` : ''}`; counter.classList.toggle('danger', length > limit); }
+async function loadPillarOptions() { try { const data = state.planning || await api('/api/planning'); state.planning = data; const select = $('#input-pillar'); if (select.options.length > 1) return;
+  (data.pillars || []).forEach(pillar => select.append(new Option(`${pillar.name} (목표 ${pillar.target}%)`, pillar.name))); } catch {} }
 function updateEditMeta() { const value = $('#edit-content').value; $('#edit-counter').textContent = `${[...value].length}/${state.config?.threadsTextLimit || 800}자`; const found = AI_CLICHES.filter(([pattern]) => pattern.test(value)).map(([, label]) => label); $('#edit-cliches').hidden = !found.length; $('#edit-cliches').textContent = found.length ? `AI 같은 표현: ${found.join(', ')}` : ''; }
 function editCandidatePrompt(candidate) { state.editing = candidate; $('#edit-dialog-title').textContent = candidate.title || '글 수정'; $('#edit-content').value = candidate.content; updateEditMeta(); $('#edit-dialog').showModal(); }
 async function saveEditDialog() { const candidate = state.editing; if (!candidate) return; try { await api(`/api/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ title: candidate.title, content: $('#edit-content').value }) }); $('#edit-dialog').close(); if ($('#candidate-dialog').open) $('#candidate-dialog').close(); toast('수정 내용을 저장했습니다.', 'success'); await switchTab(state.tab, false); } catch (error) { toast(error.message, 'danger'); } }
-function schedulePrompt(candidate) { state.rescheduling = candidate; $('#schedule-input').value = localInputValue(candidate.scheduledAtUtc); $('#schedule-dialog').showModal(); }
-async function saveScheduleDialog() { const candidate = state.rescheduling; const value = $('#schedule-input').value; if (!candidate || !value) return; $('#schedule-dialog').close(); await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
+function schedulePrompt(candidate) { state.rescheduling = candidate; $('#schedule-input').min = localInputValue(new Date(Date.now() + 5 * 60000).toISOString()); $('#schedule-input').value = localInputValue(candidate.scheduledAtUtc); $('#schedule-dialog').showModal(); }
+async function saveScheduleDialog() { const candidate = state.rescheduling; const value = $('#schedule-input').value; if (!candidate || !value) return; $('#schedule-dialog').close();
+  if (candidate.channel === 'INSTAGRAM' || candidate.platform === 'INSTAGRAM') { try { await api(`/api/flower/posts/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ scheduledAtUtc: kstInputToIso(value) }) }); toast('꽃 게시 시간을 바꿨어요.', 'success'); await switchTab(state.tab, false); } catch (error) { toast(error.message, 'danger'); } return; }
+  await candidateAction(candidate.id, 'schedule', { scheduledAtUtc: kstInputToIso(value) }); }
 async function publishNow(candidate) { const mode = state.config?.publishMode || 'DRY_RUN'; const message = mode === 'LIVE' ? `"${candidate.title}"을 지금 실제 Threads에 게시합니다. 계속할까요?` : `DRY_RUN 시뮬레이션만 실행합니다. 실제 Threads에는 게시되지 않습니다. 계속할까요?`; if (!confirm(message)) return; await candidateAction(candidate.id, 'publish-now', { confirm: true }); }
 async function toggleEmergencyStop() { const stopped = state.dashboard?.operations?.emergencyStopped; try { await api(`/api/automation/${stopped ? 'resume' : 'stop'}`, { method: 'POST', body: '{}' }); toast(stopped ? '오늘 자동 게시를 다시 켰습니다.' : '오늘 자동 게시를 중지했습니다.', 'success'); await loadHome(); } catch (error) { toast(error.message, 'danger'); } }
 
@@ -501,9 +515,51 @@ async function regenerateMerge() { if (state.mergeIds.length < 2) return toast('
 async function saveMerge() { if (!state.mergePreview) return; state.mergePreview.content = $('#merge-content').value; try { await api('/api/candidates/merge', { method: 'POST', body: JSON.stringify({ candidate: state.mergePreview, sourceDisposition: $('#merge-disposition').value }) }); state.selected.clear(); $('#merge-dialog').close(); toast('합친 글을 새 Pending 후보로 저장했습니다.', 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 async function bulkAction(action) { if (!state.selected.size || state.busy) return; if (!confirm(`${state.selected.size}개 후보를 ${action === 'delete' ? '삭제' : '거절'}할까요?`)) return; try { const result = await api('/api/candidates/bulk', { method: 'POST', body: JSON.stringify({ ids: [...state.selected], action }) }); const failures = (result.results || []).filter(item => !item.ok); state.selected = new Set(failures.map(item => item.id)); const notice = $('#bulk-result'); notice.hidden = failures.length === 0; notice.textContent = failures.length ? `실패 원인: ${failures.map(item => `${state.candidates.find(candidate => candidate.id === item.id)?.title || item.id} — ${errorLabels[item.reason] || item.reason || `HTTP ${item.status}`}`).join(' · ')}` : ''; toast(`${result.succeeded}개 처리, ${result.failed}개 실패${failures.length ? ' · 아래에 실패 이유를 표시했습니다.' : ''}`, failures.length ? 'danger' : 'success'); await loadCandidates(); } catch (error) { toast(error.message, 'danger'); } }
 
-async function loadSchedule() { const data = await api('/api/schedule'); const target = $('#schedule-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '예약된 게시글이 없습니다.'));
-  data.items.forEach(item => { const row = el('div', 'timeline-item'); row.append(el('strong', '', item.title), el('time', '', `${fmt(item.scheduledAtUtc)} · ${ko(item.scheduleType)}`)); const actions = el('div', 'card-actions'); actions.append(button('시간 변경', () => schedulePrompt(item)), button('예약 취소', () => candidateAction(item.id, 'cancel-schedule'))); row.append(actions); target.append(row); });
-  const slots = $('#open-slots'); slots.replaceChildren(); data.emptyDefaultSlots.slice(0, 16).forEach(value => slots.append(el('span', '', fmt(value)))); $('#status-line').textContent = `예약 ${data.items.length}개`;
+const CHANNEL = { THREADS: { label: 'Threads', css: 'ch-threads' }, INSTAGRAM: { label: '꽃·인스타', css: 'ch-instagram' } };
+function dayKey(iso) { return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso)); }
+async function reorderChannel(channel, orderedIds) {
+  try { await api(channel === 'INSTAGRAM' ? '/api/flower/posts/reorder' : '/api/schedule/reorder', { method: 'POST', body: JSON.stringify({ ids: orderedIds }) }); toast('예약 순서를 바꿨어요. 시각은 그대로, 글만 서로 바뀝니다.', 'success'); await loadSchedule(); }
+  catch (error) { toast(error.message, 'danger'); await loadSchedule(); }
+}
+function attachReorder(row, channel, list, index) {
+  const ids = list.map(item => item.id); row.draggable = true; row.dataset.id = list[index].id;
+  const swap = direction => { const next = index + direction; if (next < 0 || next >= ids.length) return; const order = [...ids]; [order[index], order[next]] = [order[next], order[index]]; reorderChannel(channel, order); };
+  row.addEventListener('dragstart', event => { event.dataTransfer.setData('text/plain', JSON.stringify({ channel, id: list[index].id })); row.classList.add('dragging'); });
+  row.addEventListener('dragend', () => row.classList.remove('dragging'));
+  row.addEventListener('dragover', event => { event.preventDefault(); row.classList.add('drop-target'); });
+  row.addEventListener('dragleave', () => row.classList.remove('drop-target'));
+  row.addEventListener('drop', event => { event.preventDefault(); row.classList.remove('drop-target'); let data; try { data = JSON.parse(event.dataTransfer.getData('text/plain')); } catch { return; }
+    if (data.channel !== channel) return toast('같은 채널 안에서만 순서를 바꿀 수 있어요.', 'danger');
+    const from = ids.indexOf(data.id); if (from < 0 || from === index) return; const order = [...ids]; order.splice(from, 1); order.splice(index, 0, data.id); reorderChannel(channel, order); });
+  return [button('▲', () => swap(-1), 'text-button'), button('▼', () => swap(1), 'text-button')];
+}
+async function loadSchedule() {
+  const target = $('#schedule-list'); const slotsTarget = $('#open-slots');
+  const data = await api('/api/schedule');
+  target.replaceChildren(); slotsTarget.replaceChildren();
+  const threads = data.items.map(item => ({ ...item, channel: 'THREADS' }));
+  const flowers = (data.flowerItems || []).map(item => ({ ...item, channel: 'INSTAGRAM' }));
+  const all = [...threads, ...flowers].sort((left, right) => left.scheduledAtUtc.localeCompare(right.scheduledAtUtc));
+  $('#schedule-range').textContent = `오늘부터 ${data.rangeDays}일 · 한국시간`;
+  if (!all.length) target.append(el('p', 'muted', '예약된 게시글이 없습니다.'));
+  all.forEach(item => { const list = item.channel === 'INSTAGRAM' ? flowers : threads; const index = list.findIndex(entry => entry.id === item.id);
+    const meta = CHANNEL[item.channel]; const row = el('div', `timeline-item ${meta.css}`);
+    const head = el('div', 'timeline-head'); head.append(el('span', `chip channel-chip ${meta.css}`, meta.label), el('time', '', fmt(item.scheduledAtUtc) + (item.channel === 'INSTAGRAM' && item.dryRun ? ' · Dry-run' : '')));
+    row.append(head, el('strong', '', item.title)); if (item.imageUrl) { const img = document.createElement('img'); img.src = item.imageUrl; img.className = 'timeline-thumb'; img.loading = 'lazy'; img.alt = ''; row.append(img); }
+    const actions = el('div', 'card-actions'); const [up, down] = list.length > 1 ? attachReorder(row, item.channel, list, index) : [];
+    actions.append(button('시간 변경', () => schedulePrompt(item)));
+    if (up) actions.append(up, down);
+    actions.append(item.channel === 'INSTAGRAM' ? confirmButton('예약 취소', '한 번 더 누르면 취소', async () => { const result = await api(`/api/flower/posts/${item.id}/cancel`, { method: 'POST', body: '{}' }); if (result?.status !== 'Cancelled') throw new Error('취소되지 않았어요.'); await loadSchedule(); }, 'danger') : button('예약 취소', () => candidateAction(item.id, 'cancel-schedule')));
+    row.append(actions); target.append(row); });
+  // 빈 슬롯: 날짜별로 묶고, 캘린더와 같은 7일 범위를 모두 보여준다.
+  const byDay = new Map();
+  [...data.emptyDefaultSlots.map(value => ({ value, channel: 'THREADS' })), ...(data.emptyFlowerSlots || []).map(value => ({ value, channel: 'INSTAGRAM' }))].sort((left, right) => left.value.localeCompare(right.value))
+    .forEach(slot => { const key = dayKey(slot.value); if (!byDay.has(key)) byDay.set(key, []); byDay.get(key).push(slot); });
+  if (!byDay.size) slotsTarget.append(el('p', 'muted', '비어 있는 슬롯이 없어요.'));
+  byDay.forEach((list, key) => { const dayRow = el('div', 'slot-day'); dayRow.append(el('strong', '', fmt(list[0].value).split(' ').slice(0, 3).join(' ')));
+    list.forEach(slot => dayRow.append(el('span', `chip channel-chip ${CHANNEL[slot.channel].css}`, `${new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(slot.value))} ${CHANNEL[slot.channel].label}`)));
+    slotsTarget.append(dayRow); });
+  $('#status-line').textContent = `예약 ${all.length}개 (Threads ${threads.length} · 꽃 ${flowers.length})`;
 }
 async function loadHistory(page = 1) { const data = await api(`/api/publish-history?page=${page}&pageSize=20`); const target = $('#history-list'); target.replaceChildren(); if (!data.items.length) target.append(el('p', 'muted', '아직 게시 시도 기록이 없습니다.'));
   data.items.forEach(item => { const row = el('div', 'compact-item'); const title = el('strong', item.state === 'Succeeded' ? 'success' : item.state === 'Failed' || item.state === 'Uncertain' ? 'danger' : '', `${ko(item.state)} · ${item.candidate_title || '삭제된 후보'}`); row.append(title, el('p', '', `${item.mode} · ${fmt(item.started_at_utc)}${item.error_category ? ` · ${item.error_category}: ${item.error_message}` : ''}${item.external_post_id ? ` · 게시 ID ${item.external_post_id}` : ''}`)); if (item.state === 'Failed' && item.candidate_id && item.candidate_status && item.candidate_status !== 'Published') { const actions = el('div', 'card-actions'); actions.append(button('재시도 예약', () => candidateAction(item.candidate_id, 'approve')), button('수정 후 재시도', () => openCandidate(item.candidate_id)), button('삭제', () => candidateAction(item.candidate_id, 'delete'), 'danger')); row.append(actions); } target.append(row); }); renderPagination($('#history-pagination'), data.page, data.totalPages, loadHistory); $('#status-line').textContent = `예약 ${$('#schedule-list').querySelectorAll('.timeline-item').length}개 · 게시 시도 ${data.total}건`;
@@ -524,8 +580,11 @@ function renderHomeAlerts(dashboard) {
   if (dashboard.pipeline?.empty) { const card = el('div', 'warning'); card.append(el('strong', '', '후보 없음 · 확인 필요/승인/예약이 모두 0개'),
       el('p', '', dashboard.pipeline.emptySinceUtc ? `${fmt(dashboard.pipeline.emptySinceUtc)}부터 비어 있어요. 30분이 지나면 로컬 AI로(꺼져 있으면 Cloudflare) 후보를 만들어 확인 필요에 올립니다.` : '곧 자동 후보 생성을 시도합니다. 직접 글을 쓰거나 Inbox 소재를 선택해도 됩니다.'));
     card.append(button('새 글 쓰기', () => { location.hash = '#write'; }, 'text-button')); alerts.push(card); }
+  const queue = dashboard.flowerQueue;
+  if (queue?.enabled && queue.daysCovered < 3) { const card = el('div', 'warning'); card.append(el('strong', '', '🌸 꽃 게시 대기열이 곧 비어요'),
+      el('p', '', `${queue.lastAtUtc ? `${fmt(queue.lastAtUtc)}까지만 예약돼 있어요 (약 ${queue.daysCovered.toFixed(1)}일 치)` : '예약된 게시물이 없어요'} · 미사용 사진 ${queue.unusedPhotos}장`)); alerts.push(card); }
   const stranded = dashboard.strandedFlowers;
-  if (stranded?.count) { const card = el('div', 'notice flower-alert'); card.append(el('strong', '', `🌸 꽃 사진 ${stranded.count}장이 예약 없이 대기 중`),
+  if (stranded?.count) { const card = el('div', 'notice flower-alert'); card.append(el('strong', '', `🌸 꽃 사진 미사용 ${stranded.count}장 (아직 게시물에 연결 안 됨)`),
       el('p', '', `이번 달 제철: ${(stranded.seasonalFlowers || []).slice(0, 5).join(' · ')} — 제철 꽃 사진을 앞에 두고 1장을 미리 골라뒀어요.`));
     const grid = el('div', 'flower-alert-grid'); const picked = new Set(stranded.items.slice(0, 1).map(item => item.id));
     stranded.items.forEach(item => { const cell = el('label', `flower-card ${picked.has(item.id) ? 'selected' : ''}`); const check = document.createElement('input'); check.type = 'checkbox'; check.checked = picked.has(item.id);
@@ -536,7 +595,37 @@ function renderHomeAlerts(dashboard) {
     card.append(grid, go); alerts.push(card); }
   box.hidden = alerts.length === 0; box.append(...alerts);
 }
-async function openNotifications() { try { const items = await api('/api/notifications'); const target = $('#notification-list'); target.replaceChildren(); if (!items.length) target.append(el('p', 'muted', '알림이 없습니다.')); if ($('#notifications-dialog').open) return; items.forEach(item => { const row = el('button', `compact-item ${item.read_at_utc ? '' : 'unread'}`); row.type = 'button'; row.append(el('strong', item.severity === 'error' ? 'danger' : '', item.title), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`)); row.addEventListener('click', async () => { try { await api(`/api/notifications/${item.id}/read`, { method: 'POST', body: '{}' }); } catch {} row.classList.remove('unread'); if (!item.read_at_utc) { item.read_at_utc = 'read'; const badge = $('#notification-badge'); updateNotificationBadge(Math.max(0, Number(badge.textContent || 0) - 1)); } if (item.action_url) { $('#notifications-dialog').close(); location.hash = item.action_url.replace('/#', ''); } }); target.append(row); }); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); } }
+const notificationState = { filter: 'all' };
+async function openNotifications() {
+  if ($('#notifications-dialog').open) return;
+  try { state.notifications = await api('/api/notifications'); renderNotifications(); $('#notifications-dialog').showModal(); } catch (error) { toast(error.message, 'danger'); }
+}
+function renderNotifications() {
+  const target = $('#notification-list'); target.replaceChildren(); const items = state.notifications || [];
+  const severityRank = { error: 0, warning: 1 };
+  const bar = el('div', 'filter-scroll');
+  [['all', '전체'], ['unread', '안 읽음'], ['error', '오류']].forEach(([key, label]) => { const chip = button(label, () => { notificationState.filter = key; renderNotifications(); }); chip.classList.toggle('active', notificationState.filter === key); bar.append(chip); });
+  const readAll = button('모두 읽음', async () => { try { const result = await api('/api/notifications/read-all', { method: 'POST', body: '{}' }); items.forEach(item => { item.read_at_utc ||= 'read'; }); updateNotificationBadge(result.unread); renderNotifications(); } catch (error) { toast(error.message, 'danger'); } }, 'text-button');
+  bar.append(readAll); target.append(bar);
+  // 진행 중인 오류(수집·토큰)는 항상 맨 위에 고정한다.
+  const issues = state.dashboard?.issues || [];
+  if (issues.length) { const pinned = el('section', 'pinned-issues'); pinned.append(el('strong', 'danger', `진행 중인 문제 ${issues.length}건`));
+    issues.slice(0, 5).forEach(issue => { const row = el('button', 'compact-item pinned'); row.type = 'button'; row.append(el('strong', 'danger', issue.title), el('p', '', issue.action)); row.addEventListener('click', () => { $('#notifications-dialog').close(); openIssues(issues); }); pinned.append(row); });
+    target.append(pinned); }
+  // 같은 종류·제목의 알림은 하나로 묶고 횟수를 보여준다.
+  const groups = new Map();
+  items.forEach(item => { if (notificationState.filter === 'unread' && item.read_at_utc) return; if (notificationState.filter === 'error' && item.severity !== 'error') return;
+    const key = `${item.type}|${item.type === 'PUBLISH_FAILED' || item.type === 'PUBLISH_RETRY' ? item.id : item.title}`; const group = groups.get(key) || { items: [], latest: item }; group.items.push(item); groups.set(key, group); });
+  const ordered = [...groups.values()].sort((left, right) => (Number(Boolean(left.items.every(item => item.read_at_utc))) - Number(Boolean(right.items.every(item => item.read_at_utc)))) || ((severityRank[left.latest.severity] ?? 2) - (severityRank[right.latest.severity] ?? 2)) || right.latest.created_at_utc.localeCompare(left.latest.created_at_utc));
+  if (!ordered.length) target.append(el('p', 'muted', '알림이 없습니다.'));
+  ordered.forEach(group => { const item = group.latest; const unread = group.items.filter(entry => !entry.read_at_utc).length;
+    const row = el('button', `compact-item ${unread ? 'unread' : ''} sev-${item.severity}`); row.type = 'button';
+    row.append(el('strong', item.severity === 'error' ? 'danger' : item.severity === 'warning' ? 'warning-text' : '', `${item.title}${group.items.length > 1 ? ` · ${group.items.length}건` : ''}`), el('p', '', `${fmt(item.created_at_utc)} · ${item.body}`));
+    row.addEventListener('click', async () => { const ids = group.items.filter(entry => !entry.read_at_utc).map(entry => entry.id);
+      if (ids.length) { try { const result = await api('/api/notifications/read-all', { method: 'POST', body: JSON.stringify({ ids }) }); group.items.forEach(entry => { entry.read_at_utc ||= 'read'; }); updateNotificationBadge(result.unread); } catch {} }
+      if (item.action_url) { $('#notifications-dialog').close(); location.hash = item.action_url.replace('/#', ''); } else renderNotifications(); });
+    target.append(row); });
+}
 async function openSettings() {
   if ($('#settings-dialog').open) return;
   $('#admin-key').value = state.apiKey; renderAuthPanel();
@@ -1246,3 +1335,5 @@ if (document.readyState === 'loading') {
 } else {
   bindInboxExtraActions();
 }
+$('#input-content').addEventListener('input', updateInputCounter);
+$('#flower-caption-save').addEventListener('click', async () => { try { await api('/api/flower/settings', { method: 'PUT', body: JSON.stringify({ captionSections: { meaning: $('#cap-meaning').checked, care: $('#cap-care').checked, question: $('#cap-question').checked, hashtags: $('#cap-hashtags').checked }, captionExtra: $('#cap-extra').value, aiNoticeEnabled: $('#ai-notice-enabled').checked, aiNoticeText: $('#ai-notice-text').value }) }); toast('캡션 설정을 저장했어요.', 'success'); } catch (error) { toast(error.message, 'danger'); } });

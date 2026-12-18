@@ -109,3 +109,40 @@ export function parseFlowerCaption(text: string): FlowerCaption | null {
 export function composeInstagramCaption(value: FlowerCaption): string {
   return `${value.caption}\n\n${value.hashtags.join(" ")}`.trim();
 }
+
+// ---- 캡션 템플릿 / AI 제작 표기 ----
+export interface CaptionSections { meaning: boolean; care: boolean; question: boolean; hashtags: boolean; }
+export const DEFAULT_CAPTION_SECTIONS: CaptionSections = { meaning: true, care: false, question: true, hashtags: true };
+export const DEFAULT_AI_NOTICE = "이미지는 AI로 제작했어요.";
+
+export function parseCaptionSections(value: unknown): CaptionSections {
+  let raw: unknown = value;
+  if (typeof value === "string") { try { raw = JSON.parse(value); } catch { return DEFAULT_CAPTION_SECTIONS; } }
+  const row = (raw && typeof raw === "object" ? raw : {}) as Partial<CaptionSections>;
+  const pick = (key: keyof CaptionSections) => typeof row[key] === "boolean" ? row[key] as boolean : DEFAULT_CAPTION_SECTIONS[key];
+  return { meaning: pick("meaning"), care: pick("care"), question: pick("question"), hashtags: pick("hashtags") };
+}
+
+/** 사진이 AI로 만든 이미지인지: 메모에 AI 표기가 있거나 분석 정보에 aiGenerated 표시가 있을 때 */
+export function isAiAsset(asset: { note?: string | null; vision?: Record<string, unknown> | null; status?: string }): boolean {
+  return asset.vision?.aiGenerated === true || asset.status === "Generated" || /(^|[^a-z])AI([^a-z]|$)|인공지능|AI로\s*제작|AI\s*생성/i.test(asset.note ?? "");
+}
+
+/** AI 제작 표기를 본문 끝(해시태그 앞)에 한 번만 넣는다. */
+export function applyAiNotice(caption: string, aiMade: boolean, notice = DEFAULT_AI_NOTICE): string {
+  if (!aiMade || !notice.trim() || /AI로\s*제작|AI\s*생성|인공지능으로/.test(caption)) return caption;
+  const firstTag = caption.search(/(^|\n)\s*#[^\s#]/);
+  if (firstTag < 0) return `${caption.trimEnd()}\n\n${notice.trim()}`;
+  const split = caption.indexOf("#", firstTag);
+  return `${caption.slice(0, split).trimEnd()}\n\n${notice.trim()}\n\n${caption.slice(split)}`.trim();
+}
+
+// ---- 대기열 잔여일 ----
+export interface QueueCoverage { scheduledCount: number; lastAtUtc: string | null; daysCovered: number; }
+/** 예약된 게시물이 앞으로 며칠 치(마지막 예약까지 남은 일수)인지 계산한다. */
+export function queueCoverage(scheduledAtUtc: readonly string[], now: Date): QueueCoverage {
+  const future = scheduledAtUtc.filter((iso) => Date.parse(iso) > now.getTime()).sort();
+  const last = future.at(-1) ?? null;
+  return { scheduledCount: future.length, lastAtUtc: last, daysCovered: last ? Math.max(0, (Date.parse(last) - now.getTime()) / 86400000) : 0 };
+}
+export const QUEUE_WARNING_DAYS = 3;

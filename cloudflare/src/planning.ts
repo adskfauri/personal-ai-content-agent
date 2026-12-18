@@ -2,7 +2,7 @@
 // Pure helpers are exported for tests; the D1 access lives in index.ts.
 
 export interface ContentPillar { name: string; keywords: string[]; target: number; }
-export interface PlanningPost { id: string; title: string; content: string; topic: string; status: string; atUtc: string; }
+export interface PlanningPost { id: string; title: string; content: string; topic: string; status: string; atUtc: string; channel?: string; pillar?: string; }
 
 export const DEFAULT_PILLARS: ContentPillar[] = [
   { name: "AI 업무 자동화", keywords: ["AI", "자동화", "Claude", "GPT", "Codex", "LLM", "MCP", "STT", "에이전트", "프롬프트"], target: 40 },
@@ -43,7 +43,7 @@ export function pillarBalance(posts: readonly PlanningPost[], pillars: readonly 
   const counts = new Map(pillars.map((pillar) => [pillar.name, 0]));
   let unclassified = 0;
   for (const post of posts) {
-    const name = classifyPillar(`${post.topic} ${post.title} ${post.content}`, pillars);
+    const name = post.pillar && counts.has(post.pillar) ? post.pillar : classifyPillar(`${post.topic} ${post.title} ${post.content}`, pillars);
     if (name) counts.set(name, (counts.get(name) ?? 0) + 1); else unclassified++;
   }
   const classified = [...counts.values()].reduce((sum, value) => sum + value, 0);
