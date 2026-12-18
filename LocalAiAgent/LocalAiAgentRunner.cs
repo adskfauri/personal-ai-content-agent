@@ -73,7 +73,7 @@ public sealed class LocalAiAgentRunner(AgentSettings settings, HttpClient worker
             { modelId = model.ModelId, sizeBytes = model.SizeBytes, modifiedAtUtc = model.ModifiedAtUtc }).ToArray();
         using var response = await PostAsync("api/local-ai/agent/poll", request, cancellationToken);
         // 매 poll 결과를 한 줄로 남긴다(상태 코드·시각·Ollama 상태만. 키와 프롬프트는 기록하지 않는다).
-        Console.WriteLine($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] poll HTTP {(int)response.StatusCode} host={settings.ApiBaseUri.Host} agent={_agentId[..Math.Min(8, _agentId.Length)]} ollama={(runtimeError ?? "ready")} models={(models is null ? "-" : models.Count.ToString())}");
+        Console.WriteLine($"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] poll HTTP {(int)response.StatusCode} host={settings.ApiBaseUri.Host} agent={_agentId[..Math.Min(8, _agentId.Length)]} ollama={(runtimeError ?? "ready")} models={(models is null ? "-" : models.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))}");
         if (response.StatusCode == HttpStatusCode.Unauthorized) throw new AgentAuthenticationException();
         if (!response.IsSuccessStatusCode) throw new HttpRequestException("SocialAI Agent poll failed with HTTP " + (int)response.StatusCode);
         var payload = await response.Content.ReadFromJsonAsync<PollResponse>(JsonOptions, cancellationToken);
