@@ -88,6 +88,17 @@ async function withBusy(target, work) { if (state.busy) return; setBusy(true, ta
 function toast(message, type = '') { const target = $('#toast'); target.textContent = message; target.className = `toast ${type}`; target.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => target.hidden = true, 3600); }
 function el(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; }
 function button(text, action, className = '') { const node = el('button', className, text); node.type = 'button'; node.addEventListener('click', action); return node; }
+function confirmButton(text, confirmText, action, className = '') {
+  const node = el('button', className, text); node.type = 'button'; let armed = false; let busy = false; let timer = null;
+  const reset = () => { armed = false; node.textContent = text; node.classList.remove('armed'); };
+  node.addEventListener('click', async () => {
+    if (busy) return;
+    if (!armed) { armed = true; node.textContent = confirmText; node.classList.add('armed'); timer = setTimeout(reset, 5000); return; }
+    clearTimeout(timer); busy = true; node.disabled = true; node.textContent = '처리 중…';
+    try { await action(); } catch (error) { toast(error.message || '요청에 실패했어요.', 'danger'); busy = false; node.disabled = false; reset(); }
+  });
+  return node;
+}
 function fmt(value, withDate = true) { if (!value) return '기록 없음'; return new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: withDate ? 'short' : undefined, day: withDate ? 'numeric' : undefined, weekday: withDate ? 'short' : undefined, hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)); }
 function localInputValue(iso) { const date = new Date(iso || Date.now() + 3600000); const parts = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date); return parts.replace(' ', 'T'); }
 function kstInputToIso(value) { return value ? new Date(`${value}:00+09:00`).toISOString() : ''; }
@@ -210,10 +221,11 @@ async function loadFlowers() {
     if (post.lastError) row.append(el('p', 'danger', post.lastError));
     if (post.permalink) { const link = el('a', 'link-button', '인스타에서 보기'); link.href = post.permalink; link.target = '_blank'; link.rel = 'noopener'; row.append(link); }
     const actions = el('div', 'card-actions');
-    if (['Draft', 'Cancelled', 'DryRun', 'Failed'].includes(post.status)) actions.append(button('삭제', async () => { if (!confirm('대기열에서 이 게시물을 지울까요? 사진은 남아 있어 다시 게시물로 만들 수 있어요.')) return; try { await api(`/api/flower/posts/${post.id}`, { method: 'DELETE' }); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'danger'));
+    if (['Draft', 'Cancelled', 'DryRun', 'Failed'].includes(post.status)) actions.append(confirmButton('삭제', '한 번 더 누르면 삭제(사진은 남아요)', async () => { await api(`/api/flower/posts/${post.id}`, { method: 'DELETE' }); toast('대기열에서 지웠어요.', 'success'); await loadFlowers(); }, 'danger'));
     if (!caption.disabled) actions.append(button('캡션 다시 만들기', async () => { try { await withBusy($('[data-view="write"]'), () => api(`/api/flower/posts/${post.id}/regenerate`, { method: 'POST', body: '{}' })); toast('캡션을 새로 만들었어요.', 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }));
     if (!caption.disabled) actions.append(button('캡션 저장', async () => { try { await api(`/api/flower/posts/${post.id}`, { method: 'PUT', body: JSON.stringify({ caption: caption.value }) }); toast('캡션을 저장했습니다.', 'success'); } catch (error) { toast(error.message, 'danger'); } }),
-      button('취소', async () => { if (!confirm('이 게시물을 취소할까요?')) return; try { await api(`/api/flower/posts/${post.id}/cancel`, { method: 'POST', body: '{}' }); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'danger'),
+      confirmButton('취소', '한 번 더 누르면 취소', async () => { const result = await api(`/api/flower/posts/${post.id}/cancel`, { method: 'POST', body: '{}' }); if (result?.status !== 'Cancelled') throw new Error(`취소되지 않았어요(현재 상태: ${result?.status || '알 수 없음'})`); toast('예약을 취소했어요.', 'success'); await loadFlowers(); }, 'danger'),
+      confirmButton('취소 후 삭제', '한 번 더 누르면 삭제', async () => { const result = await api(`/api/flower/posts/${post.id}/cancel`, { method: 'POST', body: '{}' }); if (result?.status !== 'Cancelled') throw new Error(`취소되지 않았어요(현재 상태: ${result?.status || '알 수 없음'})`); await api(`/api/flower/posts/${post.id}`, { method: 'DELETE' }); toast('예약을 취소하고 대기열에서 지웠어요.', 'success'); await loadFlowers(); }, 'danger'),
       button(post.dryRun ? '지금 Dry-run' : '지금 게시', async () => { if (!confirm(post.dryRun ? 'Dry-run으로 지금 처리합니다. 실제 게시되지 않습니다.' : '지금 인스타그램에 실제로 게시합니다. 계속할까요?')) return; try { const result = await api(`/api/flower/posts/${post.id}/publish-now`, { method: 'POST', body: JSON.stringify({ confirm: true }) }); toast(`처리 결과: ${result.outcome}`, result.outcome === 'failed' ? 'danger' : 'success'); await loadFlowers(); } catch (error) { toast(error.message, 'danger'); } }, 'approve'));
     row.append(actions); list.append(row); });
 }

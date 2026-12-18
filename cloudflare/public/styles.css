@@ -71,3 +71,4 @@
 .flower-card-tools button{min-height:30px;padding:0 6px;font-size:.72rem}
 .home-alerts{display:grid;gap:8px}.home-alerts p{margin:5px 0}.summary-item.clickable{cursor:pointer;color:var(--text);font:inherit}.danger-border{border-color:var(--danger)!important}
 .flower-alert-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:6px;margin:8px 0}
+button.armed{outline:2px solid var(--danger);font-weight:700}
