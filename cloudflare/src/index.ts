@@ -16,6 +16,7 @@ import { flowerQueueStatus, routeFlowerStudio, runPlatformQueue, serveMedia, typ
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
 import { QUEUE_WARNING_DAYS } from "./platform-queue";
+import { backoffActive, braveDecision, DEFAULT_BRAVE_LIMITS, daysUntil, EXPIRY_WARN_DAYS, parseGithubExpiry, rollBraveUsage, SOURCE_FAILURE_WARN_AT } from "./automation";
 import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
@@ -1730,7 +1731,7 @@ async function compose(env: Env, source: string[], purpose: string, style = "nat
   return cleaned.sanitizedContent;
 }
 
-const REPEAT_SUPPRESSED_TYPES = new Set(["FLOWER_STRANDED", "FLOWER_QUEUE_LOW", "PIPELINE_EMPTY", "THREADS_INSIGHTS_AUTH"]);
+const REPEAT_SUPPRESSED_TYPES = new Set(["SOURCE_FAILING", "FLOWER_STRANDED", "FLOWER_QUEUE_LOW", "PIPELINE_EMPTY", "THREADS_INSIGHTS_AUTH"]);
 async function notify(env: Env, dedupeKey: string, title: string, body: string, url: string, candidateId: string | null, type: string, severity: string,
   actions: Array<{ action: string; title: string }> = []): Promise<void> {
   // 같은 경고가 매일 반복되지 않도록, 반복성 알림은 같은 종류·제목이면 72시간 동안 한 번만 만든다.
@@ -1763,26 +1764,30 @@ async function sendTelegram(env: Env, title: string, body: string, url: string):
 }
 
 async function collectGitHub(env: Env): Promise<{ collected: number; skipped: boolean; reason?: string }> {
+  let githubMeta: Record<string, unknown> | undefined;
   if (!env.GITHUB_USERNAME) return { collected: 0, skipped: true, reason: "GITHUB_USERNAME_NOT_CONFIGURED" };
   const now = new Date().toISOString(); const headers = new Headers({ accept: "application/vnd.github+json", "user-agent": "SocialAI-Collector" });
   const limitedUntil = await settingValue(env, "github_rate_limit_until", "");
   if (limitedUntil && Date.parse(limitedUntil) > Date.now()) return { collected: 0, skipped: true, reason: "GITHUB_RATE_LIMITED" };
-  if (!env.GITHUB_TOKEN) {
-    // 토큰이 없으면 공개 API 한도(시간당 60회)를 아끼려고 60분에 한 번만 시도한다.
-    const lastTry = await settingValue(env, "github_last_tokenless_attempt", "");
-    if (lastTry && Date.now() - Date.parse(lastTry) < 60 * 60000) return { collected: 0, skipped: true, reason: "GITHUB_TOKENLESS_THROTTLED" };
-    await putSetting(env, "github_last_tokenless_attempt", now);
-  }
-  if (env.GITHUB_TOKEN) headers.set("authorization", `Bearer ${env.GITHUB_TOKEN}`);
+  // 토큰이 없거나 만료·무효로 확인된 토큰이면 수집을 끄고 '토큰 필요'로만 표시한다(문제로 쌓지 않음).
+  const tokenHash = env.GITHUB_TOKEN ? await sha256(env.GITHUB_TOKEN) : "";
+  if (!env.GITHUB_TOKEN) { await setSourceState(env, "GitHub", "Cloud API", "TokenRequired", { reason: "no_token", note: "SOCIALAI_GITHUB_TOKEN을 등록하면 인증 수집으로 전환됩니다." }); return { collected: 0, skipped: true, reason: "GITHUB_TOKEN_REQUIRED" }; }
+  if (await settingValue(env, "github_invalid_token_hash", "") === tokenHash) return { collected: 0, skipped: true, reason: "GITHUB_TOKEN_INVALID" };
+  if (await sourceBackoff(env, "GitHub")) return { collected: 0, skipped: true, reason: "GITHUB_BACKOFF" };
+  headers.set("authorization", `Bearer ${env.GITHUB_TOKEN}`);
   try {
-    const endpoint = env.GITHUB_TOKEN ? "events" : "events/public";
-    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(env.GITHUB_USERNAME)}/${endpoint}?per_page=30`, { headers });
+    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(env.GITHUB_USERNAME)}/events?per_page=30`, { headers });
+    const rateMeta = { rateLimit: Number(response.headers.get("x-ratelimit-limit")) || null, rateRemaining: Number(response.headers.get("x-ratelimit-remaining")) || 0,
+      rateResetUtc: response.headers.get("x-ratelimit-reset") ? new Date(Number(response.headers.get("x-ratelimit-reset")) * 1000).toISOString() : null,
+      tokenExpiresAtUtc: parseGithubExpiry(response.headers.get("github-authentication-token-expiration")) };
+    if (response.status === 401) { await putSetting(env, "github_invalid_token_hash", tokenHash); await setSourceState(env, "GitHub", "Cloud API", "TokenRequired", { reason: "token_invalid_or_expired", note: "토큰이 만료되었거나 무효입니다. 새 토큰을 등록하세요.", ...rateMeta }); return { collected: 0, skipped: true, reason: "GITHUB_TOKEN_INVALID" }; }
     if (!response.ok) {
-      const failure = classifyGithubFailure(response.status, response.headers, Boolean(env.GITHUB_TOKEN));
+      const failure = classifyGithubFailure(response.status, response.headers, true);
       if (failure.kind === "rate_limit" && failure.resetAtUtc) await putSetting(env, "github_rate_limit_until", failure.resetAtUtc);
       const body = await errorBodyText(response);
-      throw Object.assign(new Error(failure.message), { detail: body });
+      throw Object.assign(new Error(failure.message), { detail: body, meta: rateMeta });
     }
+    githubMeta = rateMeta;
     await putSetting(env, "github_rate_limit_until", "");
     const events = await response.json() as Array<{ id: string; type: string; created_at: string; repo: { name: string }; public?: boolean; payload?: Record<string, unknown> }>;
     let collected = 0;
@@ -1798,8 +1803,8 @@ async function collectGitHub(env: Env): Promise<{ collected: number; skipped: bo
         VALUES(?,'GitHub',?,?,?,?, 'Development',?,?,'Received')`).bind(`github:${event.id}`, event.id, new Date(event.created_at).toISOString(), title, content, hash, now).run();
       collected += (result.meta.changes ?? 0) > 0 ? 1 : 0;
     }
-    await updateSourceStatus(env, "GitHub", "Cloud API", now, collected, null); return { collected, skipped: false };
-  } catch (error) { await updateSourceStatus(env, "GitHub", "Cloud API", now, 0, safeError(error), 0, (error as { detail?: string }).detail || null); return { collected: 0, skipped: false, reason: safeError(error) }; }
+    await updateSourceStatus(env, "GitHub", "Cloud API", now, collected, null, 0, null, { meta: githubMeta }); return { collected, skipped: false };
+  } catch (error) { await updateSourceStatus(env, "GitHub", "Cloud API", now, 0, safeError(error), 0, (error as { detail?: string }).detail || null, { meta: (error as { meta?: Record<string, unknown> }).meta }); return { collected: 0, skipped: false, reason: safeError(error) }; }
 }
 function githubEventSummary(event: { type: string; payload?: Record<string, unknown> }): string {
   const payload = event.payload ?? {};
@@ -2176,7 +2181,18 @@ async function notifyUpcoming(env: Env): Promise<void> {
 }
 
 async function createSearchInput(env: Env): Promise<void> {
-  if (!env.BRAVE_SEARCH_API_KEY || !(await booleanSetting(env, "web_search_enabled", true))) return;
+  if (!env.BRAVE_SEARCH_API_KEY) { await setSourceState(env, "Web", "Brave Search API", "TokenRequired", { reason: "no_key", note: "BRAVE_SEARCH_API_KEY를 등록하면 웹검색 수집이 켜집니다." }); return; }
+  if (!(await booleanSetting(env, "web_search_enabled", true))) return;
+  if (await sourceBackoff(env, "Web")) return;
+  const limits = { daily: Number(await settingValue(env, "brave_daily_limit", String(DEFAULT_BRAVE_LIMITS.daily))) || DEFAULT_BRAVE_LIMITS.daily,
+    monthly: Number(await settingValue(env, "brave_monthly_limit", String(DEFAULT_BRAVE_LIMITS.monthly))) || DEFAULT_BRAVE_LIMITS.monthly };
+  const usage = rollBraveUsage(await settingValue(env, "brave_usage", "{}"), kstDate(new Date()));
+  const decision = braveDecision(usage, limits, await settingValue(env, "brave_last_call_utc", "") || null);
+  const quotaMeta = { dayCount: usage.dayCount, dailyLimit: limits.daily, monthCount: usage.monthCount, monthlyLimit: limits.monthly, throttled: decision.throttled };
+  if (!decision.allowed) { await setSourceState(env, "Web", "Brave Search API", decision.reason === "throttled_near_limit" ? "Throttled" : "LimitReached", { ...quotaMeta, reason: decision.reason }); return; }
+  usage.dayCount += 1; usage.monthCount += 1;
+  await putSetting(env, "brave_usage", JSON.stringify(usage)); await putSetting(env, "brave_last_call_utc", new Date().toISOString());
+  quotaMeta.dayCount = usage.dayCount; quotaMeta.monthCount = usage.monthCount;
   const interests = ["Cloudflare", "AI", "Docker", "Git", "OAuth", "ASP.NET", "JavaScript", "TypeScript", "Cloud", "Linux", "Network", "Automation", "LLM", "Threads"];
   const history = await env.DB.prepare(`SELECT raw_content FROM content_inputs WHERE source_type IN ('Manual','GitHub','ChatGPT','Codex')
     AND deleted_at_utc IS NULL AND created_at_utc>=? ORDER BY created_at_utc DESC LIMIT 12`)
@@ -2190,11 +2206,11 @@ async function createSearchInput(env: Env): Promise<void> {
   const url = new URL("https://api.search.brave.com/res/v1/web/search");
   url.searchParams.set("q", query); url.searchParams.set("count", "8"); url.searchParams.set("freshness", "pm");
   const response = await fetchWithTimeout(url.toString(), { headers: { accept: "application/json", "x-subscription-token": env.BRAVE_SEARCH_API_KEY } }, 12000);
-  if (!response.ok) { await updateSourceStatus(env, "Web", "Brave Search API", new Date().toISOString(), 0, `HTTP ${response.status}`, 0, await errorBodyText(response)); return; }
+  if (!response.ok) { await updateSourceStatus(env, "Web", "Brave Search API", new Date().toISOString(), 0, `HTTP ${response.status}`, 0, await errorBodyText(response), { meta: quotaMeta }); return; }
   const data = await response.json() as { web?: { results?: Array<{ title?: string; url?: string; description?: string; age?: string }> } };
   const results = (data.web?.results ?? []).filter((item) => item.title && item.url && item.description && isTrustedSearchUrl(item.url))
     .slice(0, 4);
-  if (!results.length) { await updateSourceStatus(env, "Web", "Brave Search API", new Date().toISOString(), 0, null); return; }
+  if (!results.length) { await updateSourceStatus(env, "Web", "Brave Search API", new Date().toISOString(), 0, null, 0, null, { meta: quotaMeta }); return; }
   const sourceText = results.map((item, index) => {
     const title = sanitize(item.title ?? "", privateTerms).sanitizedContent;
     const description = sanitize(item.description ?? "", privateTerms);
@@ -2213,7 +2229,7 @@ async function createSearchInput(env: Env): Promise<void> {
       "공식 출처의 변경을 최근 사용자 경험과 연결한다. 새 기능을 사용해 봤다고 주장하지 말고, 확인된 정보와 개인 경험을 구분한다.",
       "Threads", hash, cleaned.privacyScore, cleaned.risk, JSON.stringify(cleaned.reasons), now, now, sourceId,
       JSON.stringify({ topic, sources: results.map((item) => ({ title: item.title, url: item.url, age: item.age ?? null })) })).run();
-  await updateSourceStatus(env, "Web", "Brave Search API", now, results.length, null);
+  await updateSourceStatus(env, "Web", "Brave Search API", now, results.length, null, 0, null, { meta: quotaMeta });
 }
 
 function isTrustedSearchUrl(value: string): boolean {
@@ -2227,6 +2243,7 @@ function isTrustedSearchUrl(value: string): boolean {
 }
 
 async function collectPostMetrics(env: Env): Promise<void> {
+  if (await sourceBackoff(env, "Threads Insights")) return;
   if (!env.THREADS_ACCESS_TOKEN) return;
   const since = new Date(Date.now() - 24 * 3600000).toISOString();
   const rows = await env.DB.prepare(`SELECT c.id,c.external_post_id FROM candidates c WHERE c.status='Published' AND c.publication_state='Succeeded'
@@ -2395,18 +2412,32 @@ async function recordHeartbeat(env: Env): Promise<void> {
     VALUES('scheduler-heartbeat','SCHEDULER_HEARTBEAT',?,?) ON CONFLICT(id) DO UPDATE SET created_at_utc=excluded.created_at_utc,details=excluded.details`)
     .bind(now, JSON.stringify({ mode: publishMode(env) })).run();
 }
-async function updateSourceStatus(env: Env, sourceType: string, executionMode: string, now: string, count: number, error: string | null, pendingCount = 0, errorDetail: string | null = null): Promise<void> {
+async function updateSourceStatus(env: Env, sourceType: string, executionMode: string, now: string, count: number, error: string | null, pendingCount = 0, errorDetail: string | null = null,
+  opts: { state?: string; meta?: Record<string, unknown> } = {}): Promise<void> {
   // 실패해도 마지막 성공 시각·건수는 지우지 않는다. 실패 정보는 별도 컬럼에 누적한다.
-  await env.DB.prepare(`INSERT INTO source_status(source_type,execution_mode,last_attempt_at_utc,last_success_at_utc,last_item_count,pending_count,last_error,last_error_detail,last_error_at_utc,consecutive_failures,manual_sync_available,updated_at_utc)
-    VALUES(?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(source_type) DO UPDATE SET execution_mode=excluded.execution_mode,last_attempt_at_utc=excluded.last_attempt_at_utc,
+  const state = opts.state ?? (error ? "Error" : "Ok"); const meta = opts.meta ? JSON.stringify(opts.meta) : null;
+  await env.DB.prepare(`INSERT INTO source_status(source_type,execution_mode,last_attempt_at_utc,last_success_at_utc,last_item_count,pending_count,last_error,last_error_detail,last_error_at_utc,consecutive_failures,manual_sync_available,updated_at_utc,state,meta_json)
+    VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?) ON CONFLICT(source_type) DO UPDATE SET execution_mode=excluded.execution_mode,last_attempt_at_utc=excluded.last_attempt_at_utc,
     last_success_at_utc=CASE WHEN excluded.last_error IS NULL THEN excluded.last_success_at_utc ELSE source_status.last_success_at_utc END,
     last_item_count=CASE WHEN excluded.last_error IS NULL THEN excluded.last_item_count ELSE source_status.last_item_count END,
     last_error=excluded.last_error,
     last_error_detail=CASE WHEN excluded.last_error IS NULL THEN NULL ELSE excluded.last_error_detail END,
     last_error_at_utc=CASE WHEN excluded.last_error IS NULL THEN source_status.last_error_at_utc ELSE excluded.last_error_at_utc END,
     consecutive_failures=CASE WHEN excluded.last_error IS NULL THEN 0 ELSE source_status.consecutive_failures+1 END,
+    state=excluded.state,meta_json=COALESCE(excluded.meta_json,source_status.meta_json),
     pending_count=?,updated_at_utc=excluded.updated_at_utc`)
-    .bind(sourceType, executionMode, now, error ? null : now, count, pendingCount, error, errorDetail, error ? now : null, error ? 1 : 0, now, pendingCount).run();
+    .bind(sourceType, executionMode, now, error ? null : now, count, pendingCount, error, errorDetail, error ? now : null, error ? 1 : 0, now, state, meta, pendingCount).run();
+}
+/** 수집을 시도하지 않은 상태(토큰 필요·한도 보호 등)만 기록한다. 오류로 쌓지 않는다. */
+async function setSourceState(env: Env, sourceType: string, executionMode: string, state: string, meta: Record<string, unknown>): Promise<void> {
+  const now = new Date().toISOString();
+  await env.DB.prepare(`INSERT INTO source_status(source_type,execution_mode,state,meta_json,last_error,last_error_detail,consecutive_failures,manual_sync_available,updated_at_utc)
+    VALUES(?,?,?,?,NULL,NULL,0,1,?) ON CONFLICT(source_type) DO UPDATE SET execution_mode=excluded.execution_mode,state=excluded.state,meta_json=excluded.meta_json,
+    last_error=NULL,last_error_detail=NULL,consecutive_failures=0,updated_at_utc=excluded.updated_at_utc`).bind(sourceType, executionMode, state, JSON.stringify(meta), now).run();
+}
+async function sourceBackoff(env: Env, sourceType: string): Promise<boolean> {
+  const row = await env.DB.prepare("SELECT consecutive_failures failures,last_attempt_at_utc last FROM source_status WHERE source_type=?").bind(sourceType).first<{ failures: number; last: string | null }>();
+  return backoffActive(Number(row?.failures ?? 0), row?.last ?? null);
 }
 // 외부 API 오류 응답 원문(토큰 제거, 길이 제한)
 async function errorBodyText(response: Response): Promise<string> {
@@ -2662,8 +2693,13 @@ async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Prom
       ? "Meta 개발자 > 앱 > Threads 사용 사례에서 사용자 토큰을 새로 만들어 GitHub Secrets THREADS_ACCESS_TOKEN에 등록하세요. 배포되면 이후엔 매주 자동 연장됩니다."
       : "Graph API 탐색기에서 토큰을 새로 받아 GitHub Secrets에 등록하세요. 이후엔 만료 없는 페이지 토큰으로 자동 전환됩니다.",
     reconnect: true, at: item.checkedAtUtc, link: item.name === "THREADS_ACCESS_TOKEN" ? "https://developers.facebook.com/apps/" : "https://developers.facebook.com/tools/explorer/" }));
+  const metaRows = await env.DB.prepare("SELECT source_type,meta_json FROM source_status WHERE meta_json IS NOT NULL").all<{ source_type: string; meta_json: string }>();
+  const expiryIssues: DashboardIssue[] = [];
+  for (const row of metaRows.results) { try { const meta = JSON.parse(row.meta_json) as { tokenExpiresAtUtc?: string | null }; const left = daysUntil(meta.tokenExpiresAtUtc);
+    if (left !== null && left < EXPIRY_WARN_DAYS) expiryIssues.push({ kind: "source", title: `${row.source_type} 토큰 만료 ${left <= 0 ? "됨" : `D-${Math.ceil(left)}`}`, cause: `토큰 만료일 ${meta.tokenExpiresAtUtc}`,
+      action: "새 토큰을 발급해 production 환경 비밀값(SOCIALAI_GITHUB_TOKEN)을 교체하세요.", reconnect: true, at: null, link: "https://github.com/settings/personal-access-tokens/new" }); } catch { /* ignore */ } }
   return [
-    ...tokenIssues,
+    ...tokenIssues, ...expiryIssues,
     ...sources.results.map((row) => { const advice = sourceIssueAdvice(row.source_type, row.last_error);
       return { kind: "source" as const, title: `${row.source_type} 수집 실패 · ${row.last_error.split(" · ")[0]}${row.consecutive_failures > 1 ? ` (연속 ${row.consecutive_failures}회)` : ""}`, cause: `${advice.cause}${row.last_error_detail ? `\n원문: ${row.last_error_detail}` : ""}`, action: advice.action,
         reconnect: advice.reconnect, at: row.last_attempt_at_utc, link: advice.reconnect && row.source_type === "GitHub" ? "https://github.com/settings/personal-access-tokens/new" : null }; }),
@@ -2712,6 +2748,8 @@ async function runHealthChecks(env: Env, context: ExecutionContext, now: Date): 
   // Release photos whose queued post was cancelled/deleted, then alert on photos left without a schedule.
   await env.DB.prepare(`UPDATE media_assets SET status='Analyzed' WHERE status='Queued' AND deleted_at_utc IS NULL
     AND NOT EXISTS (SELECT 1 FROM platform_posts p, json_each(p.media_ids) j WHERE j.value=media_assets.id AND p.status IN ('Draft','Scheduled','Publishing','Published','DryRun','Failed'))`).run();
+  const failing = await env.DB.prepare("SELECT source_type,consecutive_failures n FROM source_status WHERE consecutive_failures>=? AND last_error IS NOT NULL").bind(SOURCE_FAILURE_WARN_AT).all<{ source_type: string; n: number }>();
+  for (const row of failing.results) await notify(env, `source-failing-${row.source_type}-${today}`, `${row.source_type} 수집이 ${row.n}회 연속 실패 중`, "일시 오류면 자동 재시도(지수 백오프)로 복구돼요. 계속되면 홈의 문제 목록에서 원인을 확인하세요.", "/#today", null, "SOURCE_FAILING", "warning");
   // 인스타 대기열이 비기 3일 전에 미리 경고한다(하루 1회·72시간 중복 억제).
   const queue = await flowerQueueStatus(env).catch(() => null);
   if (queue?.enabled && queue.daysCovered < QUEUE_WARNING_DAYS) {

@@ -57,6 +57,7 @@ const migrationFiles = [
   "0016_local_ai_job_agent_target.sql",
   "0020_source_status_detail.sql",
   "0021_candidate_pillar.sql",
+  "0022_full_automation.sql",
 ];
 
 let connection: SqliteConnection;

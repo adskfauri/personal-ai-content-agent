@@ -278,9 +278,16 @@ async function loadTodayPending() {
 function updateAttention(issues) { let chip = $('#attention-chip'); if (!chip) { chip = el('button', 'chip attention-chip'); chip.id = 'attention-chip'; chip.type = 'button'; $('#status-line').after(chip); chip.addEventListener('click', () => openIssues(state.dashboard?.issues || [])); }
   chip.hidden = !issues.length; chip.textContent = `주의 · 문제 ${issues.length}건`; }
 function renderSources(sources) { const target = $('#source-list'); target.replaceChildren(); sources.forEach(source => { const item = el('div', 'compact-item');
-  const failing = Boolean(source.last_error);
-  item.append(el('strong', failing ? 'danger' : '', `${source.source_type}${failing ? ' · 주의' : ''}`),
+  const failing = Boolean(source.last_error); let meta = {}; try { meta = JSON.parse(source.meta_json || '{}'); } catch {}
+  const stateLabels = { TokenRequired: '토큰 필요', Throttled: '한도 근접 · 주기 낮춤', LimitReached: '무료 한도 도달 · 중단' };
+  const metaLines = [];
+  if (meta.rateLimit) metaLines.push(`rate limit 잔량 ${meta.rateRemaining}/${meta.rateLimit}${meta.rateResetUtc ? ` · 초기화 ${fmt(meta.rateResetUtc)}` : ''}`);
+  if (meta.tokenExpiresAtUtc) { const left = Math.ceil((Date.parse(meta.tokenExpiresAtUtc) - Date.now()) / 86400000); metaLines.push(`토큰 만료 ${fmt(meta.tokenExpiresAtUtc)} (D-${left})`); }
+  if (meta.monthlyLimit) metaLines.push(`Brave 사용량 오늘 ${meta.dayCount}/${meta.dailyLimit} · 이번 달 ${meta.monthCount}/${meta.monthlyLimit} (남은 ${Math.max(0, meta.monthlyLimit - meta.monthCount)}회)`);
+  if (meta.note) metaLines.push(meta.note);
+  item.append(el('strong', failing ? 'danger' : (stateLabels[source.state] ? 'warning-text' : ''), `${source.source_type}${failing ? ' · 주의' : (stateLabels[source.state] ? ` · ${stateLabels[source.state]}` : '')}`),
     el('p', '', `${source.execution_mode} · 마지막 시도 ${fmt(source.last_attempt_at_utc)} · 마지막 성공 ${source.last_success_at_utc ? fmt(source.last_success_at_utc) : '없음'} · 최근 성공 수집 ${source.last_item_count || 0}건`));
+  metaLines.forEach(line => item.append(el('p', '', line)));
   if (failing) { const note = el('p', 'danger', `오류: ${kstify(source.last_error)} · 연속 ${Math.max(1, source.consecutive_failures || 0)}회 실패${source.last_error_at_utc ? ` · 최근 실패 ${fmt(source.last_error_at_utc)}` : ''}`); item.append(note);
     if (source.last_error_detail) { const more = el('details', 'detail-section'); more.append(el('summary', '', '오류 원문 보기'), el('p', 'detail-content', kstify(source.last_error_detail))); item.append(more); } }
   target.append(item); }); }

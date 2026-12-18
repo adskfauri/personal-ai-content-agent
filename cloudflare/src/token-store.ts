@@ -16,7 +16,7 @@ export interface TokenHealth { name: TokenName; ok: boolean; kind: string | null
 const THREADS_REFRESH_URL = "https://graph.threads.net/refresh_access_token";
 const THREADS_REFRESH_EVERY_MS = 7 * 86400000;
 const RETRY_AFTER_FAILURE_MS = 6 * 3600000;
-export const TOKEN_WARN_DAYS = 7;
+export const TOKEN_WARN_DAYS = 14;
 
 export function cleanToken(value: string | undefined): string {
   return (value ?? "").trim().replace(/^Bearer\s+/i, "").replace(/^["']|["']$/g, "").trim();
