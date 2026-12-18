@@ -60,10 +60,14 @@ jobs:
           if [ -n "$SOCIALAI_GITHUB_TOKEN" ]; then
             printf '%s' "$SOCIALAI_GITHUB_TOKEN" | npx wrangler secret put GITHUB_TOKEN
           fi
+          if [ -n "$BRAVE_SEARCH_API_KEY" ]; then
+            printf '%s' "$BRAVE_SEARCH_API_KEY" | npx wrangler secret put BRAVE_SEARCH_API_KEY
+          fi
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
           INSTAGRAM2_ACCESS_TOKEN: ${{ secrets.INSTAGRAM2_ACCESS_TOKEN }}
           SOCIALAI_GITHUB_TOKEN: ${{ secrets.SOCIALAI_GITHUB_TOKEN }}
+          BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY }}
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
