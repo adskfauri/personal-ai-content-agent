@@ -73,3 +73,26 @@ export function sortBySeason<T extends { flowerName: string | null; createdAtUtc
 
 export const PIPELINE_EMPTY_GRACE_MINUTES = 30;
 export const STRANDED_FLOWER_HOURS = 6;
+
+// ---- 게시 전 품질 게이트 ----
+const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+export interface QualityCheck { issues: string[]; }
+/** 자동 게시 전 확인이 필요한 글인지 판정한다. 문제가 있으면 확인 필요로 돌리고 무응답 자동 게시에서 제외한다. */
+export function qualityIssues(title: string, content: string, scheduledAtUtc?: string): string[] {
+  const issues: string[] = [];
+  const text = `${title}\n${content}`;
+  if (/^\s{0,3}#{1,6}\s+\S/m.test(content) || /\*\*[^*\n]+\*\*/.test(content) || /^\s*[-*]\s+\S/m.test(content) || /```/.test(content) || /^\s*>\s+\S/m.test(content)) issues.push("markdown");
+  if (/\.(md|docx?|xlsx?|pptx?|txt|json|ya?ml)\b/i.test(title) || /\b(README|AGENTS|CLAUDE)\b/.test(title) || /^(작업\s*지시|프롬프트|감사\s*결과|보고서|요청서|회의록)/.test(title.trim()) || /^\s*\[(작업|문서|내부|프롬프트)/.test(title)) issues.push("internal_doc_title");
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Cyrillic}\p{Script=Thai}\p{Script=Arabic}]/u.test(text)) issues.push("foreign_characters");
+  const length = [...content.trim()].length;
+  if (length < 40) issues.push("too_short");
+  const day = scheduledAtUtc ? new Date(Date.parse(scheduledAtUtc) + 9 * 3600000).getUTCDay() : null;
+  if (day !== null) {
+    const mentioned = /(?:오늘은?|오늘\s*같은)\s*(월|화|수|목|금|토|일)요일/.exec(text)?.[1] ?? /^\s*(월|화|수|목|금|토|일)요일(?:\s|[,.!]|에|의|은|이|엔)/.exec(title)?.[1];
+    if (mentioned && WEEKDAYS.indexOf(mentioned) !== day) issues.push("weekday_mismatch");
+  }
+  return issues;
+}
+export const QUALITY_LABELS: Record<string, string> = {
+  markdown: "마크다운 문법", internal_doc_title: "내부 문서 같은 제목", foreign_characters: "한자·외국어 문자 혼입", too_short: "너무 짧음", weekday_mismatch: "요일이 예약일과 다름",
+};

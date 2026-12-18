@@ -15,7 +15,7 @@ import { routeGrowthStudio } from "./growth-studio";
 import { routeFlowerStudio, runPlatformQueue, serveMedia, type FlowerDeps } from "./flower-studio";
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
-import { classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
+import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
 import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
@@ -2236,18 +2236,23 @@ async function createCandidateFromInput(env: Env, input: ContentInputRow, post: 
     sourceType: input.source_type, privacyScore: cleaned.privacyScore, duplicateSimilarity,
     freshnessDays: Math.max(0, Math.floor((Date.now() - Date.parse(input.created_at_utc)) / 86400000)) });
   const safetyRisk = maxRisk([cleaned.risk, input.risk, cleaned.risk === "Safe" && input.source_type === "Web" ? "Review" : "Safe"]);
-  const now = new Date(); const candidate: UiCandidate = { id: crypto.randomUUID(), topic: title, title, content: cleaned.sanitizedContent,
+  const now = new Date(); const slotUtc = nextAvailableKstSlot(now, new Set());
+  const quality = qualityIssues(title, cleaned.sanitizedContent, slotUtc);
+  const sameTitle = await env.DB.prepare(`SELECT COUNT(*) count FROM candidates WHERE deleted_at_utc IS NULL AND title=? AND
+    ((status='Published' AND published_at_utc>=?) OR status IN ('Pending','Approved'))`).bind(title, new Date(Date.now() - 30 * 86400000).toISOString()).first<{ count: number }>();
+  const duplicateTitle = Number(sameTitle?.count ?? 0) > 0;
+  const candidate: UiCandidate = { id: crypto.randomUUID(), topic: title, title, content: cleaned.sanitizedContent,
     rawContent: input.raw_content, sourceType: input.source_type, contentType: input.content_type, contentInputId: input.id,
-    scheduledAtUtc: nextAvailableKstSlot(now, new Set()), scheduleType: "Auto", status: "Pending", risk: safetyRisk,
+    scheduledAtUtc: slotUtc, scheduleType: "Auto", status: "Pending", risk: safetyRisk,
     contentScore: scoreBreakdown.total, privacyScore: cleaned.privacyScore, sourceActivityIds: [], generationType, parentCandidateIds: [], createdAtUtc: now.toISOString(), updatedAtUtc: now.toISOString(),
     promptOption: input.processing_mode, lastPublishResult: null, correlationId: crypto.randomUUID(), deletedAtUtc: null, archivedAtUtc: null,
     publicationState: "Idle", externalPostId: null, publishedAtUtc: null, version: 1, promptKey: post.promptKey ?? null,
-    promptVersion: post.promptVersion ?? null, needsReview: Boolean(post.needsReview), duplicateCheckPassed: duplicateSimilarity < 0.72,
+    promptVersion: post.promptVersion ?? null, needsReview: Boolean(post.needsReview) || quality.length > 0, duplicateCheckPassed: duplicateSimilarity < 0.72 && !duplicateTitle,
     autopilotGenerated: autopilot, scoreBreakdown };
   candidate.content = cleaned.sanitizedContent;
   await upsertCandidate(candidate, env); await recordCandidateEvent(env, candidate.id, "CREATED", { contentInputId: input.id, mode: input.processing_mode,
     promptKey: post.promptKey ?? null, promptVersion: post.promptVersion ?? null, needsReview: Boolean(post.needsReview),
-    autopilotGenerated: autopilot, contentScore: scoreBreakdown.total, duplicateSimilarity }); return candidate;
+    autopilotGenerated: autopilot, contentScore: scoreBreakdown.total, duplicateSimilarity, duplicateTitle, qualityIssues: quality }); return candidate;
 }
 
 async function upsertCandidate(candidate: UiCandidate, env: Env): Promise<void> {

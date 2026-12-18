@@ -452,7 +452,7 @@ function renderCandidateFilters() { const target = $('#candidate-filters'); targ
 function renderCandidates() { const target = $('#candidate-list'); target.replaceChildren(); $('#candidate-empty').hidden = state.candidates.length > 0;
   state.candidates.forEach(candidate => { const card = el('article', `candidate-card ${state.selected.has(candidate.id) ? 'selected' : ''}`); const header = document.createElement('header'); const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.className = 'checkbox'; checkbox.checked = state.selected.has(candidate.id); checkbox.disabled = candidate.status === 'Published'; checkbox.addEventListener('change', () => { checkbox.checked ? state.selected.add(candidate.id) : state.selected.delete(candidate.id); renderCandidates(); updateSelection(); });
     const meta = el('div', 'candidate-meta'); meta.append(el('span', `chip ${candidate.risk.toLowerCase()}`, ko(candidate.risk)), el('span', 'chip', ko(candidate.status)), el('span', 'chip', candidate.sourceType)); header.append(meta, checkbox);
-    const quality = `품질 ${candidate.contentScore ?? 0} · ${[...candidate.content].length}자${candidate.duplicateCheckPassed === false ? ' · 비슷한 글 있음' : ''}${candidate.needsReview ? ' · 길이 확인 필요' : ''}`;
+    const quality = `품질 ${candidate.contentScore ?? 0} · ${[...candidate.content].length}자${candidate.duplicateCheckPassed === false ? ' · 비슷한 글 있음' : ''}${candidate.needsReview ? ' · 확인 필요(품질·길이)' : ''}`;
     card.append(header, el('h3', '', candidate.title), el('p', 'candidate-preview', candidate.content), el('p', 'tiny-status', quality), el('p', 'candidate-time', candidate.status === 'Approved' ? `예약 ${fmt(candidate.scheduledAtUtc)}` : `${candidate.contentType} · ${fmt(candidate.createdAtUtc)}`));
     const actions = el('div', 'card-actions'); actions.append(button('상세', () => openCandidate(candidate.id)));
     if (candidate.status === 'Pending') actions.append(button('NO', () => candidateAction(candidate.id, 'reject'), 'danger'), button('OK · 예약', () => candidateAction(candidate.id, 'approve'), 'approve'));
@@ -470,6 +470,9 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   const meta = el('section', 'detail-section'); meta.append(el('h3', '', '상태'), el('p', '', `${ko(candidate.status)} · ${ko(candidate.publicationState)} · ${ko(candidate.risk)}`), el('p', 'muted', `${candidate.sourceType} · ${candidate.contentType} · 예약 ${fmt(candidate.scheduledAtUtc)}`));
   const raw = el('details', 'detail-section'); const summary = el('summary', '', '원문 보기'); raw.append(summary, el('p', 'detail-content', candidate.rawContent || '연결된 원재료가 없습니다.'));
   const history = el('section', 'detail-section'); history.append(el('h3', '', '수정·작업 이력'), el('p', 'muted', detail.events.length ? detail.events.map(event => `${fmt(event.created_at_utc)} ${event.action}`).join('\n') : '기록 없음'));
+  const QUALITY = { markdown: '마크다운 문법', internal_doc_title: '내부 문서 같은 제목', foreign_characters: '한자·외국어 문자 혼입', too_short: '너무 짧음', weekday_mismatch: '요일이 예약일과 다름' };
+  const created = (detail.events || []).find(event => event.action === 'CREATED'); let qIssues = []; let dupTitle = false; try { const d = JSON.parse(created?.details || '{}'); qIssues = d.qualityIssues || []; dupTitle = Boolean(d.duplicateTitle); } catch {}
+  if (qIssues.length || dupTitle) meta.append(el('p', 'danger', `확인 필요 사유: ${[...qIssues.map(item => QUALITY[item] || item), ...(dupTitle ? ['최근 30일 내 같은 제목'] : [])].join(' · ')} · 수정 후 저장하면 자동 게시 대상으로 돌아갑니다.`));
   const attemptsSection = el('section', 'detail-section'); attemptsSection.append(el('h3', '', '게시 시도 이력'));
   const attempts = detail.attempts || [];
   if (!attempts.length) attemptsSection.append(el('p', 'muted', '기록 없음'));
