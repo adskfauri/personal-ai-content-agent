@@ -16,7 +16,7 @@ export function classifyGithubFailure(status: number, headers: Headers, hasToken
   else if (status === 403) kind = hasToken ? "forbidden" : "rate_limit";
   if (kind === "rate_limit" && !resetAtUtc) resetAtUtc = new Date(now.getTime() + 60 * 60 * 1000).toISOString();
   const tokenState = hasToken ? "token" : "no_token";
-  return { kind, status, resetAtUtc, message: `GitHub HTTP ${status} · ${kind} · ${tokenState}${resetAtUtc ? ` · reset ${resetAtUtc}` : ""}` };
+  return { kind, status, resetAtUtc, message: `GitHub HTTP ${status} · ${kind} · ${tokenState}${resetAtUtc ? ` · 해제 ${new Date(Date.parse(resetAtUtc) + 9 * 3600000).toISOString().slice(0, 16).replace("T", " ")} KST` : ""}` };
 }
 
 export interface IssueAdvice { cause: string; action: string; reconnect: boolean; }

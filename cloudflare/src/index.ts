@@ -1172,7 +1172,7 @@ async function scheduleOverview(env: Env): Promise<Response> {
 async function publishHistory(url: URL, env: Env): Promise<Response> {
   const page = positiveInt(url.searchParams.get("page"), 1); const pageSize = Math.min(PAGE_SIZE_MAX, positiveInt(url.searchParams.get("pageSize"), 20));
   const total = await env.DB.prepare("SELECT COUNT(*) count FROM publication_attempts").first<{ count: number }>();
-  const rows = await env.DB.prepare(`SELECT p.*,COALESCE(c.title,c.topic) candidate_title,c.content FROM publication_attempts p
+  const rows = await env.DB.prepare(`SELECT p.*,COALESCE(c.title,c.topic) candidate_title,c.content,c.status candidate_status FROM publication_attempts p
     LEFT JOIN candidates c ON c.id=p.candidate_id ORDER BY p.started_at_utc DESC LIMIT ? OFFSET ?`).bind(pageSize, (page - 1) * pageSize).all();
   return json({ items: rows.results, page, pageSize, total: total?.count ?? 0, totalPages: Math.ceil((total?.count ?? 0) / pageSize) });
 }
@@ -1697,6 +1697,12 @@ async function collectGitHub(env: Env): Promise<{ collected: number; skipped: bo
   const now = new Date().toISOString(); const headers = new Headers({ accept: "application/vnd.github+json", "user-agent": "SocialAI-Collector" });
   const limitedUntil = await settingValue(env, "github_rate_limit_until", "");
   if (limitedUntil && Date.parse(limitedUntil) > Date.now()) return { collected: 0, skipped: true, reason: "GITHUB_RATE_LIMITED" };
+  if (!env.GITHUB_TOKEN) {
+    // 토큰이 없으면 공개 API 한도(시간당 60회)를 아끼려고 60분에 한 번만 시도한다.
+    const lastTry = await settingValue(env, "github_last_tokenless_attempt", "");
+    if (lastTry && Date.now() - Date.parse(lastTry) < 60 * 60000) return { collected: 0, skipped: true, reason: "GITHUB_TOKENLESS_THROTTLED" };
+    await putSetting(env, "github_last_tokenless_attempt", now);
+  }
   if (env.GITHUB_TOKEN) headers.set("authorization", `Bearer ${env.GITHUB_TOKEN}`);
   try {
     const endpoint = env.GITHUB_TOKEN ? "events" : "events/public";
@@ -1704,7 +1710,8 @@ async function collectGitHub(env: Env): Promise<{ collected: number; skipped: bo
     if (!response.ok) {
       const failure = classifyGithubFailure(response.status, response.headers, Boolean(env.GITHUB_TOKEN));
       if (failure.kind === "rate_limit" && failure.resetAtUtc) await putSetting(env, "github_rate_limit_until", failure.resetAtUtc);
-      throw new Error(failure.message);
+      const body = await errorBodyText(response);
+      throw Object.assign(new Error(failure.message), { detail: body });
     }
     await putSetting(env, "github_rate_limit_until", "");
     const events = await response.json() as Array<{ id: string; type: string; created_at: string; repo: { name: string }; public?: boolean; payload?: Record<string, unknown> }>;
@@ -1722,7 +1729,7 @@ async function collectGitHub(env: Env): Promise<{ collected: number; skipped: bo
       collected += (result.meta.changes ?? 0) > 0 ? 1 : 0;
     }
     await updateSourceStatus(env, "GitHub", "Cloud API", now, collected, null); return { collected, skipped: false };
-  } catch (error) { await updateSourceStatus(env, "GitHub", "Cloud API", now, 0, safeError(error)); return { collected: 0, skipped: false, reason: safeError(error) }; }
+  } catch (error) { await updateSourceStatus(env, "GitHub", "Cloud API", now, 0, safeError(error), 0, (error as { detail?: string }).detail || null); return { collected: 0, skipped: false, reason: safeError(error) }; }
 }
 function githubEventSummary(event: { type: string; payload?: Record<string, unknown> }): string {
   const payload = event.payload ?? {};
@@ -2106,7 +2113,7 @@ async function createSearchInput(env: Env): Promise<void> {
   const url = new URL("https://api.search.brave.com/res/v1/web/search");
   url.searchParams.set("q", query); url.searchParams.set("count", "8"); url.searchParams.set("freshness", "pm");
   const response = await fetchWithTimeout(url.toString(), { headers: { accept: "application/json", "x-subscription-token": env.BRAVE_SEARCH_API_KEY } }, 12000);
-  if (!response.ok) { await updateSourceStatus(env, "Web", "Brave Search API", new Date().toISOString(), 0, `HTTP ${response.status}`); return; }
+  if (!response.ok) { await updateSourceStatus(env, "Web", "Brave Search API", new Date().toISOString(), 0, `HTTP ${response.status}`, 0, await errorBodyText(response)); return; }
   const data = await response.json() as { web?: { results?: Array<{ title?: string; url?: string; description?: string; age?: string }> } };
   const results = (data.web?.results ?? []).filter((item) => item.title && item.url && item.description && isTrustedSearchUrl(item.url))
     .slice(0, 4);
@@ -2149,7 +2156,7 @@ async function collectPostMetrics(env: Env): Promise<void> {
     AND c.external_post_id IS NOT NULL AND c.deleted_at_utc IS NULL AND NOT EXISTS(
       SELECT 1 FROM post_metrics m WHERE m.candidate_id=c.id AND m.fetched_at_utc>?) ORDER BY c.published_at_utc DESC LIMIT 8`)
     .bind(since).all<{ id: string; external_post_id: string }>();
-  let collected = 0; let error: string | null = null;
+  let collected = 0; let error: string | null = null; let errorDetail: string | null = null;
   for (const row of rows.results) {
     try {
       const url = new URL(`https://graph.threads.net/v1.0/${encodeURIComponent(row.external_post_id)}/insights`);
@@ -2162,12 +2169,12 @@ async function collectPostMetrics(env: Env): Promise<void> {
       }
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          error = `HTTP ${response.status}`;
+          error = `HTTP ${response.status}`; errorDetail = await errorBodyText(response);
           await notify(env, `threads-insights-auth-${kstDate(new Date())}`, "Threads 성과 수집 권한 확인",
             "인사이트 권한이 없거나 액세스 토큰을 갱신해야 합니다. 게시 기능에는 영향을 주지 않습니다.", "/#history", null, "THREADS_INSIGHTS_AUTH", "error");
           break;
         }
-        error = `HTTP ${response.status}`; continue;
+        error = `HTTP ${response.status}`; errorDetail = await errorBodyText(response); continue;
       }
       const payload = await response.json() as { data?: Array<{ name?: string; values?: Array<{ value?: number | string }> }> };
       const metrics: Record<string, number | null> = {};
@@ -2184,7 +2191,7 @@ async function collectPostMetrics(env: Env): Promise<void> {
       collected++;
     } catch (caught) { error = safeError(caught).replaceAll(env.THREADS_ACCESS_TOKEN, "[REDACTED]"); }
   }
-  await updateSourceStatus(env, "Threads Insights", "Threads API", new Date().toISOString(), collected, error);
+  await updateSourceStatus(env, "Threads Insights", "Threads API", new Date().toISOString(), collected, collected > 0 && error ? null : error, 0, collected > 0 && error ? null : errorDetail);
 }
 
 async function recentCandidateSimilarity(env: Env, content: string, excludeId?: string): Promise<number> {
@@ -2306,12 +2313,23 @@ async function recordHeartbeat(env: Env): Promise<void> {
     VALUES('scheduler-heartbeat','SCHEDULER_HEARTBEAT',?,?) ON CONFLICT(id) DO UPDATE SET created_at_utc=excluded.created_at_utc,details=excluded.details`)
     .bind(now, JSON.stringify({ mode: publishMode(env) })).run();
 }
-async function updateSourceStatus(env: Env, sourceType: string, executionMode: string, now: string, count: number, error: string | null, pendingCount = 0): Promise<void> {
-  await env.DB.prepare(`INSERT INTO source_status(source_type,execution_mode,last_attempt_at_utc,last_success_at_utc,last_item_count,pending_count,last_error,manual_sync_available,updated_at_utc)
-    VALUES(?,?,?,?,?,?,?,1,?) ON CONFLICT(source_type) DO UPDATE SET execution_mode=excluded.execution_mode,last_attempt_at_utc=excluded.last_attempt_at_utc,
-    last_success_at_utc=excluded.last_success_at_utc,last_item_count=excluded.last_item_count,last_error=excluded.last_error,
+async function updateSourceStatus(env: Env, sourceType: string, executionMode: string, now: string, count: number, error: string | null, pendingCount = 0, errorDetail: string | null = null): Promise<void> {
+  // 실패해도 마지막 성공 시각·건수는 지우지 않는다. 실패 정보는 별도 컬럼에 누적한다.
+  await env.DB.prepare(`INSERT INTO source_status(source_type,execution_mode,last_attempt_at_utc,last_success_at_utc,last_item_count,pending_count,last_error,last_error_detail,last_error_at_utc,consecutive_failures,manual_sync_available,updated_at_utc)
+    VALUES(?,?,?,?,?,?,?,?,?,?,1,?) ON CONFLICT(source_type) DO UPDATE SET execution_mode=excluded.execution_mode,last_attempt_at_utc=excluded.last_attempt_at_utc,
+    last_success_at_utc=CASE WHEN excluded.last_error IS NULL THEN excluded.last_success_at_utc ELSE source_status.last_success_at_utc END,
+    last_item_count=CASE WHEN excluded.last_error IS NULL THEN excluded.last_item_count ELSE source_status.last_item_count END,
+    last_error=excluded.last_error,
+    last_error_detail=CASE WHEN excluded.last_error IS NULL THEN NULL ELSE excluded.last_error_detail END,
+    last_error_at_utc=CASE WHEN excluded.last_error IS NULL THEN source_status.last_error_at_utc ELSE excluded.last_error_at_utc END,
+    consecutive_failures=CASE WHEN excluded.last_error IS NULL THEN 0 ELSE source_status.consecutive_failures+1 END,
     pending_count=?,updated_at_utc=excluded.updated_at_utc`)
-    .bind(sourceType, executionMode, now, error ? null : now, count, pendingCount, error, now, pendingCount).run();
+    .bind(sourceType, executionMode, now, error ? null : now, count, pendingCount, error, errorDetail, error ? now : null, error ? 1 : 0, now, pendingCount).run();
+}
+// 외부 API 오류 응답 원문(토큰 제거, 길이 제한)
+async function errorBodyText(response: Response): Promise<string> {
+  try { return sanitize((await response.text()).slice(0, 1500)).sanitizedContent.replace(/(access_token|token)=[^\s&"]+/gi, "$1=[SECRET]").slice(0, 1200); }
+  catch { return ""; }
 }
 
 async function assertAiQuota(env: Env): Promise<void> {
@@ -2550,8 +2568,8 @@ async function putSetting(env: Env, key: string, value: string): Promise<void> {
 
 interface DashboardIssue { kind: "source" | "candidate"; title: string; cause: string; action: string; reconnect: boolean; at: string | null; link: string | null; }
 async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Promise<DashboardIssue[]> {
-  const sources = await env.DB.prepare("SELECT source_type,last_error,last_attempt_at_utc FROM source_status WHERE last_error IS NOT NULL AND updated_at_utc>=?")
-    .bind(startUtc).all<{ source_type: string; last_error: string; last_attempt_at_utc: string | null }>();
+  const sources = await env.DB.prepare("SELECT source_type,last_error,last_error_detail,last_attempt_at_utc,last_success_at_utc,consecutive_failures FROM source_status WHERE last_error IS NOT NULL AND updated_at_utc>=?")
+    .bind(startUtc).all<{ source_type: string; last_error: string; last_error_detail: string | null; last_attempt_at_utc: string | null; last_success_at_utc: string | null; consecutive_failures: number }>();
   const failed = await env.DB.prepare(`SELECT id,title,topic,last_publish_result,updated_at_utc FROM candidates WHERE deleted_at_utc IS NULL AND status='Failed'
     AND updated_at_utc>=? AND updated_at_utc<? ORDER BY updated_at_utc DESC LIMIT 10`).bind(startUtc, endUtc)
     .all<{ id: string; title: string | null; topic: string | null; last_publish_result: string | null; updated_at_utc: string }>();
@@ -2565,7 +2583,7 @@ async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Prom
   return [
     ...tokenIssues,
     ...sources.results.map((row) => { const advice = sourceIssueAdvice(row.source_type, row.last_error);
-      return { kind: "source" as const, title: `${row.source_type} 수집 실패 · ${row.last_error.split(" · ")[0]}`, cause: advice.cause, action: advice.action,
+      return { kind: "source" as const, title: `${row.source_type} 수집 실패 · ${row.last_error.split(" · ")[0]}${row.consecutive_failures > 1 ? ` (연속 ${row.consecutive_failures}회)` : ""}`, cause: `${advice.cause}${row.last_error_detail ? `\n원문: ${row.last_error_detail}` : ""}`, action: advice.action,
         reconnect: advice.reconnect, at: row.last_attempt_at_utc, link: advice.reconnect && row.source_type === "GitHub" ? "https://github.com/settings/personal-access-tokens/new" : null }; }),
     ...failed.results.map((row) => ({ kind: "candidate" as const, title: `게시 실패 · ${row.title || row.topic || row.id}`,
       cause: row.last_publish_result || "게시 중 오류가 발생했습니다.", action: "후보 관리 > 실패 탭에서 내용을 확인한 뒤 다시 승인하거나 건너뛰세요.",
