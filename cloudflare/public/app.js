@@ -297,7 +297,7 @@ function updateAttention(issues) { let chip = $('#attention-chip'); if (!chip) {
   chip.hidden = !issues.length; chip.textContent = `주의 · 문제 ${issues.length}건`; }
 function renderSources(sources) { const target = $('#source-list'); target.replaceChildren(); sources.forEach(source => { const item = el('div', 'compact-item');
   const failing = Boolean(source.last_error); let meta = {}; try { meta = JSON.parse(source.meta_json || '{}'); } catch {}
-  const stateLabels = { TokenRequired: '토큰 필요', Throttled: '한도 근접 · 주기 낮춤', LimitReached: '무료 한도 도달 · 중단' };
+  const stateLabels = { TokenRequired: '토큰 필요', Throttled: '한도 근접 · 주기 낮춤', LimitReached: '무료 한도 도달 · 중단', Partial: '일부 제외 · 나머지 정상', PermissionRequired: '권한 필요' };
   const metaLines = [];
   if (meta.rateLimit) metaLines.push(`rate limit 잔량 ${meta.rateRemaining}/${meta.rateLimit}${meta.rateResetUtc ? ` · 초기화 ${fmt(meta.rateResetUtc)}` : ''}`);
   if (meta.tokenExpiresAtUtc) { const left = Math.ceil((Date.parse(meta.tokenExpiresAtUtc) - Date.now()) / 86400000); metaLines.push(`토큰 만료 ${fmt(meta.tokenExpiresAtUtc)} (D-${left})`); }
@@ -1411,3 +1411,4 @@ $('#token-issue').addEventListener('click', async () => {
 $('#token-copy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('#token-new-value').value); toast('복사했어요.', 'success'); } catch { $('#token-new-value').select(); toast('직접 복사하세요.'); } });
 document.getElementById('settings-dialog').addEventListener('close', () => { $('#token-new-value').value = ''; $('#token-new').hidden = true; });
 $('#settings-button').addEventListener('click', () => { loadTokens().catch(() => {}); });
+$('#metrics-diagnose').addEventListener('click', async () => { const out = $('#diag-output'); out.textContent = '진단 중…'; try { const data = await api('/api/metrics/diagnose', { method: 'POST', body: JSON.stringify({ objectId: $('#diag-object').value.trim() }) }); const lines = []; for (const [account, calls] of Object.entries(data)) { if (!Array.isArray(calls)) { lines.push(`${account}: ${JSON.stringify(calls)}`); continue; } lines.push(`[${account}]`); calls.forEach(call => lines.push(`${call.ok ? 'OK ' : 'ERR'} ${call.name}${call.ok ? '' : ` → ${call.status} code ${call.error?.code ?? '?'}${call.error?.subcode ? '/' + call.error.subcode : ''} ${call.error?.message ?? ''}`}`)); } out.textContent = lines.join('\n'); } catch (error) { out.textContent = error.message; } });

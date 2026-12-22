@@ -1,11 +1,11 @@
 // 우리 게시물에 달린 댓글 감지(Threads 답글·인스타 댓글) → 알림 + 답글 초안(승인 후에만 전송).
 // API로 불가능한 것: 댓글 좋아요, 팔로우, 남의 글에 대한 자동 댓글. 브라우저 자동화로 우회하지 않는다.
 import { INSTAGRAM_GRAPH } from "./instagram";
-import { explainGraphError, type MetricsEnv } from "./metrics";
+import { explainGraphError, isAccountWideError, parseGraphError, type MetricsEnv } from "./metrics";
 
 type Fetcher = typeof fetch;
 export interface CommentHooks {
-  report(type: string, count: number, error: string | null, detail: string | null): Promise<void>;
+  report(type: string, count: number, error: string | null, detail: string | null, opts?: { state?: string; meta?: Record<string, unknown> }): Promise<void>;
   notify(key: string, title: string, body: string, severity: string, type: string): Promise<void>;
   draft(commentText: string, postTitle: string): Promise<string | null>;
 }
@@ -46,15 +46,21 @@ async function targets(env: MetricsEnv, fetcher: Fetcher): Promise<Target[]> {
 }
 
 export async function collectComments(env: MetricsEnv, hooks: CommentHooks, fetcher: Fetcher = fetch): Promise<{ newComments: number; drafted: number; errors: Record<string, string> }> {
-  const now = new Date().toISOString(); const errors: Record<string, string> = {}; const counts: Record<string, number> = {}; let newComments = 0; let drafted = 0; const inquiries: string[] = []; const generals: string[] = [];
+  const now = new Date().toISOString(); const errors: Record<string, string> = {}; const counts: Record<string, number> = {}; const skippedBy: Record<string, string[]> = {}; let newComments = 0; let drafted = 0; const inquiries: string[] = []; const generals: string[] = [];
   for (const target of await targets(env, fetcher)) {
     if (errors[target.label]) continue; // 같은 계정 권한 오류는 한 번만
     const url = target.platform === "THREADS"
       ? `https://graph.threads.net/v1.0/${encodeURIComponent(target.postRef)}/replies?fields=id,text,username,timestamp&limit=25&access_token=${encodeURIComponent(target.token)}`
       : `${INSTAGRAM_GRAPH}/${encodeURIComponent(target.postRef)}/comments?fields=id,text,username,timestamp&limit=25&access_token=${encodeURIComponent(target.token)}`;
     let response: Response; try { response = await fetcher(url); } catch { errors[target.label] = "네트워크 오류"; continue; }
-    if (!response.ok) { const text = await bodyText(response); errors[target.label] = explainGraphError(response.status, text, target.platform === "THREADS" ? "threads_read_replies" : "instagram_manage_comments"); await hooks.report(`댓글 감지 · ${target.label}`, 0, errors[target.label]!, text); continue; }
     counts[target.label] ??= 0;
+    if (!response.ok) {
+      const text = await bodyText(response); const err = parseGraphError(text);
+      if (!isAccountWideError(err, response.status)) { // 삭제됐거나 다른 계정 소유인 게시물 하나 때문에 전체를 오류로 만들지 않는다
+        (skippedBy[target.label] ??= []).push(`${target.postRef.slice(-6)}: HTTP ${response.status} code ${err.code ?? "?"}${err.subcode ? `/${err.subcode}` : ""} ${err.message.slice(0, 90)}`); continue;
+      }
+      errors[target.label] = explainGraphError(response.status, text, target.platform === "THREADS" ? "threads_read_replies" : "instagram_manage_comments"); await hooks.report(`댓글 감지 · ${target.label}`, 0, errors[target.label]!, text); continue;
+    }
     const payload = await response.json() as { data?: RawComment[] };
     for (const item of payload.data ?? []) {
       if (!item.id || !item.text || (target.ownName && item.username === target.ownName)) continue;
@@ -66,7 +72,10 @@ export async function collectComments(env: MetricsEnv, hooks: CommentHooks, fetc
       (category === "NOTIFY_ONLY" ? inquiries : generals).push(`${target.label} · @${item.username ?? "?"}: ${item.text.slice(0, 60)}`);
     }
   }
-  for (const [label, count] of Object.entries(counts)) if (!errors[label]) await hooks.report(`댓글 감지 · ${label}`, count, null, null);
+  for (const [label, count] of Object.entries(counts)) if (!errors[label]) {
+    const skipped = skippedBy[label] ?? [];
+    await hooks.report(`댓글 감지 · ${label}`, count, null, null, skipped.length ? { state: "Partial", meta: { note: `읽을 수 없는 게시물 ${skipped.length}건 건너뜀 (${skipped.slice(0, 3).join(" | ")})` } } : { meta: {} });
+  }
   const pending = await env.DB.prepare("SELECT id,text,post_title FROM comments WHERE status='New' AND category='GENERAL' ORDER BY detected_at_utc LIMIT ?").bind(MAX_DRAFTS_PER_RUN).all<{ id: string; text: string; post_title: string | null }>();
   for (const row of pending.results) {
     try { const reply = await hooks.draft(row.text, row.post_title ?? ""); if (reply) { await env.DB.prepare("UPDATE comments SET draft_reply=?,status='DraftReady' WHERE id=?").bind(reply.slice(0, 500), row.id).run(); drafted++; } } catch { break; }

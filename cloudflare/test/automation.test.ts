@@ -50,3 +50,17 @@ describe("metrics helpers", () => {
     expect(engagementScore({ likes: 3, replies: 1, reposts: 1, quotes: 0 })).toBe(7);
   });
 });
+
+import { isAccountWideError, parseGraphError } from "../src/metrics";
+describe("graph error classification", () => {
+  it("parses code/subcode/message without a token", () => {
+    const err = parseGraphError(JSON.stringify({ error: { code: 100, error_subcode: 33, message: "Object with ID '1' does not exist", type: "GraphMethodException" } }));
+    expect(err).toMatchObject({ code: 100, subcode: 33 });
+  });
+  it("treats permission/token errors as account-wide but missing objects as per-post", () => {
+    expect(isAccountWideError({ code: 10, message: "Application does not have permission" }, 400)).toBe(true);
+    expect(isAccountWideError({ code: 190, message: "expired" }, 400)).toBe(true);
+    expect(isAccountWideError({ code: 100, message: "Object with ID '1' does not exist, cannot be loaded due to missing permissions" }, 400)).toBe(false);
+    expect(isAccountWideError({ code: 100, message: "metric[views] not supported for this media" }, 400)).toBe(false);
+  });
+});

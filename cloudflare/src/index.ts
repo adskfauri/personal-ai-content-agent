@@ -17,7 +17,7 @@ import { flowerQueueStatus, routeFlowerStudio, runPlatformQueue, serveMedia, typ
 import { enqueueCrosspost, routeCrosspost, runCrosspostQueue } from "./crosspost";
 import { isAuthExpiredError, maintainTokens, tokenHealth, withStoredTokens } from "./token-store";
 import { collectComments, sendCommentReply } from "./comments";
-import { collectFollowers, collectInstagramPostMetrics, engagementScore, fillThreadsPermalinks, followerSeries, performancePromptHint, summarizePerformance } from "./metrics";
+import { diagnoseInstagram, collectFollowers, collectInstagramPostMetrics, engagementScore, fillThreadsPermalinks, followerSeries, performancePromptHint, summarizePerformance } from "./metrics";
 import { QUEUE_WARNING_DAYS } from "./platform-queue";
 import { backoffActive, braveDecision, DEFAULT_BRAVE_LIMITS, daysUntil, EXPIRY_WARN_DAYS, parseGithubExpiry, rollBraveUsage, SOURCE_FAILURE_WARN_AT } from "./automation";
 import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
@@ -203,6 +203,7 @@ async function handleApi(request: Request, env: Env, context: ExecutionContext, 
   if (url.pathname === "/api/metrics/followers" && request.method === "GET") return json({ series: await followerSeries(env, Math.min(180, positiveInt(url.searchParams.get("days"), 30))), labels: { THREADS: "Threads (개발)", IG_FLOWER: "인스타 · 오늘의 꽃", IG_DEV: "인스타 · 개발" } });
   if (url.pathname === "/api/metrics/posts" && request.method === "GET") return metricsPosts(env);
   if (url.pathname === "/api/metrics/collect" && request.method === "POST") return json(await runDailyMetrics(env));
+  if (url.pathname === "/api/metrics/diagnose" && request.method === "POST") { const body = await readJson<{ objectId?: string }>(request); const id = (body?.objectId ?? "").trim(); return json(await diagnoseInstagram(env, /^\d{6,25}$/.test(id) ? id : null)); }
   if (url.pathname === "/api/comments" && request.method === "GET") return listComments(env);
   if (url.pathname === "/api/comments/collect" && request.method === "POST") return json(await runCommentCollection(env));
   const commentAction = url.pathname.match(/^\/api\/comments\/([^/]+)\/(approve|ignore)$/);
@@ -2280,8 +2281,8 @@ function isTrustedSearchUrl(value: string): boolean {
 
 async function runCommentCollection(env: Env) {
   return collectComments(env, {
-    report: async (type, count, error, detail) => {
-      const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : undefined;
+    report: async (type, count, error, detail, opts) => {
+      const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : opts;
       await updateSourceStatus(env, type, "Graph API", new Date().toISOString(), count, error, 0, detail, hint);
     },
     notify: (key, title, body, severity, type) => notify(env, key, title, body, "/#home", null, type, severity),
@@ -2305,8 +2306,8 @@ async function commentDecision(id: string, decision: "approve" | "ignore", reque
   return json(result, result.ok ? 200 : result.error === "not_found" ? 404 : 502);
 }
 async function runDailyMetrics(env: Env): Promise<Record<string, unknown>> {
-  const report = async (type: string, count: number, error: string | null, detail: string | null) => {
-    const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : undefined;
+  const report = async (type: string, count: number, error: string | null, detail: string | null, opts?: { state?: string; meta?: Record<string, unknown> }) => {
+    const hint = error && /권한 부족/.test(error) ? { state: "PermissionRequired", meta: { note: error } } : opts;
     await updateSourceStatus(env, type, "Graph API", new Date().toISOString(), count, error, 0, detail, hint);
   };
   const followers = await collectFollowers(env, report); const posts = await collectInstagramPostMetrics(env, report);
@@ -2510,7 +2511,7 @@ async function updateSourceStatus(env: Env, sourceType: string, executionMode: s
     last_error_detail=CASE WHEN excluded.last_error IS NULL THEN NULL ELSE excluded.last_error_detail END,
     last_error_at_utc=CASE WHEN excluded.last_error IS NULL THEN source_status.last_error_at_utc ELSE excluded.last_error_at_utc END,
     consecutive_failures=CASE WHEN excluded.last_error IS NULL THEN 0 ELSE source_status.consecutive_failures+1 END,
-    state=excluded.state,meta_json=COALESCE(excluded.meta_json,source_status.meta_json),
+    state=excluded.state,meta_json=CASE WHEN excluded.last_error IS NULL THEN excluded.meta_json ELSE COALESCE(excluded.meta_json,source_status.meta_json) END,
     pending_count=?,updated_at_utc=excluded.updated_at_utc`)
     .bind(sourceType, executionMode, now, error ? null : now, count, pendingCount, error, errorDetail, error ? now : null, error ? 1 : 0, now, state, meta, pendingCount).run();
 }

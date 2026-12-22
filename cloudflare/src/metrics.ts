@@ -4,7 +4,8 @@ import { INSTAGRAM_GRAPH } from "./instagram";
 export interface MetricsEnv {
   DB: D1Database; THREADS_ACCESS_TOKEN?: string; INSTAGRAM_ACCESS_TOKEN?: string; INSTAGRAM2_ACCESS_TOKEN?: string;
 }
-type Report = (sourceType: string, count: number, error: string | null, detail: string | null) => Promise<void>;
+export interface ReportOpts { state?: string; meta?: Record<string, unknown> }
+type Report = (sourceType: string, count: number, error: string | null, detail: string | null, opts?: ReportOpts) => Promise<void>;
 type Fetcher = typeof fetch;
 
 export const ACCOUNTS = {
@@ -25,6 +26,18 @@ export function explainGraphError(status: number, body: string, needed: string):
   if (code === 10 || code === 200 || code === 3 || /permission|scope|not authorized|capability/i.test(message)) return `권한 부족 (code ${code ?? "?"}) — ${needed} 권한이 필요합니다. ${message.slice(0, 120)}`;
   return `HTTP ${status}${code ? ` · code ${code}` : ""} · ${message.slice(0, 160)}`;
 }
+
+export interface GraphErr { code?: number; subcode?: number; type?: string; message: string }
+/** Meta 오류 원문에서 code/subcode/message만 뽑는다(토큰은 포함되지 않는다). */
+export function parseGraphError(body: string): GraphErr {
+  try { const e = (JSON.parse(body) as { error?: { code?: number; error_subcode?: number; type?: string; message?: string } }).error;
+    return { code: e?.code, subcode: e?.error_subcode, type: e?.type, message: (e?.message ?? body).slice(0, 200) }; } catch { return { message: body.slice(0, 200) }; }
+}
+/** 계정 전체가 막힌 오류(권한·토큰)인지, 특정 게시물만 못 읽는 오류인지 구분한다. */
+export function isAccountWideError(err: GraphErr, status: number): boolean {
+  return err.code === 190 || err.code === 10 || err.code === 200 || err.code === 3 || status === 401 || /permission|scope|not authorized/i.test(err.message) && err.code !== 100;
+}
+const errLine = (err: GraphErr, status: number) => `HTTP ${status} code ${err.code ?? "?"}${err.subcode ? `/${err.subcode}` : ""}: ${err.message}`;
 
 async function bodyText(response: Response): Promise<string> { try { return (await response.text()).replace(/(access_token=)[^&"\s]+/gi, "$1[SECRET]").slice(0, 1200); } catch { return ""; } }
 
@@ -72,28 +85,71 @@ export async function collectFollowers(env: MetricsEnv, report: Report, fetcher:
 }
 
 /** 인스타 게시물별 지표(도달·좋아요·댓글·저장·공유·조회). instagram_manage_insights 권한이 필요하다. */
-export async function collectInstagramPostMetrics(env: MetricsEnv, report: Report, fetcher: Fetcher = fetch, now = new Date()): Promise<{ collected: number; error: string | null }> {
-  const accounts = await igAccounts(env); if (!accounts.length) return { collected: 0, error: null };
+const IG_MEDIA_METRICS = ["reach", "likes", "comments", "saved", "shares", "views"] as const;
+async function mediaInsights(fetcher: Fetcher, mediaId: string, token: string, metrics: readonly string[]): Promise<{ ok: boolean; status: number; err?: GraphErr; data?: Array<{ name?: string; values?: Array<{ value?: number }>; total_value?: { value?: number } }> }> {
+  const response = await fetcher(`${INSTAGRAM_GRAPH}/${encodeURIComponent(mediaId)}/insights?metric=${metrics.join(",")}&access_token=${encodeURIComponent(token)}`);
+  if (!response.ok) return { ok: false, status: response.status, err: parseGraphError(await bodyText(response)) };
+  return { ok: true, status: response.status, data: ((await response.json()) as { data?: never[] }).data };
+}
+
+export async function collectInstagramPostMetrics(env: MetricsEnv, report: Report, fetcher: Fetcher = fetch, now = new Date()): Promise<{ collected: number; error: string | null; partial: Record<string, string[]> }> {
+  const accounts = await igAccounts(env); const partial: Record<string, string[]> = {};
+  if (!accounts.length) return { collected: 0, error: null, partial };
   const since = new Date(now.getTime() - 30 * 86400000).toISOString(); let collected = 0; let firstError: string | null = null;
   for (const account of accounts) {
-    const platform = account.key === "IG_FLOWER" ? "INSTAGRAM" : "INSTAGRAM_DEV";
+    const label = `${ACCOUNTS[account.key].label} 성과`; const platform = account.key === "IG_FLOWER" ? "INSTAGRAM" : "INSTAGRAM_DEV";
     const rows = await env.DB.prepare(`SELECT external_id FROM platform_posts WHERE platform=? AND status='Published' AND external_id IS NOT NULL AND published_at_utc>=?
       AND NOT EXISTS (SELECT 1 FROM platform_post_metrics m WHERE m.post_ref=platform_posts.external_id AND m.date_kst=?) ORDER BY published_at_utc DESC LIMIT 10`)
       .bind(platform, since, kst(now)).all<{ external_id: string }>();
+    let metrics: string[] = [...IG_MEDIA_METRICS]; const unsupported: Record<string, string> = {}; const skipped: string[] = []; let accountCollected = 0; let blocked: string | null = null;
     for (const row of rows.results) {
-      let response = await fetcher(`${INSTAGRAM_GRAPH}/${row.external_id}/insights?metric=reach,likes,comments,saved,shares,views&access_token=${encodeURIComponent(account.token)}`);
-      if (response.status === 400) response = await fetcher(`${INSTAGRAM_GRAPH}/${row.external_id}/insights?metric=reach,saved&access_token=${encodeURIComponent(account.token)}`);
-      if (!response.ok) { const text = await bodyText(response); firstError ??= explainGraphError(response.status, text, "instagram_manage_insights"); await report(`${ACCOUNTS[account.key].label} 성과`, 0, firstError, text); break; }
-      const payload = await response.json() as { data?: Array<{ name?: string; values?: Array<{ value?: number }>; total_value?: { value?: number } }> };
+      let result = await mediaInsights(fetcher, row.external_id, account.token, metrics);
+      if (!result.ok && !isAccountWideError(result.err!, result.status) && metrics.length > 2) {
+        // 지표 일부가 이 미디어 유형에서 지원되지 않을 수 있다: 하나씩 확인해 지원되는 지표만 남긴다.
+        const supported: string[] = [];
+        for (const metric of metrics) {
+          const single = await mediaInsights(fetcher, row.external_id, account.token, [metric]);
+          if (single.ok) supported.push(metric); else if (isAccountWideError(single.err!, single.status)) { result = single; break; } else unsupported[metric] = errLine(single.err!, single.status);
+        }
+        if (result.ok === false && isAccountWideError(result.err!, result.status)) { /* 아래에서 계정 단위 처리 */ }
+        else if (supported.length) { metrics = supported; result = await mediaInsights(fetcher, row.external_id, account.token, metrics); }
+      }
+      if (!result.ok) {
+        if (isAccountWideError(result.err!, result.status)) { blocked = explainGraphError(result.status, JSON.stringify({ error: { code: result.err!.code, message: result.err!.message } }), "instagram_manage_insights"); break; }
+        skipped.push(`${row.external_id.slice(-6)}: ${errLine(result.err!, result.status)}`); continue;
+      }
       const metric: Record<string, number | null> = {};
-      for (const item of payload.data ?? []) if (item.name) metric[item.name] = item.values?.[0]?.value ?? item.total_value?.value ?? null;
+      for (const item of result.data ?? []) if (item.name) metric[item.name] = item.values?.[0]?.value ?? item.total_value?.value ?? null;
       await env.DB.prepare(`INSERT OR REPLACE INTO platform_post_metrics(id,account,platform,post_ref,date_kst,reach,views,likes,comments,saves,shares,fetched_at_utc) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
         .bind(crypto.randomUUID(), account.key, platform, row.external_id, kst(now), metric.reach ?? null, metric.views ?? null, metric.likes ?? null, metric.comments ?? null, metric.saved ?? null, metric.shares ?? null, now.toISOString()).run();
-      collected++;
+      accountCollected++;
     }
-    if (!firstError) await report(`${ACCOUNTS[account.key].label} 성과`, collected, null, null);
+    collected += accountCollected;
+    const missing = Object.keys(unsupported); const notes = [...(missing.length ? [`빠진 지표: ${missing.join(", ")}`] : []), ...(skipped.length ? [`건너뛴 게시물 ${skipped.length}건`] : [])];
+    const diag = { metricsRequested: IG_MEDIA_METRICS, metricsUsed: metrics, unsupported, skippedPosts: skipped.slice(0, 5), endpoint: "GET {ig-media-id}/insights" };
+    if (blocked) { firstError ??= blocked; await report(label, accountCollected, blocked, JSON.stringify(diag)); continue; }
+    if (notes.length) partial[label] = notes;
+    await report(label, accountCollected, null, null, { state: notes.length ? "Partial" : undefined, meta: notes.length ? { note: notes.join(" · "), diag } : {} });
   }
-  return { collected, error: firstError };
+  return { collected, error: firstError, partial };
+}
+
+/** 진단: 어떤 엔드포인트·지표가 되고 막히는지, 특정 오브젝트가 무엇인지(토큰 없이) 확인한다. */
+export async function diagnoseInstagram(env: MetricsEnv, objectId: string | null, fetcher: Fetcher = fetch): Promise<unknown> {
+  const out: Record<string, unknown> = {};
+  for (const account of await igAccounts(env)) {
+    const token = encodeURIComponent(account.token); const calls: Array<Record<string, unknown>> = [];
+    const probe = async (name: string, url: string) => { const r = await fetcher(`${url}${url.includes("?") ? "&" : "?"}access_token=${token}`); calls.push({ name, ok: r.ok, status: r.status, ...(r.ok ? {} : { error: parseGraphError(await bodyText(r)) }) }); };
+    await probe("계정 기본(followers_count)", `${INSTAGRAM_GRAPH}/${account.id}?fields=followers_count,media_count`);
+    for (const metric of ["reach", "views", "profile_views", "accounts_engaged"]) await probe(`계정 인사이트 ${metric}`, `${INSTAGRAM_GRAPH}/${account.id}/insights?metric=${metric}&period=day&metric_type=total_value`);
+    const posts = await env.DB.prepare("SELECT external_id,published_at_utc FROM platform_posts WHERE platform=? AND status='Published' AND external_id IS NOT NULL ORDER BY published_at_utc DESC LIMIT 2").bind(account.key === "IG_FLOWER" ? "INSTAGRAM" : "INSTAGRAM_DEV").all<{ external_id: string; published_at_utc: string }>();
+    for (const post of posts.results) for (const metric of IG_MEDIA_METRICS) await probe(`미디어 ${post.external_id.slice(-6)} · ${metric}`, `${INSTAGRAM_GRAPH}/${post.external_id}/insights?metric=${metric}`);
+    for (const post of posts.results.slice(0, 1)) await probe(`댓글 읽기 ${post.external_id.slice(-6)}`, `${INSTAGRAM_GRAPH}/${post.external_id}/comments?fields=id&limit=1`);
+    if (objectId) await probe(`오브젝트 ${objectId}`, `${INSTAGRAM_GRAPH}/${objectId}?fields=id,media_type,media_product_type,timestamp,username,permalink`);
+    out[account.key] = calls;
+  }
+  if (objectId) out.dbRow = await env.DB.prepare("SELECT platform,status,published_at_utc,substr(caption,1,40) caption FROM platform_posts WHERE external_id=?").bind(objectId).first();
+  return out;
 }
 
 /** 후보 상세에 붙일 Threads 원문 링크(permalink)를 채운다. */
