@@ -4,6 +4,7 @@
 
 export const DEFAULT_DEADLINE_KST = "17:30";
 export const DEADLINE_REMINDER_MINUTES = 30;
+export const DEADLINE_RECOVERY_DELAY_MINUTES = 10;
 const KST_OFFSET_MS = 9 * 3600000;
 
 export function isValidKstTime(value: string): boolean {

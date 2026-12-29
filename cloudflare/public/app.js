@@ -171,9 +171,9 @@ function renderDeadline(info, today) {
   const target = $('#deadline-status'); if (!info) { target.textContent = '서버 업데이트 후 표시됩니다.'; return; }
   $('#deadline-title').textContent = info.enabled ? `${info.restDay ? '주말·공휴일 ' : ''}${info.deadlineKst} 자동 예약` : '자동 예약 꺼짐';
   if (!info.enabled) { target.textContent = '설정에서 켜면 마감 시각까지 글이 없을 때 후보 하나를 자동 예약합니다.'; return; }
-  const results = { scheduled: '오늘 글을 자동으로 예약했어요.', already_posted: '오늘은 이미 글이 있어 건너뛰었어요.', no_candidate: '조건에 맞는 후보가 없어 오늘은 건너뛰었어요.', no_slot: '남은 시간대가 없어 건너뛰었어요.', retry: '아직 쓸 글을 못 만들었어요. 21시까지 30분마다 다시 시도해요.' };
+  const results = { scheduled: '오늘 글을 자동으로 예약했어요.', already_posted: '오늘은 이미 글이 있어 건너뛰었어요.', no_candidate: '조건에 맞는 후보가 없어 오늘은 건너뛰었어요.', no_slot: '남은 시간대가 없어 건너뛰었어요.', retry: '아직 쓸 글을 못 만들었어요. 21시까지 30분마다 다시 시도해요.', recovery_pending: '자동 예약에 실패해 10분 뒤 한 번 더 시도해요.', publish_failed: 'Threads가 글을 거절했고 복구도 실패했어요. 문제 목록을 확인해주세요.' };
   const hasPost = Number(today?.published || 0) + Number(today?.scheduled || 0) > 0;
-  target.textContent = info.todayResult ? (results[info.todayResult] || `오늘 처리 결과: ${info.todayResult}`)
+  target.textContent = info.todayResult ? (results[info.todayResult] || (info.todayResult.startsWith('approve_failed_') ? `자동 예약과 복구가 모두 실패했어요. 문제 목록을 확인해주세요. (${info.todayResult})` : `오늘 처리 결과: ${info.todayResult}`))
     : hasPost ? '오늘 예약·게시된 글이 있어요. 자동 예약은 동작하지 않습니다.' : `${info.deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 자동 예약합니다.`;
 }
 async function loadPlanning() {
@@ -505,7 +505,7 @@ function renderCandidateDetail(detail) { const candidate = detail.candidate; $('
   const final = el('section', 'detail-section'); final.append(el('h3', '', 'Threads 미리보기'), el('p', 'detail-content', candidate.content), el('p', 'tiny-status', `${[...candidate.content].length}/${state.config?.threadsTextLimit || 800}자 · ${candidate.promptVersion ? `Prompt v${candidate.promptVersion}` : '직접 작성'} · ${candidate.risk}${candidate.content.length > (state.config?.threadsMainTextLimit || 500) ? ' · 나머지는 Threads 텍스트 첨부로 게시' : ''}`));
   const meta = el('section', 'detail-section'); meta.append(el('h3', '', '상태'), el('p', '', `${ko(candidate.status)} · ${ko(candidate.publicationState)} · ${ko(candidate.risk)}`), el('p', 'muted', `${candidate.sourceType} · ${candidate.contentType} · 예약 ${fmt(candidate.scheduledAtUtc)}`));
   const raw = el('details', 'detail-section'); const summary = el('summary', '', '원문 보기'); raw.append(summary, el('p', 'detail-content', candidate.rawContent || '연결된 원재료가 없습니다.'));
-  const history = el('section', 'detail-section'); history.append(el('h3', '', '수정·작업 이력'), el('p', 'muted', detail.events.length ? detail.events.map(event => `${fmt(event.created_at_utc)} ${event.action}`).join('\n') : '기록 없음'));
+  const history = el('section', 'detail-section'); history.append(el('h3', '', '수정·작업 이력'), el('p', 'muted', detail.events.length ? detail.events.map(event => `${fmt(event.created_at_utc)} ${event.action}${event.action === 'APPROVE_FAILED' && event.details ? ` ${event.details}` : ''}`).join('\n') : '기록 없음'));
   const QUALITY = { markdown: '마크다운 문법', internal_doc_title: '내부 문서 같은 제목', foreign_characters: '한자·외국어 문자 혼입', too_short: '너무 짧음', weekday_mismatch: '요일이 예약일과 다름' };
   const created = (detail.events || []).find(event => event.action === 'CREATED'); let qIssues = []; let dupTitle = false; try { const d = JSON.parse(created?.details || '{}'); qIssues = d.qualityIssues || []; dupTitle = Boolean(d.duplicateTitle); } catch {}
   if (qIssues.length || dupTitle) meta.append(el('p', 'danger', `확인 필요 사유: ${[...qIssues.map(item => QUALITY[item] || item), ...(dupTitle ? ['최근 30일 내 같은 제목'] : [])].join(' · ')} · 수정 후 저장하면 자동 게시 대상으로 돌아갑니다.`));

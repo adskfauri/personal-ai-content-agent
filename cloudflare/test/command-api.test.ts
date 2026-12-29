@@ -18,7 +18,12 @@ class SqliteStatement {
   bind(...values: unknown[]): this { this.values = values.map((value) => value === undefined ? null : value); return this; }
   first<T>(): Promise<T | null> { return Promise.resolve((this.connection.prepare(this.sql).get(...this.values) as T | undefined) ?? null); }
   all<T>(): Promise<{ results: T[] }> { return Promise.resolve({ results: this.connection.prepare(this.sql).all(...this.values) as T[] }); }
-  run(): Promise<{ meta: { changes: number } }> { return Promise.resolve({ meta: { changes: Number(this.connection.prepare(this.sql).run(...this.values).changes) } }); }
+  // D1 reports sqlite3_total_changes(), which also counts rows written by triggers (node:sqlite's `changes` does not).
+  run(): Promise<{ meta: { changes: number } }> {
+    const total = () => Number((this.connection.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n);
+    const before = total(); this.connection.prepare(this.sql).run(...this.values);
+    return Promise.resolve({ meta: { changes: total() - before } });
+  }
   execute(): void { this.connection.prepare(this.sql).run(...this.values); }
 }
 
@@ -745,5 +750,152 @@ describe('Google OAuth regression', () => {
     expect(repeat.headers.get('location')).toContain('authError='); expect(network).toHaveBeenCalledTimes(2);
     await dashboardCall('/api/auth/logout', {}, 'POST', session);
     expect((await bodyOf(await dashboardCall('/api/auth/config', undefined, 'GET', session))).authenticated).toBe(false);
+  });
+});
+
+describe('approval idempotency and deadline recovery', () => {
+  const deadline = new Date('2026-12-30T17:30:00+09:00');
+  const at = (hhmm: string) => new Date(`2026-12-30T${hhmm}:00+09:00`);
+  const setClock = (now: Date) => vi.useFakeTimers({ toFake: ['Date'], now });
+  async function tick(now: Date) {
+    setClock(now);
+    await worker.scheduled({ scheduledTime: now.getTime(), cron: '* * * * *' } as never,
+      env as never, { waitUntil: (p: Promise<unknown>) => background.push(p) } as never);
+    await Promise.all(background);
+  }
+  const row = (id: string) => connection.prepare('SELECT * FROM candidates WHERE id=?').get(id) as Record<string, any>;
+  const events = (id: string, action: string) => (connection.prepare('SELECT details FROM candidate_events WHERE candidate_id=? AND action=? ORDER BY created_at_utc').all(id, action) as Array<{ details: string }>)
+    .map((item) => JSON.parse(item.details) as Record<string, any>);
+  const marker = () => (connection.prepare("SELECT setting_value v FROM system_settings WHERE setting_key='deadline_autopilot_last_run'").get() as { v: string } | undefined)?.v;
+  const approve = (id: string, body: unknown = {}) => dashboardCall(`/api/candidates/${id}/approve`, body);
+  const publishCalls = (network: { mock: { calls: unknown[][] } }) => network.mock.calls.filter(([url]) => String(url).endsWith('threads_publish')).length;
+  // Makes every approval UPDATE fail inside the database, without touching the application code.
+  const breakApproval = () => connection.exec("CREATE TRIGGER qa_block_approve BEFORE UPDATE OF status ON candidates WHEN NEW.status='Approved' AND OLD.status='Pending' BEGIN SELECT RAISE(ABORT,'qa_forced_failure'); END");
+  const repairApproval = () => connection.exec('DROP TRIGGER qa_block_approve');
+
+  beforeEach(() => {
+    setClock(new Date(deadline.getTime() - 3600000));
+    env.AUTH_MODE = 'LEGACY';
+    for (const key of ['automatic_github_collection', 'gap_filler_enabled', 'web_search_enabled']) {
+      connection.prepare("INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES(?,'false','x') ON CONFLICT(setting_key) DO UPDATE SET setting_value='false'").run(key);
+    }
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('approves a pending candidate normally even though the reservation trigger adds to D1 changes', async () => {
+    const candidate = await candidateForQa(); const slot = at('19:00').toISOString();
+    const response = await approve(candidate.id, { scheduledAtUtc: slot });
+    expect(response.status).toBe(200);
+    expect(await bodyOf(response)).toMatchObject({ status: 'Approved', scheduledAtUtc: slot });
+    expect(events(candidate.id, 'APPROVED')).toHaveLength(1);
+    expect(connection.prepare('SELECT slot_utc FROM schedule_reservations WHERE candidate_id=?').get(candidate.id)).toMatchObject({ slot_utc: slot });
+  });
+
+  it('returns the current state when an approved candidate is approved again', async () => {
+    const candidate = await candidateForQa(); const slot = at('19:00').toISOString();
+    await approve(candidate.id, { scheduledAtUtc: slot });
+    const before = row(candidate.id);
+    const again = await approve(candidate.id, { scheduledAtUtc: at('20:00').toISOString() });
+    expect(again.status).toBe(200);
+    expect(await bodyOf(again)).toMatchObject({ status: 'Approved', scheduledAtUtc: slot, alreadyApproved: true });
+    expect(row(candidate.id)).toEqual(before);
+    expect(events(candidate.id, 'APPROVED')).toHaveLength(1);
+    expect(connection.prepare('SELECT COUNT(*) count FROM schedule_reservations').get()).toMatchObject({ count: 1 });
+  });
+
+  it('returns the current state for a published candidate and never publishes it twice', async () => {
+    const candidate = await candidateForQa(); const network = mockThreads();
+    await approve(candidate.id, { scheduledAtUtc: at('18:00').toISOString() });
+    await tick(at('18:00'));
+    expect(row(candidate.id)).toMatchObject({ status: 'Published', external_post_id: 'qa-post-id' });
+    const again = await approve(candidate.id);
+    expect(again.status).toBe(200);
+    expect(await bodyOf(again)).toMatchObject({ status: 'Published', externalPostId: 'qa-post-id', alreadyApproved: true });
+    await tick(at('18:01')); await tick(at('19:00'));
+    expect(publishCalls(network)).toBe(1);
+    expect(connection.prepare('SELECT COUNT(*) count FROM publication_attempts').get()).toMatchObject({ count: 1 });
+  });
+
+  it('keeps one approval when two requests race', async () => {
+    const candidate = await candidateForQa();
+    const responses = await Promise.all([approve(candidate.id), approve(candidate.id)]);
+    expect(responses.map((item) => item.status)).toEqual([200, 200]);
+    expect(events(candidate.id, 'APPROVED')).toHaveLength(1);
+    expect(connection.prepare('SELECT slot_utc FROM schedule_reservations WHERE candidate_id=?').get(candidate.id)).toMatchObject({ slot_utc: row(candidate.id).scheduled_at_utc });
+  });
+
+  it('recovers from a reservation left behind by an unapproved candidate', async () => {
+    const candidate = await candidateForQa();
+    connection.prepare("INSERT INTO schedule_reservations VALUES(?,?,'Auto','x')").run(at('21:00').toISOString(), candidate.id);
+    expect((await approve(candidate.id, { scheduledAtUtc: at('19:00').toISOString() })).status).toBe(200);
+  });
+
+  it('does not report a conflict for schedule changes, cancellation, edits or deletion that were saved', async () => {
+    const candidate = await candidateForQa(); await approve(candidate.id);
+    expect((await dashboardCall(`/api/candidates/${candidate.id}/schedule`, { scheduledAtUtc: at('20:30').toISOString() })).status).toBe(200);
+    expect((await dashboardCall(`/api/candidates/${candidate.id}/cancel-approval`, {})).status).toBe(200);
+    await approve(candidate.id);
+    expect((await dashboardCall(`/api/candidates/${candidate.id}`, { content: `${source} 수정했다.` }, 'PUT')).status).toBe(200);
+    connection.prepare('UPDATE candidates SET duplicate_check_passed=1 WHERE id=?').run(candidate.id);
+    await approve(candidate.id);
+    expect((await dashboardCall(`/api/candidates/${candidate.id}/delete`, {})).status).toBe(200);
+  });
+
+  it('schedules the 17:30 post once and publishes it once at 18:00', async () => {
+    const candidate = await candidateForQa(); const network = mockThreads();
+    await tick(deadline);
+    expect(marker()).toBe('2026-12-30|scheduled');
+    await tick(at('17:31')); await tick(at('17:40')); await tick(at('18:00')); await tick(at('18:01'));
+    expect(row(candidate.id)).toMatchObject({ status: 'Published' });
+    expect(publishCalls(network)).toBe(1);
+  });
+
+  it('recovers once on the same day after a failed 17:30 approval', async () => {
+    const candidate = await candidateForQa(); mockThreads(); breakApproval();
+    await tick(deadline);
+    expect(marker()).toBe('2026-12-30|recovery_pending');
+    repairApproval();
+    await tick(at('17:35')); expect(row(candidate.id).status).toBe('Pending');
+    await tick(at('17:40'));
+    expect(marker()).toBe('2026-12-30|scheduled');
+    expect(row(candidate.id)).toMatchObject({ status: 'Approved', scheduled_at_utc: at('18:00').toISOString() });
+    expect((await bodyOf(await dashboardCall('/api/dashboard', undefined, 'GET'))).today.issueCount).toBe(0);
+  });
+
+  it('logs both failures and counts the problem on the dashboard when recovery also fails', async () => {
+    const candidate = await candidateForQa(); mockThreads(); breakApproval();
+    await tick(deadline); await tick(at('17:40')); await tick(at('17:41')); await tick(at('18:30'));
+    expect(marker()).toBe('2026-12-30|approve_failed_400');
+    const failures = events(candidate.id, 'APPROVE_FAILED');
+    expect(failures).toHaveLength(2);
+    expect(failures[0]).toMatchObject({ candidateId: candidate.id, scheduledAtUtc: at('18:00').toISOString(), attemptedAtUtc: deadline.toISOString(),
+      previousStatus: 'Pending', previousPublicationState: 'Idle', responseStatus: 400 });
+    expect(failures[0]!.responseBody).toContain('qa_forced_failure');
+    expect(JSON.stringify(failures)).not.toContain('test-only-token');
+    const dashboard = await bodyOf(await dashboardCall('/api/dashboard', undefined, 'GET'));
+    expect(dashboard.today.issueCount).toBe(1);
+    expect(dashboard.issues).toHaveLength(1);
+    expect(dashboard.issues[0].title).toContain('17:30');
+  });
+
+  it('retries a definitely rejected publication once, then reports it', async () => {
+    const candidate = await candidateForQa(); env.PUBLISH_MODE = 'LIVE'; env.THREADS_ACCESS_TOKEN = 'test-only-token';
+    const network = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      error: { type: 'OAuthException', code: 100, error_subcode: 33, message: 'Unsupported post request' } }), { status: 400 }));
+    await tick(deadline); await tick(at('18:00'));
+    expect(row(candidate.id)).toMatchObject({ status: 'Failed', publication_state: 'Failed' });
+    await tick(at('18:05')); expect(row(candidate.id).status).toBe('Failed');
+    await tick(at('18:10')); expect(row(candidate.id)).toMatchObject({ status: 'Approved', scheduled_at_utc: at('19:00').toISOString() });
+    await tick(at('19:00')); await tick(at('19:10')); await tick(at('20:00'));
+    expect(network).toHaveBeenCalledTimes(2);
+    expect(marker()).toBe('2026-12-30|publish_failed');
+    expect((await bodyOf(await dashboardCall('/api/dashboard', undefined, 'GET'))).today.issueCount).toBe(1);
+  });
+
+  it('never retries a publication whose result is uncertain', async () => {
+    const candidate = await candidateForQa(); const network = mockThreads('network');
+    await tick(deadline); await tick(at('18:00')); await tick(at('18:10')); await tick(at('19:00'));
+    expect(row(candidate.id)).toMatchObject({ publication_state: 'Uncertain' });
+    expect(publishCalls(network)).toBe(1);
   });
 });
