@@ -22,7 +22,7 @@ import { QUEUE_WARNING_DAYS } from "./platform-queue";
 import { backoffActive, braveDecision, DEFAULT_BRAVE_LIMITS, daysUntil, EXPIRY_WARN_DAYS, parseGithubExpiry, rollBraveUsage, SOURCE_FAILURE_WARN_AT } from "./automation";
 import { qualityIssues, classifyGithubFailure, PIPELINE_EMPTY_GRACE_MINUTES, seasonalFlowers, sortBySeason, sourceIssueAdvice, STRANDED_FLOWER_HOURS } from "./health";
 import { buildCalendar, classifyPillar, parsePillars, pillarBalance, type PlanningPost } from "./planning";
-import { DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
+import { DEADLINE_RECOVERY_DELAY_MINUTES, DEFAULT_DEADLINE_KST, DEFAULT_REST_DAY_DEADLINE_KST, deadlinePhase, effectiveDeadlineKst, isKstRestDay, isValidKstTime, kstDateOf, pickDeadlineCandidate, pickDeadlineSlot } from "./deadline";
 import { localAiAgentOnline, localAiGrowthEnabled, queueGrowthStudioAi, routeLocalAiAgentApi, routeLocalAiUserApi,
   generateWithLocalAiAgent, LocalAiJobFailedError, LocalAiPendingError, LocalAiUnavailableError } from "./local-ai";
 
@@ -938,7 +938,8 @@ async function dashboard(env: Env): Promise<Response> {
   const stopped = await isEmergencyStopped(env);
   const autoMode = await booleanSetting(env, "auto_mode_enabled", true);
   const weekly = await weeklyStatsPayload(env);
-  const issues = await dashboardIssues(env, today.startUtc, today.endUtc);
+  const deadlineIssue = await deadlineFailureIssue(env);
+  const issues = [...(deadlineIssue ? [deadlineIssue] : []), ...await dashboardIssues(env, today.startUtc, today.endUtc)];
   const pipeline = await pipelineState(env);
   const flowerQueue = await flowerQueueStatus(env).catch(() => null);
   const strandedFlowers = await strandedFlowerAssets(env).catch((error: unknown) => { console.warn("Stranded flower check failed", safeError(error)); return [] as StrandedFlower[]; });
@@ -952,7 +953,7 @@ async function dashboard(env: Env): Promise<Response> {
       githubCollectionEnabled: await booleanSetting(env, "automatic_github_collection", true),
       deadlineAutopilot: await deadlineAutopilotStatus(env) },
     today: { published: Number(todayCounts?.published ?? 0), scheduled: Number(todayCounts?.scheduled ?? 0),
-      issueCount: Number(todayCounts?.issues ?? 0) + Number(sourceIssues?.count ?? 0), weekly },
+      issueCount: Number(todayCounts?.issues ?? 0) + Number(sourceIssues?.count ?? 0) + (deadlineIssue ? 1 : 0), weekly },
     issues, pipeline,
     flowerQueue,
     strandedFlowers: { count: strandedFlowers.length, items: strandedFlowers.slice(0, 12), seasonalFlowers: seasonalFlowers(new Date().toISOString()) },
@@ -992,38 +993,79 @@ async function candidateDetail(id: string, env: Env): Promise<Response> {
     overrides: overrides.results, privacy: { risk: candidate.risk, score: candidate.privacyScore } });
 }
 
+/** 이미 승인·게시된(또는 게시 중인) 후보. 결과가 불확실한 게시는 사람이 확인해야 하므로 제외한다. */
+function approvalSettled(candidate: UiCandidate): boolean {
+  return candidate.publicationState !== "Uncertain"
+    && (["Approved", "Published"].includes(candidate.status) || ["Publishing", "Succeeded"].includes(candidate.publicationState));
+}
+
+/** 승인은 멱등이다. 실패하면 직전 상태와 응답을 후보 이력(APPROVE_FAILED)과 Worker 로그에 남긴다. */
 async function approveCandidate(id: string, request: Request, env: Env): Promise<Response> {
-  const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
-  if (["Publishing", "Succeeded", "Uncertain"].includes(candidate.publicationState)) return json({ error: "publication_locked" }, 409);
+  const attemptedAtUtc = new Date().toISOString();
+  const previous = await getCandidate(id, env);
+  const response = await applyApproval(id, previous, request, env);
+  if (!response.ok) {
+    const requested = (await readJson<{ scheduledAtUtc?: string }>(request))?.scheduledAtUtc;
+    const failure = { candidateId: id, scheduledAtUtc: requested ?? previous?.scheduledAtUtc ?? null, attemptedAtUtc,
+      previousStatus: previous?.status ?? null, previousPublicationState: previous?.publicationState ?? null, previousVersion: previous?.version ?? null,
+      responseStatus: response.status, responseBody: sanitize(await response.clone().text()).sanitizedContent.slice(0, 500) };
+    console.error("Approve failed", JSON.stringify(failure));
+    if (previous) await recordCandidateEvent(env, id, "APPROVE_FAILED", failure);
+  }
+  return response;
+}
+
+async function applyApproval(id: string, candidate: UiCandidate | null, request: Request, env: Env): Promise<Response> {
+  if (!candidate) return json({ error: "not_found" }, 404);
+  if (approvalSettled(candidate)) return json({ ...candidate, alreadyApproved: true });
+  if (candidate.publicationState === "Uncertain") return json({ error: "publication_locked" }, 409);
   if (!canTransition(candidate.status, "Approved")) return json({ error: "invalid_status_transition" }, 409);
   if (candidate.risk === "Sensitive" || candidate.risk === "Blocked") return json({ error: "sensitive_candidate_cannot_be_approved" }, 422);
   if (candidate.needsReview || !validateThreadsText(candidate.content).valid) return json({ error: "candidate_requires_length_review", limit: THREADS_TEXT_LIMIT }, 422);
   if (candidate.duplicateCheckPassed === false) return json({ error: "duplicate_candidate_requires_edit" }, 409);
   const body = await readJson<{ scheduledAtUtc?: string }>(request);
+  // 승인되지 않은 후보에 남은 예약은 이전 실패의 잔여물이며, 그대로 두면 새 예약이 항상 충돌한다.
+  const releaseUnapproved = () => env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=? AND NOT EXISTS(SELECT 1 FROM candidates WHERE id=? AND status='Approved')").bind(id, id).run();
   try {
+    await releaseUnapproved();
     const slot = body?.scheduledAtUtc ? validateManualSchedule(body.scheduledAtUtc) : await reserveNextSlot(id, env);
-    if (body?.scheduledAtUtc && !(await reserveSlot(id, slot, "Manual", env))) return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409);
+    if (body?.scheduledAtUtc && !(await reserveSlot(id, slot, "Manual", env))) {
+      const current = await getCandidate(id, env);
+      if (current && approvalSettled(current)) return json({ ...current, alreadyApproved: true });
+      return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409);
+    }
     const now = new Date().toISOString();
     const result = await env.DB.prepare(`UPDATE candidates SET status='Approved',scheduled_at_utc=?,schedule_type=?,publication_state='Idle',
       version=version+1,updated_at_utc=? WHERE id=? AND version=? AND status IN ('Pending','Failed') AND deleted_at_utc IS NULL
       AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
       .bind(slot, body?.scheduledAtUtc ? "Manual" : "Auto", now, id, candidate.version).run();
-    if ((result.meta.changes ?? 0) !== 1) {
-      await env.DB.prepare("DELETE FROM schedule_reservations WHERE candidate_id=? AND NOT EXISTS(SELECT 1 FROM candidates WHERE id=? AND status='Approved')").bind(id, id).run();
+    if (!candidateUpdated(result)) {
+      await releaseUnapproved();
+      const current = await getCandidate(id, env);
+      if (current && approvalSettled(current)) return json({ ...current, alreadyApproved: true });
       return json({ error: "concurrent_update" }, 409);
     }
     await recordCandidateEvent(env, id, "APPROVED", { scheduledAtUtc: slot, scheduleType: body?.scheduledAtUtc ? "Manual" : "Auto" });
     await recordApproval(env, id, candidate.status, "Approved");
     return json(await getCandidate(id, env));
-  } catch (error) { return json({ error: safeError(error) }, 400); }
+  } catch (error) {
+    await releaseUnapproved();
+    const current = await getCandidate(id, env);
+    if (current && approvalSettled(current)) return json({ ...current, alreadyApproved: true });
+    return json({ error: safeError(error) }, 400);
+  }
 }
+
+// D1의 meta.changes는 트리거가 바꾼 행(schedule_reservations)까지 더하므로 1과 비교하면 저장된 변경도 충돌로 오인한다.
+// 조건이 항상 id 하나이므로 0보다 크면 해당 후보가 바뀐 것이다.
+function candidateUpdated(result: { meta: { changes?: number } }): boolean { return (result.meta.changes ?? 0) > 0; }
 
 async function cancelApproval(id: string, env: Env): Promise<Response> {
   const candidate = await getCandidate(id, env); if (!candidate) return json({ error: "not_found" }, 404);
   if (!canTransition(candidate.status, "Pending") || candidate.publicationState === "Publishing") return json({ error: "cannot_cancel_approval" }, 409);
   const now = new Date().toISOString();
   const result = await env.DB.prepare("UPDATE candidates SET status='Pending',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND publication_state<>'Publishing'").bind(now, id).run();
-  if ((result.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if (!candidateUpdated(result)) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordApproval(env, id, "Approved", "Pending");
   await recordCandidateEvent(env, id, "APPROVAL_CANCELLED", { scheduledAtUtc: candidate.scheduledAtUtc });
   return json(await getCandidate(id, env));
@@ -1046,7 +1088,7 @@ async function skipCandidate(id: string, env: Env): Promise<Response> {
   const now = new Date().toISOString();
   const result = await env.DB.prepare(`UPDATE candidates SET status='Rejected',publication_state='Idle',version=version+1,updated_at_utc=?
     WHERE id=? AND status IN ('Pending','Approved','Failed') AND publication_state NOT IN ('Publishing','Uncertain')`).bind(now, id).run();
-  if ((result.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if (!candidateUpdated(result)) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordApproval(env, id, candidate.status, "Rejected");
   await recordCandidateEvent(env, id, "SKIPPED", { via: "one_tap" });
   return json(await getCandidate(id, env));
@@ -1074,7 +1116,7 @@ async function editCandidate(id: string, request: Request, env: Env): Promise<Re
     AND status<>'Published' AND deleted_at_utc IS NULL AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')`)
     .bind(title, title, cleaned.sanitizedContent, cleaned.risk, cleaned.privacyScore, scoreBreakdown.total, JSON.stringify(scoreBreakdown),
       duplicateSimilarity < 0.72 ? 1 : 0, now, id, existing.version).run();
-  if ((edited.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if (!candidateUpdated(edited)) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordCandidateEvent(env, id, "EDITED", { previousStatus: existing.status });
   if (body?.approve) return approveCandidate(id, jsonRequest(request, {}), env);
   return json(await getCandidate(id, env));
@@ -1091,7 +1133,7 @@ async function changeSchedule(id: string, request: Request, env: Env): Promise<R
   try {
   const changed = await env.DB.prepare("UPDATE candidates SET scheduled_at_utc=?,schedule_type='Manual',publication_state='Idle',version=version+1,updated_at_utc=? WHERE id=? AND status='Approved' AND version=? AND publication_state NOT IN ('Publishing','Succeeded','Uncertain')")
     .bind(slot, new Date().toISOString(), id, candidate.version).run();
-  if ((changed.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if (!candidateUpdated(changed)) return json({ error: "concurrent_update" }, 409);
   } catch { return json({ error: "schedule_conflict", scheduledAtUtc: slot }, 409); }
   await recordCandidateEvent(env, id, "SCHEDULE_CHANGED", { from: candidate.scheduledAtUtc, to: slot });
   return json(await getCandidate(id, env));
@@ -1110,7 +1152,7 @@ async function softDeleteCandidate(id: string, env: Env): Promise<Response> {
   if (candidate.publicationState === "Publishing") return json({ error: "publishing_candidate_cannot_be_deleted" }, 409);
   const now = new Date().toISOString();
   const deleted = await env.DB.prepare("UPDATE candidates SET deleted_at_utc=?,deleted_previous_status=status,version=version+1,updated_at_utc=? WHERE id=? AND version=? AND deleted_at_utc IS NULL AND publication_state<>'Publishing'").bind(now, now, id, candidate.version).run();
-  if ((deleted.meta.changes ?? 0) !== 1) return json({ error: "concurrent_update" }, 409);
+  if (!candidateUpdated(deleted)) return json({ error: "concurrent_update" }, 409);
   await releaseReservation(id, env); await recordCandidateEvent(env, id, "DELETED", { previousStatus: candidate.status });
   return json(await getCandidate(id, env, true));
 }
@@ -2148,7 +2190,11 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
   const today = kstDateOf(now);
   const marker = await settingValue(env, "deadline_autopilot_last_run", "");
   const retrying = marker === `${today}|retry`;
-  if (marker.startsWith(`${today}|`) && !retrying) return;
+  const recovering = marker === `${today}|recovery_pending`;
+  const run = await readDeadlineRun(env, today);
+  if (marker === `${today}|scheduled`) { await recoverRejectedDeadlinePost(env, now, today, run); return; }
+  if (marker.startsWith(`${today}|`) && !retrying && !recovering) return;
+  if (recovering && now.getTime() < Date.parse(run.recoverAfterUtc ?? "")) return;
   // After a failed attempt, try again every 30 minutes until 21:00 KST.
   if (retrying && now.getUTCMinutes() % 30 !== 0) return;
   const finalAttempt = new Date(now.getTime() + 9 * 3600000).getUTCHours() >= 21;
@@ -2158,8 +2204,7 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
       `${deadlineKst}까지 직접 예약하지 않으면 후보 중 하나를 골라 가장 가까운 시간대에 자동 예약합니다.`, "/#today", null, "DEADLINE_REMINDER", "info");
     return;
   }
-  const finish = async (result: string) => env.DB.prepare(`INSERT INTO system_settings(setting_key,setting_value,updated_at_utc) VALUES('deadline_autopilot_last_run',?,?)
-    ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at_utc=excluded.updated_at_utc`).bind(`${today}|${result}`, now.toISOString()).run();
+  const finish = async (result: string) => putSetting(env, "deadline_autopilot_last_run", `${today}|${result}`);
   if (posted > 0) { await finish("already_posted"); return; }
   let candidate = await findDeadlineCandidate(env);
   if (!candidate && await booleanSetting(env, "gap_filler_enabled", true)) {
@@ -2168,6 +2213,7 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
     try { await fillContentGap(deadlineEnv, context); } catch (error) { console.warn("Deadline gap fill failed", safeError(error)); }
     candidate = await findDeadlineCandidate(env);
   }
+  if (!candidate && recovering) { await failDeadline(env, today, run); return; }
   if (!candidate && !finalAttempt) { await finish("retry"); return; }
   if (!candidate) {
     await finish("no_candidate");
@@ -2179,19 +2225,70 @@ async function runDeadlineAutopilot(env: Env, context: ExecutionContext, now: Da
     .bind(now.toISOString()).all<{ slot_utc: string }>();
   const slot = pickDeadlineSlot(now, await defaultSlots(env), new Set(reservations.results.map((item) => item.slot_utc)));
   if (!slot) { await finish("no_slot"); return; }
-  const response = await approveCandidate(candidate.id, new Request("https://local/api", { method: "POST",
-    headers: { "content-type": "application/json" }, body: JSON.stringify({ scheduledAtUtc: slot }) }), env);
+  // 글 생성이 1분을 넘기면 다음 Cron과 겹칠 수 있으므로 승인 직전에 다시 확인한다.
+  if (await todayPostCount(env, now) > 0) { await finish("already_posted"); return; }
+  const response = await approveForDeadline(env, candidate.id, slot);
   if (!response.ok) {
-    await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_SKIPPED", { status: response.status });
-    await finish(`approve_failed_${response.status}`);
+    if (await todayPostCount(env, now) > 0) { await finish("already_posted"); return; }
+    run.candidateId = candidate.id;
+    run.failure = { status: response.status, body: (await response.text()).slice(0, 300), atUtc: now.toISOString() };
+    await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_SKIPPED", { status: response.status, recovery: recovering, scheduledAtUtc: slot });
+    if (recovering) { await failDeadline(env, today, run); return; }
+    // 같은 날 한 번만 자동 복구한다.
+    run.recoveryUsed = true; run.recoverAfterUtc = new Date(now.getTime() + DEADLINE_RECOVERY_DELAY_MINUTES * 60000).toISOString();
+    await putSetting(env, "deadline_autopilot_run", JSON.stringify(run));
+    await finish("recovery_pending");
     return;
   }
-  await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_SCHEDULED", { scheduledAtUtc: slot, deadlineKst });
+  const approved = await response.json() as UiCandidate;
+  run.candidateId = candidate.id; run.failure = null;
+  await putSetting(env, "deadline_autopilot_run", JSON.stringify(run));
+  await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_SCHEDULED", { scheduledAtUtc: approved.scheduledAtUtc, deadlineKst, recovery: recovering });
   await finish("scheduled");
-  const time = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(slot));
+  const time = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(approved.scheduledAtUtc));
   await notify(env, `deadline-scheduled-${today}`, `오늘 글 자동 예약 · ${time}`,
     `${candidate.title} · 원치 않으면 게시 전에 건너뛰기를 눌러주세요.`, "/#schedule", candidate.id, "DEADLINE_SCHEDULED", "info",
     [{ action: "skip", title: "건너뛰기" }]);
+}
+
+interface DeadlineRun { date: string; candidateId: string | null; recoveryUsed: boolean; recoverAfterUtc: string | null;
+  failure: { status: number; body: string; atUtc: string } | null; }
+async function readDeadlineRun(env: Env, today: string): Promise<DeadlineRun> {
+  const empty: DeadlineRun = { date: today, candidateId: null, recoveryUsed: false, recoverAfterUtc: null, failure: null };
+  const stored = parseObject(await settingValue(env, "deadline_autopilot_run", "{}"));
+  return stored.date === today ? { ...empty, ...stored } : empty;
+}
+
+function approveForDeadline(env: Env, id: string, slot: string): Promise<Response> {
+  return approveCandidate(id, new Request("https://local/api", { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ scheduledAtUtc: slot }) }), env);
+}
+
+async function failDeadline(env: Env, today: string, run: DeadlineRun): Promise<void> {
+  await putSetting(env, "deadline_autopilot_run", JSON.stringify(run));
+  await putSetting(env, "deadline_autopilot_last_run", `${today}|approve_failed_${run.failure?.status ?? 0}`);
+  await notify(env, `deadline-failed-${today}`, "오늘 글 자동 예약 실패", "자동 복구도 실패했어요. 홈의 문제 목록에서 원인을 확인해주세요.",
+    "/#today", run.candidateId, "DEADLINE_FAILED", "error");
+}
+
+/** 마감 자동 예약 글을 Threads가 명확히 거절했을 때만 같은 날 한 번 다시 예약한다. 결과가 불확실하면 중복 게시를 막기 위해 손대지 않는다. */
+async function recoverRejectedDeadlinePost(env: Env, now: Date, today: string, run: DeadlineRun): Promise<void> {
+  const candidate = run.candidateId ? await getCandidate(run.candidateId, env) : null;
+  if (!candidate || candidate.status !== "Failed" || candidate.publicationState !== "Failed" || candidate.externalPostId) return;
+  if (run.recoveryUsed) { await putSetting(env, "deadline_autopilot_last_run", `${today}|publish_failed`); return; }
+  if (now.getTime() < Date.parse(candidate.updatedAtUtc) + DEADLINE_RECOVERY_DELAY_MINUTES * 60000) return;
+  if (await todayPostCount(env, now) > 0) return;
+  const unsafe = await env.DB.prepare("SELECT COUNT(*) count FROM publication_attempts WHERE candidate_id=? AND (external_post_id IS NOT NULL OR state IN ('Claimed','Publishing','Succeeded','Uncertain'))")
+    .bind(candidate.id).first<{ count: number }>();
+  if (Number(unsafe?.count ?? 0) > 0) return;
+  const reservations = await env.DB.prepare("SELECT slot_utc FROM schedule_reservations WHERE slot_utc>? ORDER BY slot_utc LIMIT 200")
+    .bind(now.toISOString()).all<{ slot_utc: string }>();
+  const slot = pickDeadlineSlot(now, await defaultSlots(env), new Set(reservations.results.map((item) => item.slot_utc)));
+  // 실행 도중 중단돼도 두 번 시도하지 않도록 먼저 기록한다.
+  run.recoveryUsed = true;
+  await putSetting(env, "deadline_autopilot_run", JSON.stringify(run));
+  const response = slot ? await approveForDeadline(env, candidate.id, slot) : null;
+  await recordCandidateEvent(env, candidate.id, "DEADLINE_AUTOPILOT_RECOVERY", { scheduledAtUtc: slot, status: response?.status ?? null });
 }
 
 async function notifyUpcoming(env: Env): Promise<void> {
@@ -2797,6 +2894,17 @@ async function putSetting(env: Env, key: string, value: string): Promise<void> {
 }
 
 interface DashboardIssue { kind: "source" | "candidate"; title: string; cause: string; action: string; reconnect: boolean; at: string | null; link: string | null; }
+/** 마감 자동 예약이 복구까지 실패했고 오늘 글이 아직 없을 때의 문제 항목. 게시 거절은 실패 후보로 이미 집계된다. */
+async function deadlineFailureIssue(env: Env): Promise<DashboardIssue | null> {
+  const now = new Date(); const today = kstDateOf(now);
+  const [date, result = ""] = (await settingValue(env, "deadline_autopilot_last_run", "")).split("|");
+  if (date !== today || !result.startsWith("approve_failed_") || await todayPostCount(env, now) > 0) return null;
+  const run = await readDeadlineRun(env, today);
+  return { kind: "candidate", title: `${await deadlineKstFor(env, now)} 자동 예약 실패 · 복구 1회 실패`,
+    cause: `${result}${run.failure?.body ? ` · ${run.failure.body}` : ""}${run.candidateId ? ` · 항목 ${run.candidateId}` : ""}`,
+    action: "후보 상세의 작업 이력(APPROVE_FAILED)을 확인한 뒤 직접 승인하거나 다른 글을 예약하세요.",
+    reconnect: false, at: run.failure?.atUtc ?? null, link: "/#write" };
+}
 async function dashboardIssues(env: Env, startUtc: string, endUtc: string): Promise<DashboardIssue[]> {
   const sources = await env.DB.prepare("SELECT source_type,last_error,last_error_detail,last_attempt_at_utc,last_success_at_utc,consecutive_failures FROM source_status WHERE last_error IS NOT NULL AND updated_at_utc>=?")
     .bind(startUtc).all<{ source_type: string; last_error: string; last_error_detail: string | null; last_attempt_at_utc: string | null; last_success_at_utc: string | null; consecutive_failures: number }>();
